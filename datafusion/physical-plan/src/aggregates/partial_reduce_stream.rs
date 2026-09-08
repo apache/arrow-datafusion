@@ -322,9 +322,7 @@ impl PartialReduceHashAggregateStream {
             let _ = self.reservation.try_resize(hash_table.memory_size());
 
             timer.done();
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            emitter.emit(batch).await;
             timer = elapsed_compute.timer();
         }
     }
