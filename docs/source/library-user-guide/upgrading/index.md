@@ -589,6 +589,21 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### New fields for automatic dictionary aggregation
+
+The opt-in automatic dictionary aggregation path adds these fields to public,
+exhaustively constructible structs:
+
+- `OptimizerOptions::enable_dictionary_aggregation: bool` (default `false`)
+- `CachedFileMetadata::physical_statistics: Option<PhysicalFileStatistics>`
+
+Downstream crates that construct these structs with exhaustive literals must
+add the corresponding fields. Use `false` for
+`enable_dictionary_aggregation` and `None` for `physical_statistics`. Code that
+uses `ConfigOptions::default()` or `CachedFileMetadata::new(...)` requires no
+change. `FileMeta` also gains physical statistics, but it is
+`#[non_exhaustive]`; `FileMeta::new(...)` initializes the new field to `None`.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
