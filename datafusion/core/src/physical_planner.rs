@@ -1863,8 +1863,8 @@ impl DefaultPhysicalPlanner {
                             None,
                         )?)
                     }
-                } else if session.config().target_partitions() > 1
-                    && session.config().repartition_joins()
+                } else if (session.config().target_partitions() == 1
+                    || session.config().repartition_joins())
                     && !prefer_hash_join
                     && !*null_aware
                 // Null-aware joins (e.g. `NOT IN` with a nullable subquery) must
