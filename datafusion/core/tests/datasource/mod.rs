@@ -6,6 +6,7 @@
 //!
 //! Note tests for the Parquet format are in `parquet_integration` binary
 
+mod cache_object_identity;
 #[cfg(feature = "compression")]
 mod compression;
 // Include tests in csv module

@@ -187,7 +187,10 @@ mod tests {
         let file_metadata_cache =
             ctx.runtime_env().cache_manager.get_file_metadata_cache();
         let stats = DFParquetMetadata::new(&store, &meta[0])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                (ObjectStoreUrl::local_filesystem()).into(),
+            )))
             .fetch_statistics(&schema)
             .await?;
 
@@ -198,7 +201,10 @@ mod tests {
         assert_eq!(c2_stats.null_count, Precision::Exact(3));
 
         let stats = DFParquetMetadata::new(&store, &meta[1])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                (ObjectStoreUrl::local_filesystem()).into(),
+            )))
             .fetch_statistics(&schema)
             .await?;
 
@@ -375,8 +381,10 @@ mod tests {
         df_meta.fetch_metadata().await?;
         assert_eq!(store.request_count(), 2);
 
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            (ObjectStoreUrl::local_filesystem()).into(),
+        )));
 
         // Increases by 3 because cache has no entries yet
         df_meta.fetch_metadata().await?;
@@ -397,7 +405,12 @@ mod tests {
         };
         let format = ParquetFormat::default()
             .with_metadata_size_hint(Some(9))
-            .with_force_view_types(force_views);
+            .with_force_view_types(force_views)
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                Arc::new(ObjectStoreUrl::local_filesystem()),
+            )))
+            .unwrap();
         // Increase by 3, partial cache being used.
         let _schema = format.infer_schema(&ctx, &store.upcast(), &meta).await?;
         assert_eq!(store.request_count(), 10);
@@ -406,8 +419,10 @@ mod tests {
         assert_eq!(store.request_count(), 10);
 
         // No increase, cache being used
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            (ObjectStoreUrl::local_filesystem()).into(),
+        )));
         let stats = df_meta.fetch_statistics(&schema).await?;
         assert_eq!(store.request_count(), 10);
 
@@ -434,8 +449,10 @@ mod tests {
         let ctx = session.state();
         let file_metadata_cache =
             ctx.runtime_env().cache_manager.get_file_metadata_cache();
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            (ObjectStoreUrl::local_filesystem()).into(),
+        )));
         // Increases by 1 because cache has no entries yet and new session context
         df_meta.fetch_metadata().await?;
         assert_eq!(store.request_count(), 2);
@@ -451,7 +468,12 @@ mod tests {
 
         let format = ParquetFormat::default()
             .with_metadata_size_hint(Some(size_hint))
-            .with_force_view_types(force_views);
+            .with_force_view_types(force_views)
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                Arc::new(ObjectStoreUrl::local_filesystem()),
+            )))
+            .unwrap();
         // Increase by 1, partial cache being used.
         let _schema = format.infer_schema(&ctx, &store.upcast(), &meta).await?;
         assert_eq!(store.request_count(), 4);
@@ -459,8 +481,10 @@ mod tests {
         let schema = format.infer_schema(&ctx, &store.upcast(), &meta).await?;
         assert_eq!(store.request_count(), 4);
         // No increase, cache being used
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            (ObjectStoreUrl::local_filesystem()).into(),
+        )));
         let stats = df_meta.fetch_statistics(&schema).await?;
         assert_eq!(store.request_count(), 4);
 
@@ -483,8 +507,10 @@ mod tests {
         assert_eq!(store.request_count(), 1);
 
         // No increase because cache has an entry
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            (ObjectStoreUrl::local_filesystem()).into(),
+        )));
         df_meta.fetch_metadata().await?;
         assert_eq!(store.request_count(), 1);
 
@@ -531,7 +557,13 @@ mod tests {
 
         let state = SessionContext::new().state();
         // Make metadata size hint None to keep original behavior
-        let format = ParquetFormat::default().with_metadata_size_hint(None);
+        let format = ParquetFormat::default()
+            .with_metadata_size_hint(None)
+            .with_file_metadata_cache(Some((
+                state.runtime_env().cache_manager.get_file_metadata_cache(),
+                Arc::new(ObjectStoreUrl::local_filesystem()),
+            )))
+            .unwrap();
         let _schema = format.infer_schema(&state, &store.upcast(), &files).await?;
         assert_eq!(store.request_count(), 3);
         // No increase, cache being used.
@@ -542,7 +574,10 @@ mod tests {
         let file_metadata_cache =
             state.runtime_env().cache_manager.get_file_metadata_cache();
         let stats = DFParquetMetadata::new(store.as_ref(), &files[0])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                (ObjectStoreUrl::local_filesystem()).into(),
+            )))
             .fetch_statistics(&schema)
             .await?;
         assert_eq!(stats.num_rows, Precision::Exact(4));
@@ -607,7 +642,12 @@ mod tests {
         state = set_view_state(state, force_views);
         let format = ParquetFormat::default()
             .with_force_view_types(force_views)
-            .with_metadata_size_hint(None);
+            .with_metadata_size_hint(None)
+            .with_file_metadata_cache(Some((
+                state.runtime_env().cache_manager.get_file_metadata_cache(),
+                Arc::new(ObjectStoreUrl::local_filesystem()),
+            )))
+            .unwrap();
         let schema = format.infer_schema(&state, &store.upcast(), &files).await?;
         assert_eq!(store.request_count(), 6);
 
@@ -622,7 +662,10 @@ mod tests {
         let file_metadata_cache =
             state.runtime_env().cache_manager.get_file_metadata_cache();
         let stats = DFParquetMetadata::new(store.as_ref(), &files[0])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                (ObjectStoreUrl::local_filesystem()).into(),
+            )))
             .fetch_statistics(&schema)
             .await?;
         assert_eq!(store.request_count(), 6);
@@ -651,7 +694,10 @@ mod tests {
 
         // No increase in request count because cache is not empty
         let stats = DFParquetMetadata::new(store.as_ref(), &files[1])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                (ObjectStoreUrl::local_filesystem()).into(),
+            )))
             .fetch_statistics(&schema)
             .await?;
         assert_eq!(store.request_count(), 6);
