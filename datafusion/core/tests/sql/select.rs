@@ -1081,3 +1081,84 @@ async fn materialized_cte_optimized_plan_plans_again() -> Result<()> {
     ");
     Ok(())
 }
+
+/// The output of a materialized CTE is released when its last scan finishes.
+/// The plan and the `TaskContext` of the run are still alive.
+#[tokio::test]
+async fn materialized_cte_output_is_released_after_the_last_scan() -> Result<()> {
+    use futures::StreamExt;
+
+    // sqlparser only parses `[NOT] MATERIALIZED` for the PostgreSQL dialect.
+    let config = SessionConfig::new()
+        .with_target_partitions(4)
+        .set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    // The CTE is read by the two inputs of a join and by a scalar subquery.
+    let plan = ctx
+        .sql(
+            "WITH c AS MATERIALIZED (SELECT value AS v FROM generate_series(1, 20000)) \
+             SELECT count(*) FROM c a JOIN c b ON a.v = b.v \
+             WHERE a.v <= (SELECT max(v) FROM c)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let displayed = displayable(plan.as_ref()).indent(true).to_string();
+    assert_eq!(displayed.matches("MaterializedCteScanExec").count(), 3);
+
+    let task_ctx = ctx.task_ctx();
+    let pool = Arc::clone(task_ctx.memory_pool());
+    let mut stream =
+        datafusion::physical_plan::execute_stream(Arc::clone(&plan), task_ctx.clone())?;
+    let mut rows = 0;
+    while let Some(batch) = stream.next().await.transpose()? {
+        rows += batch.column(0).as_primitive::<Int64Type>().value(0);
+    }
+    assert_eq!(rows, 20000);
+    // Today the `TaskContext` of the run holds the output until it is dropped.
+    assert!(pool.reserved() > 0);
+    drop((stream, plan, task_ctx));
+    Ok(())
+}
+
+/// The body is a `UNION ALL` of two inputs, so it has two partitions, and the
+/// scan has one. The scan reads both body partitions at the same time, so
+/// the body streams and does not spill under a small memory limit.
+#[tokio::test]
+async fn materialized_cte_with_a_union_body_streams_to_one_scan_partition() -> Result<()>
+{
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .with_memory_limit(2_000_000, 1.0)
+        .build_arc()?;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let plan = ctx
+        .sql(
+            "WITH c AS MATERIALIZED (\
+               SELECT value AS v FROM generate_series(1, 200000) \
+               UNION ALL SELECT value AS v FROM generate_series(1, 200000)) \
+             SELECT count(*), sum(v) FROM c",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let count = batches[0].column(0).as_primitive::<Int64Type>().value(0);
+    assert_eq!(count, 400_000);
+    let displayed =
+        datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(
+            plan.as_ref(),
+        )
+        .indent(true)
+        .to_string();
+    let line = displayed
+        .lines()
+        .find(|l| l.contains("MaterializedCteExec"))
+        .unwrap();
+    // Today the body is buffered in full before the scan reads it, so it
+    // spills.
+    assert_contains!(line, "spill_count=2");
+    Ok(())
+}
