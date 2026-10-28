@@ -85,14 +85,28 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }?;
 
         let plan = self.pipe_operators(plan, pipe_operators, planner_context)?;
-        if !materialized_ctes.is_empty() && matches!(plan, LogicalPlan::Ddl(_)) {
+        if matches!(plan, LogicalPlan::Ddl(_))
+            && materialized_ctes.iter().any(|cte| !cte.is_automatic())
+        {
             return not_impl_err!("MATERIALIZED CTEs are not supported with SELECT INTO");
         }
         // A later CTE may read an earlier one, so the first CTE is the outermost.
         materialized_ctes
             .into_iter()
             .rev()
-            .try_fold(plan, |plan, cte| cte.build(plan).map(LogicalPlan::from))
+            .try_fold(plan, |plan, builder| {
+                let automatic = builder.is_automatic();
+                let cte = builder.build(plan)?;
+                // A DDL statement (`SELECT INTO`) must stay the root of the
+                // plan, so an automatic CTE is inlined here, as if the option
+                // was off.
+                if automatic && matches!(cte.continuation().as_ref(), LogicalPlan::Ddl(_))
+                {
+                    cte.inline()
+                } else {
+                    Ok(LogicalPlan::from(cte))
+                }
+            })
     }
 
     /// Apply pipe operators to a plan
