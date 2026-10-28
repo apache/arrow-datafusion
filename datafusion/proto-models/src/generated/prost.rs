@@ -5,7 +5,7 @@
 pub struct LogicalPlanNode {
     #[prost(
         oneof = "logical_plan_node::LogicalPlanType",
-        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"
+        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37"
     )]
     pub logical_plan_type: ::core::option::Option<logical_plan_node::LogicalPlanType>,
 }
@@ -81,6 +81,10 @@ pub mod logical_plan_node {
         EmptyTableScan(super::EmptyTableScanNode),
         #[prost(message, tag = "35")]
         AsOfJoin(::prost::alloc::boxed::Box<super::AsOfJoinNode>),
+        #[prost(message, tag = "36")]
+        MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteNode>),
+        #[prost(message, tag = "37")]
+        MaterializedCteScan(super::MaterializedCteScanNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1393,7 +1397,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1471,6 +1475,10 @@ pub mod physical_plan_node {
         DataSource(super::DataSourceExecNode),
         #[prost(message, tag = "43")]
         DataSink(::prost::alloc::boxed::Box<super::DataSinkExecNode>),
+        #[prost(message, tag = "44")]
+        MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteExecNode>),
+        #[prost(message, tag = "45")]
+        MaterializedCteScan(super::MaterializedCteScanExecNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2546,6 +2554,54 @@ pub struct CteWorkTableScanNode {
     #[prost(message, optional, tag = "2")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
 }
+/// `WITH name AS MATERIALIZED (cte) continuation`
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteNode {
+    /// Binds the scans in `continuation` to this node.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub cte: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub continuation: ::core::option::Option<
+        ::prost::alloc::boxed::Box<LogicalPlanNode>,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanNode {
+    /// The id of the MaterializedCteNode that this scan reads.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub schema: ::core::option::Option<super::datafusion_common::DfSchema>,
+    /// The columns of the CTE body that the scan outputs. Not set means all
+    /// the columns.
+    #[prost(message, optional, tag = "4")]
+    pub projection: ::core::option::Option<MaterializedCteScanProjection>,
+    /// The functional dependencies of `schema`. DfSchema does not encode them,
+    /// and the decoder cannot compute them again, because the scan is a leaf.
+    #[prost(message, repeated, tag = "5")]
+    pub functional_dependencies: ::prost::alloc::vec::Vec<FunctionalDependence>,
+}
+/// A functional dependency between the columns of a schema. The indexes are
+/// column positions in that schema.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FunctionalDependence {
+    #[prost(uint64, repeated, tag = "1")]
+    pub source_indices: ::prost::alloc::vec::Vec<u64>,
+    #[prost(uint64, repeated, tag = "2")]
+    pub target_indices: ::prost::alloc::vec::Vec<u64>,
+    #[prost(bool, tag = "3")]
+    pub nullable: bool,
+    #[prost(enumeration = "super::datafusion_common::NullEquality", tag = "4")]
+    pub null_equality: i32,
+    #[prost(enumeration = "DependencyMode", tag = "5")]
+    pub mode: i32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EmptyTableScanNode {
     #[prost(message, optional, tag = "1")]
@@ -2714,6 +2770,43 @@ pub struct ScalarSubqueryExecNode {
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
     #[prost(message, repeated, tag = "2")]
     pub subqueries: ::prost::alloc::vec::Vec<PhysicalPlanNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteExecNode {
+    /// Binds the scans to this node. The id is valid in one encoded plan only:
+    /// the decoder allocates a new id.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub body: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub continuation: ::core::option::Option<
+        ::prost::alloc::boxed::Box<PhysicalPlanNode>,
+    >,
+}
+/// Reads the buffered output of the MaterializedCteExecNode with the same id.
+/// That node must be in the same encoded plan.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanExecNode {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    #[prost(uint64, tag = "4")]
+    pub partitions: u64,
+    /// The columns of the body that the scan outputs. Not set means all the
+    /// columns.
+    #[prost(message, optional, tag = "5")]
+    pub projection: ::core::option::Option<MaterializedCteScanProjection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MaterializedCteScanProjection {
+    #[prost(uint64, repeated, tag = "1")]
+    pub indices: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalScalarSubqueryExprNode {
@@ -3301,6 +3394,32 @@ impl AggregateMode {
             "SINGLE" => Some(Self::Single),
             "SINGLE_PARTITIONED" => Some(Self::SinglePartitioned),
             "PARTIAL_REDUCE" => Some(Self::PartialReduce),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DependencyMode {
+    Single = 0,
+    Multi = 1,
+}
+impl DependencyMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Single => "DEPENDENCY_MODE_SINGLE",
+            Self::Multi => "DEPENDENCY_MODE_MULTI",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DEPENDENCY_MODE_SINGLE" => Some(Self::Single),
+            "DEPENDENCY_MODE_MULTI" => Some(Self::Multi),
             _ => None,
         }
     }

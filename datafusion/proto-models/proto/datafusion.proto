@@ -50,6 +50,8 @@ message LogicalPlanNode {
     DmlNode dml = 33;
     EmptyTableScanNode empty_table_scan = 34;
     AsOfJoinNode as_of_join = 35;
+    MaterializedCteNode materialized_cte = 36;
+    MaterializedCteScanNode materialized_cte_scan = 37;
   }
 }
 
@@ -921,6 +923,8 @@ message PhysicalPlanNode {
     AsOfJoinExecNode as_of_join = 41;
     DataSourceExecNode data_source = 42;
     DataSinkExecNode data_sink = 43;
+    MaterializedCteExecNode materialized_cte = 44;
+    MaterializedCteScanExecNode materialized_cte_scan = 45;
   }
 }
 
@@ -1686,6 +1690,43 @@ message CteWorkTableScanNode {
   datafusion_common.Schema schema = 2;
 }
 
+// `WITH name AS MATERIALIZED (cte) continuation`
+message MaterializedCteNode {
+  // Binds the scans in `continuation` to this node.
+  uint64 id = 1;
+  string name = 2;
+  LogicalPlanNode cte = 3;
+  LogicalPlanNode continuation = 4;
+}
+
+message MaterializedCteScanNode {
+  // The id of the MaterializedCteNode that this scan reads.
+  uint64 id = 1;
+  string name = 2;
+  datafusion_common.DfSchema schema = 3;
+  // The columns of the CTE body that the scan outputs. Not set means all
+  // the columns.
+  MaterializedCteScanProjection projection = 4;
+  // The functional dependencies of `schema`. DfSchema does not encode them,
+  // and the decoder cannot compute them again, because the scan is a leaf.
+  repeated FunctionalDependence functional_dependencies = 5;
+}
+
+// A functional dependency between the columns of a schema. The indexes are
+// column positions in that schema.
+message FunctionalDependence {
+  repeated uint64 source_indices = 1;
+  repeated uint64 target_indices = 2;
+  bool nullable = 3;
+  datafusion_common.NullEquality null_equality = 4;
+  DependencyMode mode = 5;
+}
+
+enum DependencyMode {
+  DEPENDENCY_MODE_SINGLE = 0;
+  DEPENDENCY_MODE_MULTI = 1;
+}
+
 message EmptyTableScanNode {
   TableReference table_name = 1;
   datafusion_common.Schema schema = 2;
@@ -1792,6 +1833,31 @@ message BufferExecNode {
 message ScalarSubqueryExecNode {
   PhysicalPlanNode input = 1;
   repeated PhysicalPlanNode subqueries = 2;
+}
+
+message MaterializedCteExecNode {
+  // Binds the scans to this node. The id is valid in one encoded plan only:
+  // the decoder allocates a new id.
+  uint64 id = 1;
+  string name = 2;
+  PhysicalPlanNode body = 3;
+  PhysicalPlanNode continuation = 4;
+}
+
+// Reads the buffered output of the MaterializedCteExecNode with the same id.
+// That node must be in the same encoded plan.
+message MaterializedCteScanExecNode {
+  uint64 id = 1;
+  string name = 2;
+  datafusion_common.Schema schema = 3;
+  uint64 partitions = 4;
+  // The columns of the body that the scan outputs. Not set means all the
+  // columns.
+  MaterializedCteScanProjection projection = 5;
+}
+
+message MaterializedCteScanProjection {
+  repeated uint64 indices = 1;
 }
 
 message PhysicalScalarSubqueryExprNode {
