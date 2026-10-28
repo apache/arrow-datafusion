@@ -243,119 +243,44 @@ impl DefaultPhysicalPlanner {
 }
 
 /// Points every [`MaterializedCteScanExec`] at the buffer of the
-/// [`MaterializedCteExec`] with the same id, and gives it the statistics of
-/// the CTE body.
+/// [`MaterializedCteExec`] with the same id.
 ///
 /// [`renumber_materialized_ctes`] makes the ids unique before the physical
 /// plan is created.
 ///
-/// A scan that is already bound was planned and bound by a separate planning
-/// run, such as the `scan` of a [`ViewTable`], and is not bound again. Binding
-/// it again would count its partitions twice in the buffer.
+/// A scan that is already bound comes from a separate planning run, such as
+/// the `scan` of a [`ViewTable`], and is bound again. That run can have given
+/// it the ordering and the partitioning of a body that is optimized again
+/// now, and the new scan does not have them.
+/// [`register_materialized_ctes`] sets the partition counts of the scans of
+/// the final plan in the buffer.
 ///
 /// Scans are planned before the node that owns their CTE, and a scan inside a
 /// scalar subquery is planned in a separate subtree, so the binding is done
 /// on the whole initial plan.
 ///
 /// [`ViewTable`]: crate::datasource::ViewTable
-struct MaterializedCteBinder {
-    ctes: HashMap<u64, Arc<dyn ExecutionPlan>>,
-    /// The statistics of the CTE bodies. `None` while they are computed.
-    statistics: HashMap<u64, Option<Arc<Statistics>>>,
-    context: StatisticsContext,
-}
-
-impl MaterializedCteBinder {
-    fn new(plan: &Arc<dyn ExecutionPlan>, session_state: &dyn Session) -> Result<Self> {
-        let ctes = materialized_ctes(plan)?;
-        let context = match session_state.statistics_registry() {
-            Some(registry) => StatisticsContext::new_with_registry(registry.clone()),
-            None => StatisticsContext::new(),
-        };
-        Ok(Self {
-            ctes,
-            statistics: HashMap::new(),
-            context,
-        })
-    }
-
-    fn cte(&self, id: u64) -> Option<&MaterializedCteExec> {
-        self.ctes
-            .get(&id)
-            .and_then(|cte| as_materialized_cte(cte).ok())
-    }
-
-    /// Give every scan in `plan` whose CTE is in `self.ctes` the statistics
-    /// of the CTE body. If `bind` is true, also bind the scans that are not
-    /// bound.
-    fn bind(
-        &mut self,
-        plan: Arc<dyn ExecutionPlan>,
-        bind: bool,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|node| {
-            let Some(scan) = node.downcast_ref::<MaterializedCteScanExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(cte) = self.cte(scan.id()) else {
-                if scan.is_bound() {
-                    return Ok(Transformed::no(node));
-                }
-                return internal_err!("MaterializedCteScanExec {} has no CTE", scan.id());
-            };
-            let bound = if bind && !scan.is_bound() {
-                // The scan reads the batches of the body by position.
-                scan.check_body_schema(&cte.body().schema())?;
-                Some(scan.bind(Arc::clone(cte.buffer())))
-            } else {
-                None
-            };
-            let scan = bound.as_ref().unwrap_or(scan);
-            let scan = match self.body_statistics(scan.id())? {
-                Some(statistics) => scan.with_body_statistics(statistics),
-                None => match bound {
-                    Some(bound) => bound,
-                    None => return Ok(Transformed::no(node)),
-                },
-            };
-            Ok(Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>))
-        })
-        .map(|t| t.data)
-    }
-
-    /// The statistics of the body of the CTE `id`, or `None` while they are
-    /// computed.
-    ///
-    /// The body can read other CTEs. Its scans get their statistics first,
-    /// in a copy of the body that is used only here.
-    fn body_statistics(&mut self, id: u64) -> Result<Option<Arc<Statistics>>> {
-        if let Some(statistics) = self.statistics.get(&id) {
-            return Ok(statistics.clone());
-        }
-        let Some(cte) = self.cte(id) else {
-            return Ok(None);
-        };
-        let body = Arc::clone(cte.body());
-        self.statistics.insert(id, None);
-        let body = self.bind(body, false)?;
-        let statistics = self
-            .context
-            .compute(body.as_ref(), &StatisticsArgs::new())?;
-        self.statistics.insert(id, Some(Arc::clone(&statistics)));
-        Ok(Some(statistics))
-    }
-}
-
-/// See [`MaterializedCteBinder`].
 fn bind_materialized_cte_scans(
     plan: Arc<dyn ExecutionPlan>,
-    session_state: &dyn Session,
+    ctes: &HashMap<u64, Arc<dyn ExecutionPlan>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut binder = MaterializedCteBinder::new(&plan, session_state)?;
-    if binder.ctes.is_empty() {
-        return Ok(plan);
-    }
-    binder.bind(plan, true)
+    plan.transform_up(|node| {
+        let Some(scan) = node.downcast_ref::<MaterializedCteScanExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(cte) = ctes.get(&scan.id()) else {
+            if scan.is_bound() {
+                return Ok(Transformed::no(node));
+            }
+            return internal_err!("MaterializedCteScanExec {} has no CTE", scan.id());
+        };
+        let cte = as_materialized_cte(cte)?;
+        // The scan reads the batches of the body by position.
+        scan.check_body_schema(&cte.body().schema())?;
+        let scan = scan.bind(Arc::clone(cte.buffer()));
+        Ok(Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>))
+    })
+    .map(|t| t.data)
 }
 
 /// The [`MaterializedCteExec`] nodes of `plan`, by id.
@@ -382,6 +307,283 @@ fn as_materialized_cte(plan: &Arc<dyn ExecutionPlan>) -> Result<&MaterializedCte
         Some(cte) => Ok(cte),
         None => internal_err!("Expected a MaterializedCteExec"),
     }
+}
+
+/// The ids of `ctes`, in an order in which each CTE comes after the CTEs
+/// that its body reads or defines.
+fn materialized_cte_order(
+    ctes: &HashMap<u64, Arc<dyn ExecutionPlan>>,
+) -> Result<Vec<u64>> {
+    fn visit(
+        id: u64,
+        ctes: &HashMap<u64, Arc<dyn ExecutionPlan>>,
+        visiting: &mut HashSet<u64>,
+        order: &mut Vec<u64>,
+    ) -> Result<()> {
+        if order.contains(&id) {
+            return Ok(());
+        }
+        if !visiting.insert(id) {
+            return internal_err!("The body of MaterializedCteExec {id} reads itself");
+        }
+        let mut reads = vec![];
+        as_materialized_cte(&ctes[&id])?.body().apply(|node| {
+            if let Some(scan) = node.downcast_ref::<MaterializedCteScanExec>()
+                && ctes.contains_key(&scan.id())
+            {
+                reads.push(scan.id());
+            }
+            if let Some(cte) = node.downcast_ref::<MaterializedCteExec>() {
+                reads.push(cte.buffer().id());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        for read in reads {
+            visit(read, ctes, visiting, order)?;
+        }
+        order.push(id);
+        Ok(())
+    }
+
+    let mut ids: Vec<u64> = ctes.keys().copied().collect();
+    ids.sort_unstable();
+    let mut visiting = HashSet::new();
+    let mut order = vec![];
+    for id in ids {
+        visit(id, ctes, &mut visiting, &mut order)?;
+    }
+    Ok(order)
+}
+
+/// A CTE body after the optimizers ran on it.
+struct OptimizedCteBody {
+    plan: Arc<dyn ExecutionPlan>,
+    statistics: Arc<Statistics>,
+}
+
+/// Prepare `plan` for the optimizers, after the bodies in `bodies` are
+/// optimized:
+///
+/// - Each scan whose CTE is in `bodies` gets the statistics, the partition
+///   count, the output ordering and the hash partitioning of that body.
+/// - Each [`MaterializedCteExec`] whose body is in `bodies` becomes a
+///   [`FrozenMaterializedCteExec`], so that the optimizers do not see or
+///   change the body again.
+fn freeze_materialized_ctes(
+    plan: Arc<dyn ExecutionPlan>,
+    bodies: &HashMap<u64, OptimizedCteBody>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        if let Some(scan) = node.downcast_ref::<MaterializedCteScanExec>()
+            && let Some(body) = bodies.get(&scan.id())
+        {
+            let scan = scan.with_body_statistics(Arc::clone(&body.statistics));
+            let scan = scan
+                .with_body_properties(body.plan.as_ref())
+                .unwrap_or(scan);
+            return Ok(Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>));
+        }
+        if let Some(cte) = node.downcast_ref::<MaterializedCteExec>()
+            && let Some(body) = bodies.get(&cte.buffer().id())
+        {
+            let continuation = Arc::clone(node.children()[1]);
+            let frozen = FrozenMaterializedCteExec::new(
+                Arc::clone(&body.plan),
+                continuation,
+                Arc::clone(cte.buffer()),
+            );
+            return Ok(Transformed::yes(Arc::new(frozen) as Arc<dyn ExecutionPlan>));
+        }
+        Ok(Transformed::no(node))
+    })
+    .map(|t| t.data)
+}
+
+/// Turn each [`FrozenMaterializedCteExec`] of `plan` back into a
+/// [`MaterializedCteExec`].
+fn thaw_materialized_ctes(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let Some(frozen) = node.downcast_ref::<FrozenMaterializedCteExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let cte = MaterializedCteExec::new(
+            Arc::clone(&frozen.body),
+            Arc::clone(&frozen.continuation),
+            Arc::clone(&frozen.buffer),
+        );
+        Ok(Transformed::yes(Arc::new(cte) as Arc<dyn ExecutionPlan>))
+    })
+    .map(|t| t.data)
+}
+
+mod frozen_cte {
+    use std::fmt;
+    use std::sync::Arc;
+
+    use datafusion_common::config::ConfigOptions;
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    use datafusion_common::{Result, Statistics, internal_err};
+    use datafusion_execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion_physical_expr::PhysicalExpr;
+    use datafusion_physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
+    use datafusion_physical_plan::filter_pushdown::{
+        ChildFilterDescription, ChildPushdownResult, FilterDescription,
+        FilterPushdownPhase, FilterPushdownPropagation,
+    };
+    use datafusion_physical_plan::materialized_cte::MaterializedCteBuffer;
+    use datafusion_physical_plan::statistics::StatisticsArgs;
+    use datafusion_physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
+
+    #[cfg(doc)]
+    use datafusion_physical_plan::materialized_cte::MaterializedCteExec;
+
+    /// A [`MaterializedCteExec`] whose body is already optimized, while the
+    /// optimizers run on the rest of the plan.
+    ///
+    /// The body is not a child, so the optimizers cannot change it, and the
+    /// properties that the scans copied from it stay true. For the continuation,
+    /// this node acts like a [`MaterializedCteExec`].
+    #[derive(Debug)]
+    pub(super) struct FrozenMaterializedCteExec {
+        pub(super) body: Arc<dyn ExecutionPlan>,
+        pub(super) continuation: Arc<dyn ExecutionPlan>,
+        pub(super) buffer: Arc<MaterializedCteBuffer>,
+    }
+
+    impl FrozenMaterializedCteExec {
+        pub(super) fn new(
+            body: Arc<dyn ExecutionPlan>,
+            continuation: Arc<dyn ExecutionPlan>,
+            buffer: Arc<MaterializedCteBuffer>,
+        ) -> Self {
+            Self {
+                body,
+                continuation,
+                buffer,
+            }
+        }
+    }
+
+    impl DisplayAs for FrozenMaterializedCteExec {
+        fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            match t {
+                DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                    write!(f, "MaterializedCteExec: name={}", self.buffer.name())
+                }
+                DisplayFormatType::TreeRender => write!(f, "name={}", self.buffer.name()),
+            }
+        }
+    }
+
+    impl ExecutionPlan for FrozenMaterializedCteExec {
+        fn name(&self) -> &'static str {
+            "MaterializedCteExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.continuation.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.continuation]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            if children.len() != 1 {
+                return internal_err!("FrozenMaterializedCteExec takes 1 child");
+            }
+            Ok(Arc::new(Self::new(
+                Arc::clone(&self.body),
+                children.pop().unwrap(),
+                Arc::clone(&self.buffer),
+            )))
+        }
+
+        fn maintains_input_order(&self) -> Vec<bool> {
+            vec![true]
+        }
+
+        fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+            vec![false]
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            internal_err!("FrozenMaterializedCteExec is only used during planning")
+        }
+
+        fn statistics_from_inputs(
+            &self,
+            input_stats: &[Arc<Statistics>],
+            _args: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            Ok(Arc::clone(&input_stats[0]))
+        }
+
+        fn cardinality_effect(&self) -> CardinalityEffect {
+            CardinalityEffect::Equal
+        }
+
+        fn gather_filters_for_pushdown(
+            &self,
+            _phase: FilterPushdownPhase,
+            parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+            _config: &ConfigOptions,
+        ) -> Result<FilterDescription> {
+            Ok(
+                FilterDescription::new().with_child(ChildFilterDescription::from_child(
+                    &parent_filters,
+                    &self.continuation,
+                )?),
+            )
+        }
+
+        fn handle_child_pushdown_result(
+            &self,
+            _phase: FilterPushdownPhase,
+            child_pushdown_result: ChildPushdownResult,
+            _config: &ConfigOptions,
+        ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+            Ok(FilterPushdownPropagation::if_any(child_pushdown_result))
+        }
+    }
+}
+
+use frozen_cte::FrozenMaterializedCteExec;
+
+/// Make each [`MaterializedCteExec`] of the final `plan` the owner of its
+/// buffer. The planner makes more than one plan with the same buffers.
+fn register_materialized_ctes(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+    let mut scan_partitions: HashMap<u64, Vec<usize>> = HashMap::new();
+    plan.apply(|node| {
+        if let Some(scan) = node.downcast_ref::<MaterializedCteScanExec>() {
+            scan_partitions
+                .entry(scan.id())
+                .or_default()
+                .push(node.output_partitioning().partition_count());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    for (id, cte) in materialized_ctes(plan)? {
+        as_materialized_cte(&cte)?
+            .register(scan_partitions.remove(&id).unwrap_or_default());
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -3434,14 +3636,24 @@ impl DefaultPhysicalPlanner {
     /// Optimize a physical plan by applying each physical optimizer,
     /// calling observer(plan, optimizer after each one)
     ///
-    /// Before the optimizers run, each [`MaterializedCteScanExec`] is bound
-    /// to the buffer of its [`MaterializedCteExec`] and gets the statistics
-    /// of the CTE body, as it is before the optimizers run. A rewrite of the
-    /// body does not change its rows, so these statistics stay valid, but
-    /// they can be less precise than the statistics of the optimized body.
+    /// # Materialized CTEs
     ///
-    /// TODO: snapshot the statistics after the body is optimized, see
-    /// <https://github.com/apache/datafusion/issues/26424>.
+    /// A [`MaterializedCteScanExec`] is a leaf, and the CTE body is not its
+    /// child, so this function copies the properties of the body to the scan:
+    ///
+    /// 1. Each scan is bound to the buffer of its [`MaterializedCteExec`].
+    /// 2. Each body is optimized one time, on its own, after the bodies that
+    ///    it reads or defines. It is optimized as the child of a
+    ///    [`MaterializedCteExec`], as in the full plan. A
+    ///    [`MaterializedCteExec`] puts no requirement on its body, so this
+    ///    plan of the body does not depend on the rest of the plan.
+    /// 3. Each scan gets the statistics, the partition count, the output
+    ///    ordering and the hash partitioning of its optimized body.
+    /// 4. The rest of the plan is optimized. The optimized bodies are hidden
+    ///    from the optimizers in this step, so they are not changed, and the
+    ///    properties of the scans stay true.
+    ///
+    /// The observer sees only the rules of step 4.
     pub fn optimize_physical_plan<F>(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -3451,10 +3663,52 @@ impl DefaultPhysicalPlanner {
     where
         F: FnMut(&dyn ExecutionPlan, &dyn PhysicalOptimizerRule),
     {
-        let plan = bind_materialized_cte_scans(plan, session_state)?;
-        self.run_physical_optimizers(plan, session_state, &mut |plan, optimizer| {
-            observer(plan.as_ref(), optimizer)
-        })
+        let mut observer =
+            |plan: &Arc<dyn ExecutionPlan>, optimizer: &dyn PhysicalOptimizerRule| {
+                observer(plan.as_ref(), optimizer)
+            };
+        let ctes = materialized_ctes(&plan)?;
+        let plan = bind_materialized_cte_scans(plan, &ctes)?;
+        if ctes.is_empty() {
+            return self.run_physical_optimizers(plan, session_state, &mut observer);
+        }
+        let ctes = materialized_ctes(&plan)?;
+        let statistics_context = match session_state.statistics_registry() {
+            Some(registry) => StatisticsContext::new_with_registry(registry.clone()),
+            None => StatisticsContext::new(),
+        };
+
+        let mut bodies = HashMap::new();
+        for id in materialized_cte_order(&ctes)? {
+            let cte = as_materialized_cte(&ctes[&id])?;
+            let body = freeze_materialized_ctes(Arc::clone(cte.body()), &bodies)?;
+            let empty = Arc::new(EmptyExec::new(body.schema()));
+            let alone: Arc<dyn ExecutionPlan> = Arc::new(MaterializedCteExec::new(
+                body,
+                empty,
+                Arc::clone(cte.buffer()),
+            ));
+            let optimized =
+                self.run_physical_optimizers(alone, session_state, &mut |_, _| {})?;
+            let optimized = as_materialized_cte(&optimized)?.body();
+            let optimized = thaw_materialized_ctes(Arc::clone(optimized))?;
+            let statistics =
+                statistics_context.compute(optimized.as_ref(), &StatisticsArgs::new())?;
+            bodies.insert(
+                id,
+                OptimizedCteBody {
+                    plan: optimized,
+                    statistics,
+                },
+            );
+        }
+
+        let plan = freeze_materialized_ctes(plan, &bodies)?;
+        let optimized =
+            self.run_physical_optimizers(plan, session_state, &mut observer)?;
+        let optimized = thaw_materialized_ctes(optimized)?;
+        register_materialized_ctes(&optimized)?;
+        Ok(optimized)
     }
 
     /// Apply each physical optimizer to `plan`, and call `observer` with the
@@ -6470,5 +6724,165 @@ digraph {
 
         assert_eq!(plan.schema(), schema);
         assert!(plan.is::<EmptyExec>());
+    }
+}
+
+#[cfg(test)]
+mod materialized_cte_tests {
+    use super::*;
+    use crate::execution::session_state::SessionStateBuilder;
+    use crate::physical_plan::Partitioning;
+    use crate::physical_plan::repartition::RepartitionExec;
+    use crate::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+    use crate::prelude::{SessionConfig, SessionContext};
+    use datafusion_common::config::ConfigOptions;
+    use datafusion_common::test_util::batches_to_sort_string;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const QUERY: &str = "WITH c AS MATERIALIZED \
+           (SELECT column1 AS g, sum(column2) AS s FROM t GROUP BY column1) \
+         SELECT g, max(s) FROM c GROUP BY g";
+    const MIRROR_SCAN: &str =
+        "MaterializedCteScanExec: name=c, partitioning=Hash([g@0], 4)";
+
+    /// Changes the partitioning of every CTE body that it sees, when a scan
+    /// in the plan reports the partitioning of a body. No correct rule does
+    /// this. It would make each plan in which a scan has the properties of
+    /// its body wrong.
+    #[derive(Debug)]
+    struct RepartitionMirroredBodies;
+
+    impl PhysicalOptimizerRule for RepartitionMirroredBodies {
+        fn optimize(
+            &self,
+            plan: Arc<dyn ExecutionPlan>,
+            _config: &ConfigOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            if !displayable(plan.as_ref())
+                .indent(true)
+                .to_string()
+                .contains(MIRROR_SCAN)
+            {
+                return Ok(plan);
+            }
+            plan.transform_up(|node| {
+                let Some(cte) = node.downcast_ref::<MaterializedCteExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let body = Arc::new(RepartitionExec::try_new(
+                    Arc::clone(cte.body()),
+                    Partitioning::RoundRobinBatch(3),
+                )?);
+                let continuation = Arc::clone(node.children()[1]);
+                node.replace_children(
+                    vec![body, continuation],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .map(Transformed::yes)
+            })
+            .map(|t| t.data)
+        }
+
+        fn name(&self) -> &str {
+            "RepartitionMirroredBodies"
+        }
+
+        fn schema_check(&self) -> bool {
+            true
+        }
+    }
+
+    /// Counts the plans that the optimizer runs on.
+    #[derive(Debug, Default)]
+    struct CountRuns(AtomicUsize);
+
+    impl PhysicalOptimizerRule for CountRuns {
+        fn optimize(
+            &self,
+            plan: Arc<dyn ExecutionPlan>,
+            _config: &ConfigOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(plan)
+        }
+
+        fn name(&self) -> &str {
+            "CountRuns"
+        }
+
+        fn schema_check(&self) -> bool {
+            true
+        }
+    }
+
+    /// Plans and runs [`QUERY`]. Returns the plan, the results and the
+    /// number of optimizer runs.
+    async fn plan_and_run(
+        rule: Option<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+    ) -> Result<(String, String, usize)> {
+        let runs = Arc::new(CountRuns::default());
+        let config = SessionConfig::new()
+            .with_target_partitions(4)
+            .set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+        let mut builder = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features();
+        if let Some(rule) = rule {
+            builder = builder.with_physical_optimizer_rule(rule);
+        }
+        builder = builder.with_physical_optimizer_rule(Arc::clone(&runs) as _);
+        let ctx = SessionContext::new_with_state(builder.build());
+        ctx.sql("CREATE TABLE t AS VALUES (1, 10), (1, 20), (2, 30)")
+            .await?
+            .collect()
+            .await?;
+        let df = ctx.sql(QUERY).await?;
+        let before = runs.0.load(Ordering::Relaxed);
+        let plan = df.clone().create_physical_plan().await?;
+        let runs = runs.0.load(Ordering::Relaxed) - before;
+        let plan = displayable(plan.as_ref()).indent(true).to_string();
+        let results = batches_to_sort_string(&df.collect().await?);
+        Ok((plan, results, runs))
+    }
+
+    /// The scan gets the partitioning of the CTE body, so the aggregate above
+    /// it has no `RepartitionExec`. The body is optimized one time on its own,
+    /// and the full plan one time.
+    #[tokio::test]
+    async fn scan_has_partitioning_of_body() -> Result<()> {
+        let (plan, results, runs) = plan_and_run(None).await?;
+        assert_eq!(runs, 2);
+        assert!(plan.contains(MIRROR_SCAN), "{plan}");
+        assert_eq!(plan.matches("RepartitionExec").count(), 1, "{plan}");
+        insta::assert_snapshot!(results, @r"
+        +---+----------+
+        | g | max(c.s) |
+        +---+----------+
+        | 1 | 30       |
+        | 2 | 30       |
+        +---+----------+
+        ");
+        Ok(())
+    }
+
+    /// A rule that runs after the scans got the properties of the body does
+    /// not see the body, so it cannot change it.
+    #[tokio::test]
+    async fn optimized_body_is_hidden_from_later_rules() -> Result<()> {
+        let (plan, results, runs) =
+            plan_and_run(Some(Arc::new(RepartitionMirroredBodies))).await?;
+        assert_eq!(runs, 2);
+        assert!(plan.contains(MIRROR_SCAN), "{plan}");
+        assert!(!plan.contains("RoundRobinBatch(3)"), "{plan}");
+        assert_eq!(plan.matches("RepartitionExec").count(), 1, "{plan}");
+        insta::assert_snapshot!(results, @r"
+        +---+----------+
+        | g | max(c.s) |
+        +---+----------+
+        | 1 | 30       |
+        | 2 | 30       |
+        +---+----------+
+        ");
+        Ok(())
     }
 }
