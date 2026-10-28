@@ -42,6 +42,7 @@ use crate::eliminate_outer_join::EliminateOuterJoin;
 use crate::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use crate::extract_leaf_expressions::{ExtractLeafExpressions, PushDownLeafProjections};
 use crate::filter_null_join_keys::FilterNullJoinKeys;
+use crate::inline_automatic_ctes::InlineAutomaticCtes;
 use crate::optimize_projections::OptimizeProjections;
 use crate::optimize_unions::OptimizeUnions;
 use crate::plan_signature::LogicalPlanSignature;
@@ -245,6 +246,7 @@ impl OptimizerConfig for OptimizerContext {
 ///
 /// | rule (name in EXPLAIN plan)               | struct name                      | summary                                                                                                                          |
 /// | ----------------------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+/// | `inline_automatic_ctes`                   | [`InlineAutomaticCtes`]          | Inlines the automatic materialized CTEs for which materialization is not expected to help.                                       |
 /// | `rewrite_set_comparison`                  | [`RewriteSetComparison`]         | Rewrites `ANY` and `ALL` subqueries into `EXISTS` expressions with SQL NULL semantics.                                           |
 /// | `optimize_unions`                         | [`OptimizeUnions`]               | Flattens nested unions and removes single-input unions.                                                                          |
 /// | `unions_to_filter`                        | [`UnionsToFilter`]               | Merges `UNION DISTINCT` branches over the same source into one filtered branch.                                                  |
@@ -309,6 +311,7 @@ impl Optimizer {
         //   (e.g. if the plan doesn't contain any of the nodes you are looking for
         //    return `Transformed::no`; only works if you control the traversal).
         let rules: Vec<Arc<dyn OptimizerRule + Sync + Send>> = vec![
+            Arc::new(InlineAutomaticCtes::new()),
             Arc::new(RewriteSetComparison::new()),
             Arc::new(OptimizeUnions::new()),
             Arc::new(UnionsToFilter::new()),

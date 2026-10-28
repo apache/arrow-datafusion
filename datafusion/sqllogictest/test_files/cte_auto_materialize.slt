@@ -91,23 +91,19 @@ EXPLAIN WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
 SELECT s FROM c WHERE k = 1
 ----
 logical_plan
-01)MaterializedCte: name=c, automatic=true
-02)--SubqueryAlias: c
-03)----Projection: t.k, sum(t.v) AS s
-04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+01)SubqueryAlias: c
+02)--Projection: sum(t.v) AS s
+03)----Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+04)------Filter: t.k = Int32(1)
 05)--------TableScan: t projection=[k, v]
-06)--Projection: c.s
-07)----Filter: c.k = Int32(1)
-08)------MaterializedCteScan: name=c
 physical_plan
-01)MaterializedCteExec: name=c
-02)--ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
-03)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
-04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
-05)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
-07)--FilterExec: k@0 = 1, projection=[s@1]
-08)----MaterializedCteScanExec: name=c
+01)ProjectionExec: expr=[sum(t.v)@1 as s]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------FilterExec: k@0 = 1
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
 set datafusion.optimizer.enable_automatic_cte_materialization = false;
@@ -139,13 +135,7 @@ query TT
 EXPLAIN WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
 SELECT k FROM t
 ----
-logical_plan
-01)MaterializedCte: name=c, automatic=true
-02)--SubqueryAlias: c
-03)----Projection: t.k, sum(t.v) AS s
-04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
-05)--------TableScan: t projection=[k, v]
-06)--TableScan: t projection=[k]
+logical_plan TableScan: t projection=[k]
 physical_plan DataSourceExec: partitions=1, partition_sizes=[1]
 
 # A cheap body (projections and filters on one table) is inlined for each
@@ -157,26 +147,21 @@ UNION ALL
 SELECT k FROM c WHERE k = 2
 ----
 logical_plan
-01)MaterializedCte: name=c, automatic=true
+01)Union
 02)--SubqueryAlias: c
 03)----Projection: t.k
-04)------Filter: t.v > Int32(5)
+04)------Filter: t.v > Int32(5) AND t.k = Int32(1)
 05)--------TableScan: t projection=[k, v]
-06)--Union
-07)----Filter: c.k = Int32(1)
-08)------MaterializedCteScan: name=c
-09)----Filter: c.k = Int32(2)
-10)------MaterializedCteScan: name=c
+06)--SubqueryAlias: c
+07)----Projection: t.k
+08)------Filter: t.v > Int32(5) AND t.k = Int32(2)
+09)--------TableScan: t projection=[k, v]
 physical_plan
-01)MaterializedCteExec: name=c
-02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----FilterExec: v@1 > 5, projection=[k@0]
-04)------DataSourceExec: partitions=1, partition_sizes=[1]
-05)--UnionExec
-06)----FilterExec: k@0 = 1
-07)------MaterializedCteScanExec: name=c
-08)----FilterExec: k@0 = 2
-09)------MaterializedCteScanExec: name=c
+01)UnionExec
+02)--FilterExec: v@1 > 5 AND k@0 = 1, projection=[k@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--FilterExec: v@1 > 5 AND k@0 = 2, projection=[k@0]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # A volatile body is inlined: each reference evaluates random() again, as with
 # the option off. Materialization would change the result from 2 to 1.
@@ -185,28 +170,29 @@ EXPLAIN WITH r AS (SELECT sum(random()) AS x FROM t)
 SELECT x FROM r UNION ALL SELECT x FROM r
 ----
 logical_plan
-01)MaterializedCte: name=r, automatic=true
+01)Union
 02)--SubqueryAlias: r
 03)----Projection: sum(random()) AS x
 04)------Aggregate: groupBy=[[]], aggr=[[sum(random())]]
 05)--------TableScan: t projection=[]
-06)--Union
-07)----MaterializedCteScan: name=r
-08)----MaterializedCteScan: name=r
+06)--SubqueryAlias: r
+07)----Projection: sum(random()) AS x
+08)------Aggregate: groupBy=[[]], aggr=[[sum(random())]]
+09)--------TableScan: t projection=[]
 physical_plan
-01)MaterializedCteExec: name=r
+01)UnionExec
 02)--ProjectionExec: expr=[sum(random())@0 as x]
 03)----AggregateExec: mode=Single, gby=[], aggr=[sum(random())]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
-05)--UnionExec
-06)----MaterializedCteScanExec: name=r
-07)----MaterializedCteScanExec: name=r
+05)--ProjectionExec: expr=[sum(random())@0 as x]
+06)----AggregateExec: mode=Single, gby=[], aggr=[sum(random())]
+07)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query I
 WITH r AS (SELECT sum(random()) AS x FROM t)
 SELECT count(DISTINCT x) FROM (SELECT x FROM r UNION ALL SELECT x FROM r)
 ----
-1
+2
 
 # With automatic_cte_materialization_keeps_volatile, a volatile body stays
 # materialized, as in PostgreSQL and DuckDB. Both references read the same row.
@@ -273,15 +259,13 @@ logical_plan
 03)----Projection: t.k, sum(t.v) AS s
 04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
 05)--------TableScan: t projection=[k, v]
-06)--MaterializedCte: name=d, automatic=true
-07)----SubqueryAlias: d
-08)------Projection: max(c.s) AS m
-09)--------Aggregate: groupBy=[[]], aggr=[[max(c.s)]]
-10)----------MaterializedCteScan: name=c projection=[s]
-11)----Projection: c.k
-12)------Inner Join: c.s = d.m
-13)--------MaterializedCteScan: name=c
-14)--------MaterializedCteScan: name=d
+06)--Projection: c.k
+07)----Inner Join: c.s = d.m
+08)------MaterializedCteScan: name=c
+09)------SubqueryAlias: d
+10)--------Projection: max(c.s) AS m
+11)----------Aggregate: groupBy=[[]], aggr=[[max(c.s)]]
+12)------------MaterializedCteScan: name=c projection=[s]
 physical_plan
 01)MaterializedCteExec: name=c
 02)--ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
@@ -289,16 +273,13 @@ physical_plan
 04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
 05)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
-07)--MaterializedCteExec: name=d
+07)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(m@0, s@1)], projection=[k@1]
 08)----ProjectionExec: expr=[max(c.s)@0 as m]
 09)------AggregateExec: mode=Final, gby=[], aggr=[max(c.s)]
 10)--------CoalescePartitionsExec
 11)----------AggregateExec: mode=Partial, gby=[], aggr=[max(c.s)]
 12)------------MaterializedCteScanExec: name=c, projection=[s]
-13)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(m@0, s@1)], projection=[k@1]
-14)------CoalescePartitionsExec
-15)--------MaterializedCteScanExec: name=d
-16)------MaterializedCteScanExec: name=c
+13)----MaterializedCteScanExec: name=c
 
 query I
 WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k),
@@ -321,16 +302,16 @@ logical_plan
 03)----Projection: t.k, sum(t.v) AS s
 04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
 05)--------TableScan: t projection=[k, v]
-06)--MaterializedCte: name=d, automatic=true
-07)----SubqueryAlias: d
-08)------Filter: c.s > Int64(10)
-09)--------MaterializedCteScan: name=c
-10)----Projection: a.k
-11)------Inner Join: a.s = b.s
-12)--------SubqueryAlias: a
-13)----------MaterializedCteScan: name=d
-14)--------SubqueryAlias: b
-15)----------MaterializedCteScan: name=d projection=[s]
+06)--Projection: a.k
+07)----Inner Join: a.s = b.s
+08)------SubqueryAlias: a
+09)--------SubqueryAlias: d
+10)----------Filter: c.s > Int64(10)
+11)------------MaterializedCteScan: name=c
+12)------SubqueryAlias: b
+13)--------SubqueryAlias: d
+14)----------Filter: c.s > Int64(10)
+15)------------MaterializedCteScan: name=c projection=[s]
 physical_plan
 01)MaterializedCteExec: name=c
 02)--ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
@@ -338,13 +319,12 @@ physical_plan
 04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
 05)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
-07)--MaterializedCteExec: name=d
-08)----FilterExec: s@1 > 10
-09)------MaterializedCteScanExec: name=c
-10)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s@0, s@1)], projection=[k@1]
-11)------CoalescePartitionsExec
-12)--------MaterializedCteScanExec: name=d, projection=[s]
-13)------MaterializedCteScanExec: name=d
+07)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s@0, s@1)], projection=[k@1]
+08)----CoalescePartitionsExec
+09)------FilterExec: s@0 > 10
+10)--------MaterializedCteScanExec: name=c, projection=[s]
+11)----FilterExec: s@1 > 10
+12)------MaterializedCteScanExec: name=c
 
 query I rowsort
 WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k),
@@ -363,39 +343,35 @@ EXPLAIN WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k),
 SELECT a.s FROM d a JOIN d b ON a.n = b.n
 ----
 logical_plan
-01)MaterializedCte: name=c, automatic=true
-02)--SubqueryAlias: c
-03)----Projection: sum(t.v) AS s
-04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
-05)--------TableScan: t projection=[k, v]
-06)--MaterializedCte: name=d, automatic=true
-07)----SubqueryAlias: d
-08)------Projection: c.s, count(Int64(1)) AS count(*) AS n
-09)--------Aggregate: groupBy=[[c.s]], aggr=[[count(Int64(1))]]
-10)----------MaterializedCteScan: name=c
-11)----Projection: a.s
-12)------Inner Join: a.n = b.n
-13)--------SubqueryAlias: a
-14)----------MaterializedCteScan: name=d
-15)--------SubqueryAlias: b
-16)----------MaterializedCteScan: name=d projection=[n]
+01)MaterializedCte: name=d, automatic=true
+02)--SubqueryAlias: d
+03)----Projection: c.s, count(Int64(1)) AS count(*) AS n
+04)------Aggregate: groupBy=[[c.s]], aggr=[[count(Int64(1))]]
+05)--------SubqueryAlias: c
+06)----------Projection: sum(t.v) AS s
+07)------------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+08)--------------TableScan: t projection=[k, v]
+09)--Projection: a.s
+10)----Inner Join: a.n = b.n
+11)------SubqueryAlias: a
+12)--------MaterializedCteScan: name=d
+13)------SubqueryAlias: b
+14)--------MaterializedCteScan: name=d projection=[n]
 physical_plan
-01)MaterializedCteExec: name=c
-02)--ProjectionExec: expr=[sum(t.v)@1 as s]
-03)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
-04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
-05)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
-07)--MaterializedCteExec: name=d
-08)----ProjectionExec: expr=[s@0 as s, count(Int64(1))@1 as n]
-09)------AggregateExec: mode=FinalPartitioned, gby=[s@0 as s], aggr=[count(Int64(1))]
-10)--------RepartitionExec: partitioning=Hash([s@0], 4), input_partitions=4
-11)----------AggregateExec: mode=Partial, gby=[s@0 as s], aggr=[count(Int64(1))]
-12)------------MaterializedCteScanExec: name=c
-13)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n@0, n@1)], projection=[s@1]
-14)------CoalescePartitionsExec
-15)--------MaterializedCteScanExec: name=d, projection=[n]
-16)------MaterializedCteScanExec: name=d
+01)MaterializedCteExec: name=d
+02)--ProjectionExec: expr=[s@0 as s, count(Int64(1))@1 as n]
+03)----AggregateExec: mode=FinalPartitioned, gby=[s@0 as s], aggr=[count(Int64(1))]
+04)------RepartitionExec: partitioning=Hash([s@0], 4), input_partitions=4
+05)--------AggregateExec: mode=Partial, gby=[s@0 as s], aggr=[count(Int64(1))]
+06)----------ProjectionExec: expr=[sum(t.v)@1 as s]
+07)------------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+08)--------------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+09)----------------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+10)------------------DataSourceExec: partitions=1, partition_sizes=[1]
+11)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n@0, n@1)], projection=[s@1]
+12)----CoalescePartitionsExec
+13)------MaterializedCteScanExec: name=d, projection=[n]
+14)----MaterializedCteScanExec: name=d
 
 # Type coercion changes the type of `a` in the body from Null to Int64, and
 # the scans get the new type.
@@ -676,31 +652,34 @@ EXPLAIN WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
 SELECT a.k FROM c a JOIN c b ON a.s = b.s LIMIT 1
 ----
 logical_plan
-01)MaterializedCte: name=c, automatic=true
-02)--SubqueryAlias: c
-03)----Projection: t.k, sum(t.v) AS s
-04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
-05)--------TableScan: t projection=[k, v]
-06)--Projection: a.k
-07)----Limit: skip=0, fetch=1
-08)------Inner Join: a.s = b.s
-09)--------SubqueryAlias: a
-10)----------MaterializedCteScan: name=c
-11)--------SubqueryAlias: b
-12)----------MaterializedCteScan: name=c projection=[s]
+01)Projection: a.k
+02)--Limit: skip=0, fetch=1
+03)----Inner Join: a.s = b.s
+04)------SubqueryAlias: a
+05)--------SubqueryAlias: c
+06)----------Projection: t.k, sum(t.v) AS s
+07)------------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+08)--------------TableScan: t projection=[k, v]
+09)------SubqueryAlias: b
+10)--------SubqueryAlias: c
+11)----------Projection: sum(t.v) AS s
+12)------------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+13)--------------TableScan: t projection=[k, v]
 physical_plan
-01)MaterializedCteExec: name=c
-02)--ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
-03)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
-04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
-05)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
-07)--CoalescePartitionsExec: fetch=1
-08)----ProjectionExec: expr=[k@0 as k]
-09)------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s@0, s@1)], projection=[k@1, s@2, s@0], fetch=1
-10)--------CoalescePartitionsExec
-11)----------MaterializedCteScanExec: name=c, projection=[s]
-12)--------MaterializedCteScanExec: name=c
+01)CoalescePartitionsExec: fetch=1
+02)--ProjectionExec: expr=[k@0 as k]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s@0, s@1)], projection=[k@1, s@2, s@0], fetch=1
+04)------CoalescePartitionsExec
+05)--------ProjectionExec: expr=[sum(t.v)@1 as s]
+06)----------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+07)------------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+08)--------------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+10)------ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
+11)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+12)----------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+13)------------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+14)--------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query I rowsort
 WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
@@ -785,6 +764,147 @@ SELECT a.k FROM c a JOIN c b ON a.s = b.s
 2
 3
 4
+
+# `ORDER BY ... LIMIT` reads all of the join output, so the limit does not
+# inline the CTE.
+query TT
+EXPLAIN WITH c AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
+SELECT a.k FROM c a JOIN c b ON a.s = b.s ORDER BY a.k LIMIT 2
+----
+logical_plan
+01)MaterializedCte: name=c, automatic=true
+02)--SubqueryAlias: c
+03)----Projection: t.k, sum(t.v) AS s
+04)------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+05)--------TableScan: t projection=[k, v]
+06)--Sort: a.k ASC NULLS LAST, fetch=2
+07)----Projection: a.k
+08)------Inner Join: a.s = b.s
+09)--------SubqueryAlias: a
+10)----------MaterializedCteScan: name=c
+11)--------SubqueryAlias: b
+12)----------MaterializedCteScan: name=c projection=[s]
+physical_plan
+01)MaterializedCteExec: name=c
+02)--ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
+03)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+05)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--SortPreservingMergeExec: [k@0 ASC NULLS LAST], fetch=2
+08)----SortExec: TopK(fetch=2), expr=[k@0 ASC NULLS LAST], preserve_partitioning=[true]
+09)------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s@0, s@1)], projection=[k@1]
+10)--------CoalescePartitionsExec
+11)----------MaterializedCteScanExec: name=c, projection=[s]
+12)--------MaterializedCteScanExec: name=c
+
+# The optimizer removes the empty branch of the union, and then the body is
+# cheap and is inlined. The scans already have a projection at that time, so
+# each copy of the body outputs only the columns of its scan.
+query I rowsort
+WITH c AS (SELECT k, v FROM t UNION ALL SELECT k, v FROM t WHERE false)
+SELECT k FROM c UNION ALL SELECT v FROM c
+----
+1
+10
+2
+20
+3
+30
+4
+40
+
+# With automatic_cte_materialization_keeps_volatile, a cheap volatile body and
+# a volatile body under a limit also stay materialized.
+statement ok
+set datafusion.optimizer.automatic_cte_materialization_keeps_volatile = true;
+
+query I
+WITH r AS (SELECT random() AS x)
+SELECT count(DISTINCT x) FROM (SELECT x FROM r UNION ALL SELECT x FROM r)
+----
+1
+
+query B
+WITH r AS (SELECT sum(random()) AS x FROM t)
+SELECT a.x = b.x FROM r a CROSS JOIN r b LIMIT 1
+----
+true
+
+statement ok
+set datafusion.optimizer.automatic_cte_materialization_keeps_volatile = false;
+
+# An inlined body that holds a materialized CTE: each copy is a separate CTE.
+query TT
+EXPLAIN WITH c AS (
+  WITH d AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
+  SELECT d1.k, d2.s FROM d d1 JOIN d d2 ON d1.k = d2.k
+)
+SELECT a.k, b.s FROM c a JOIN c b ON a.k = b.k LIMIT 10
+----
+logical_plan
+01)Projection: a.k, b.s
+02)--Limit: skip=0, fetch=10
+03)----Inner Join: a.k = b.k
+04)------SubqueryAlias: a
+05)--------SubqueryAlias: c
+06)----------MaterializedCte: name=d, automatic=true
+07)------------SubqueryAlias: d
+08)--------------Aggregate: groupBy=[[t.k]], aggr=[[]]
+09)----------------TableScan: t projection=[k]
+10)------------LeftSemi Join: d1.k = d2.k
+11)--------------SubqueryAlias: d1
+12)----------------MaterializedCteScan: name=d
+13)--------------SubqueryAlias: d2
+14)----------------MaterializedCteScan: name=d
+15)------SubqueryAlias: b
+16)--------SubqueryAlias: c
+17)----------MaterializedCte: name=d, automatic=true
+18)------------SubqueryAlias: d
+19)--------------Projection: t.k, sum(t.v) AS s
+20)----------------Aggregate: groupBy=[[t.k]], aggr=[[sum(CAST(t.v AS Int64))]]
+21)------------------TableScan: t projection=[k, v]
+22)------------Projection: d1.k, d2.s
+23)--------------Inner Join: d1.k = d2.k
+24)----------------SubqueryAlias: d1
+25)------------------MaterializedCteScan: name=d projection=[k]
+26)----------------SubqueryAlias: d2
+27)------------------MaterializedCteScan: name=d
+physical_plan
+01)CoalescePartitionsExec: fetch=10
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], projection=[k@0, s@2], fetch=10
+03)----CoalescePartitionsExec
+04)------MaterializedCteExec: name=d
+05)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[]
+06)----------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+07)------------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)--------HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(k@0, k@0)]
+10)----------CoalescePartitionsExec
+11)------------MaterializedCteScanExec: name=d
+12)----------MaterializedCteScanExec: name=d
+13)----MaterializedCteExec: name=d
+14)------ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
+15)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+16)----------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+17)------------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+18)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+19)------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], projection=[k@0, s@2]
+20)--------CoalescePartitionsExec
+21)----------MaterializedCteScanExec: name=d, projection=[k]
+22)--------MaterializedCteScanExec: name=d
+
+query II rowsort
+WITH c AS (
+  WITH d AS (SELECT k, sum(v) AS s FROM t GROUP BY k)
+  SELECT d1.k, d2.s FROM d d1 JOIN d d2 ON d1.k = d2.k
+)
+SELECT a.k, b.s FROM c a JOIN c b ON a.k = b.k LIMIT 10
+----
+1 10
+2 20
+3 30
+4 40
 
 statement ok
 set datafusion.optimizer.enable_automatic_cte_materialization = false;
