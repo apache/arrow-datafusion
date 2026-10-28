@@ -27,9 +27,10 @@
 //! disk is written in pieces, so that the move does not raise the memory that
 //! each reader needs.
 //!
-//! A scan is a leaf, and the body is not its child, so a scan cannot compute
-//! the statistics of the body. The planner copies them to the scan with
-//! [`MaterializedCteScanExec::with_body_statistics`].
+//! A scan is a leaf, and the body is not its child, so the planner copies the
+//! properties of the body to the scan. See
+//! [`MaterializedCteScanExec::with_body_statistics`] and
+//! [`MaterializedCteScanExec::with_body_properties`].
 
 use std::fmt;
 use std::pin::Pin;
@@ -44,6 +45,8 @@ use datafusion_common::{Result, Statistics, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
+use datafusion_physical_expr::expressions::UnKnownColumn;
+use datafusion_physical_expr::projection::ProjectionMapping;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -291,6 +294,11 @@ impl MaterializedCteBuffer {
         self.id
     }
 
+    /// The name of the CTE.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn set_body(&self, body: Arc<dyn ExecutionPlan>) {
         *self.body.lock() = Some(body);
     }
@@ -509,6 +517,18 @@ impl MaterializedCteExec {
     pub fn body(&self) -> &Arc<dyn ExecutionPlan> {
         &self.body
     }
+
+    /// Make this node the owner of its buffer: the buffer runs the body of
+    /// this node, for scans with the partition counts `scan_partitions`.
+    ///
+    /// [`MaterializedCteScanExec::bind`] adds the partition count of one scan
+    /// to the buffer, and each new `MaterializedCteExec` sets the body. Call
+    /// this function on the final plan when the planner made more than one
+    /// plan with the same buffer.
+    pub fn register(&self, scan_partitions: Vec<usize>) {
+        self.buffer.set_body(Arc::clone(&self.body));
+        *self.buffer.scan_partitions.lock() = scan_partitions;
+    }
 }
 
 impl DisplayAs for MaterializedCteExec {
@@ -654,11 +674,28 @@ impl ExecutionPlan for MaterializedCteExec {
 }
 
 /// Reads the buffered output of a [`MaterializedCteExec`] body.
+///
+/// Partition `p` of a scan with `n` partitions replays the body partitions
+/// `p, p + n, ...` one after the other, and keeps the row order of each.
+///
+/// The scan is a leaf, so it cannot ask the body for its properties. The
+/// planner copies them to the scan:
+///
+/// - [`Self::with_body_statistics`] sets the statistics.
+/// - [`Self::with_body_properties`] sets the output ordering and the hash
+///   partitioning. These are a promise about the body of the final plan, and
+///   a wrong promise gives wrong results. The planner optimizes the body
+///   before it calls this, and does not change the body after.
 #[derive(Debug)]
 pub struct MaterializedCteScanExec {
     id: u64,
     name: String,
     schema: SchemaRef,
+    /// The partition count of a scan that does not mirror the body.
+    partitions: usize,
+    /// True when the scan has the partition count, the output ordering and
+    /// the hash partitioning of the body. See [`Self::with_body_properties`].
+    mirrors_body: bool,
     /// The statistics of all partitions of the body.
     ///
     /// These are valid only because the scan always returns every row of
@@ -685,17 +722,17 @@ impl MaterializedCteScanExec {
         schema: SchemaRef,
         partitions: usize,
     ) -> Self {
-        let cache = PlanProperties::new(
+        let partitions = partitions.max(1);
+        let cache = Self::compute_properties(
             EquivalenceProperties::new(Arc::clone(&schema)),
-            Partitioning::UnknownPartitioning(partitions.max(1)),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        )
-        .with_scheduling_type(SchedulingType::Cooperative);
+            Partitioning::UnknownPartitioning(partitions),
+        );
         Self {
             id,
             name: name.into(),
             schema,
+            partitions,
+            mirrors_body: false,
             statistics: None,
             projection: None,
             buffer: None,
@@ -710,6 +747,10 @@ impl MaterializedCteScanExec {
     /// The schema given to [`Self::new`] must then be the schema of these
     /// columns, not the schema of the body. Returns an error if `projection`
     /// does not have one index for each column of that schema.
+    ///
+    /// Call this before [`Self::with_body_statistics`] and
+    /// [`Self::with_body_properties`]. Both compute their result for the
+    /// projection that the scan has when they run.
     pub fn with_body_projection(mut self, projection: Vec<usize>) -> Result<Self> {
         let len = self.schema.fields().len();
         if projection.len() != len {
@@ -756,21 +797,35 @@ impl MaterializedCteScanExec {
         Ok(())
     }
 
+    fn compute_properties(
+        eq_properties: EquivalenceProperties,
+        partitioning: Partitioning,
+    ) -> PlanProperties {
+        PlanProperties::new(
+            eq_properties,
+            partitioning,
+            EmissionType::Final,
+            Boundedness::Bounded,
+        )
+        .with_scheduling_type(SchedulingType::Cooperative)
+    }
+
     /// Bind this scan to the buffer of its [`MaterializedCteExec`].
+    ///
+    /// The new scan does not have the statistics or the properties of the
+    /// body.
     pub fn bind(&self, buffer: Arc<MaterializedCteBuffer>) -> Self {
-        buffer
-            .scan_partitions
-            .lock()
-            .push(self.cache.partitioning.partition_count());
+        let scan = Self::new(
+            self.id,
+            self.name.clone(),
+            Arc::clone(&self.schema),
+            self.partitions,
+        );
+        buffer.scan_partitions.lock().push(scan.partitions);
         Self {
-            id: self.id,
-            name: self.name.clone(),
-            schema: Arc::clone(&self.schema),
-            statistics: self.statistics.clone(),
             projection: self.projection.clone(),
             buffer: Some(buffer),
-            metrics: ExecutionPlanMetricsSet::new(),
-            cache: Arc::clone(&self.cache),
+            ..scan
         }
     }
 
@@ -784,6 +839,8 @@ impl MaterializedCteScanExec {
             id: self.id,
             name: self.name.clone(),
             schema: Arc::clone(&self.schema),
+            partitions: self.partitions,
+            mirrors_body: self.mirrors_body,
             statistics: Some(Arc::new(self.project_statistics(statistics))),
             projection: self.projection.clone(),
             buffer: self.buffer.clone(),
@@ -818,6 +875,73 @@ impl MaterializedCteScanExec {
         Some(names.join(", "))
     }
 
+    /// Give the scan the partition count of `body`, its output ordering and
+    /// its hash partitioning. Partition `p` of the scan then replays
+    /// partition `p` of the body.
+    ///
+    /// When the scan has a projection, the properties are moved to the
+    /// projected columns. A hash partitioning on a column that the scan does
+    /// not read is dropped.
+    ///
+    /// Returns `None` when the scan has no output ordering and no hash
+    /// partitioning, or when [`Self::check_body_schema`] fails for `body`.
+    ///
+    /// The caller must make sure that the body of the plan that is executed
+    /// is `body`, or has the same properties.
+    pub fn with_body_properties(&self, body: &dyn ExecutionPlan) -> Option<Self> {
+        let mapping = self.body_mapping(&body.schema())?;
+        let body_eq = body.equivalence_properties();
+        let ordering = body_eq
+            .project(&mapping, Arc::clone(&self.schema))
+            .output_ordering();
+        let partitioning = match body.output_partitioning().project(&mapping, body_eq) {
+            Partitioning::Hash(exprs, n)
+                if exprs
+                    .iter()
+                    .all(|e| e.downcast_ref::<UnKnownColumn>().is_none()) =>
+            {
+                Some(Partitioning::Hash(exprs, n))
+            }
+            _ => None,
+        };
+        if ordering.is_none() && partitioning.is_none() {
+            return None;
+        }
+        let partitions = body.output_partitioning().partition_count();
+        let cache = Self::compute_properties(
+            EquivalenceProperties::new_with_orderings(Arc::clone(&self.schema), ordering),
+            partitioning.unwrap_or(Partitioning::UnknownPartitioning(partitions)),
+        );
+        Some(Self {
+            id: self.id,
+            name: self.name.clone(),
+            schema: Arc::clone(&self.schema),
+            partitions: self.partitions,
+            mirrors_body: true,
+            statistics: self.statistics.clone(),
+            projection: self.projection.clone(),
+            buffer: self.buffer.clone(),
+            metrics: ExecutionPlanMetricsSet::new(),
+            cache: Arc::new(cache),
+        })
+    }
+
+    /// The mapping from the columns of a body with the schema `body` to the
+    /// columns of this scan, or `None` if this scan cannot read that body.
+    fn body_mapping(&self, body: &SchemaRef) -> Option<ProjectionMapping> {
+        self.check_body_schema(body).ok()?;
+        let indices: Vec<usize> = match &self.projection {
+            Some(projection) => projection.clone(),
+            None => (0..body.fields().len()).collect(),
+        };
+        ProjectionMapping::from_indices(&indices, body).ok()
+    }
+
+    /// The partition count of this scan.
+    fn partition_count(&self) -> usize {
+        self.cache.partitioning.partition_count()
+    }
+
     /// The id of the [`MaterializedCteBuffer`] this scan reads.
     pub fn id(&self) -> u64 {
         self.id
@@ -836,6 +960,14 @@ impl DisplayAs for MaterializedCteScanExec {
                 write!(f, "MaterializedCteScanExec: name={}", self.name)?;
                 if let Some(names) = self.projected_names() {
                     write!(f, ", projection=[{names}]")?;
+                }
+                if self.mirrors_body {
+                    if let Partitioning::Hash(_, _) = &self.cache.partitioning {
+                        write!(f, ", partitioning={}", self.cache.partitioning)?;
+                    }
+                    if let Some(ordering) = self.cache.output_ordering() {
+                        write!(f, ", output_ordering=[{ordering}]")?;
+                    }
                 }
             }
             DisplayFormatType::TreeRender => {
@@ -899,11 +1031,21 @@ impl ExecutionPlan for MaterializedCteScanExec {
             );
         };
         let mut output = buffer.materialize(context)?;
-        let output_partitions = self.cache.partitioning.partition_count();
+        let output_partitions = self.partition_count();
+        let mirrors_body = self.mirrors_body;
+        let name = self.name.clone();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let projection = self.projection.clone();
         let stream = futures::stream::once(async move {
             let output = std::future::poll_fn(|cx| output.get_shared(cx)).await?;
+            // The ordering and the hash partitioning of the scan are only
+            // correct when one scan partition replays one body partition.
+            if mirrors_body && output.partitions.len() != output_partitions {
+                return internal_err!(
+                    "MaterializedCteScanExec {name} has {output_partitions} partitions, but the CTE body has {}",
+                    output.partitions.len()
+                );
+            }
             replay(output, partition, output_partitions)
         })
         .try_flatten()
@@ -942,8 +1084,7 @@ impl ExecutionPlan for MaterializedCteScanExec {
     ) -> Result<Arc<Statistics>> {
         match &self.statistics {
             Some(statistics)
-                if args.partition().is_none()
-                    || self.cache.partitioning.partition_count() == 1 =>
+                if args.partition().is_none() || self.partition_count() == 1 =>
             {
                 Ok(Arc::clone(statistics))
             }
@@ -958,6 +1099,8 @@ mod tests {
     use crate::common::collect;
     use crate::empty::EmptyExec;
     use crate::filter_pushdown::PushedDown;
+    use crate::repartition::RepartitionExec;
+    use crate::sorts::sort::SortExec;
     use crate::statistics::StatisticsContext;
     use crate::test::TestMemoryExec;
     use arrow::array::{Array, Int32Array};
@@ -965,30 +1108,69 @@ mod tests {
     use datafusion_common::stats::Precision;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::expressions::{col, lit};
+    use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 
-    #[test]
-    fn scan_reports_body_statistics() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    fn int_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
+    }
+
+    /// A body with `partitions` partitions that each hold the values 3, 1, 2.
+    fn unsorted_body(partitions: usize) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = int_schema();
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(Int32Array::from(vec![3, 1, 2]))],
         )?;
-        let body = TestMemoryExec::try_new_exec(
-            &[vec![batch.clone()], vec![batch]],
-            Arc::clone(&schema),
-            None,
-        )?;
+        let body: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&vec![vec![batch]; partitions], schema, None)?;
+        Ok(body)
+    }
+
+    fn sorted(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("a", &input.schema())?)])
+                .unwrap();
+        Ok(Arc::new(
+            SortExec::new(ordering, input).with_preserve_partitioning(true),
+        ))
+    }
+
+    fn hash_partitioned(
+        input: Arc<dyn ExecutionPlan>,
+        partitions: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let partitioning =
+            Partitioning::Hash(vec![col("a", &input.schema())?], partitions);
+        Ok(Arc::new(RepartitionExec::try_new(input, partitioning)?))
+    }
+
+    /// A scan of a new CTE with the body `body`, with 4 partitions.
+    fn bound_scan(
+        body: Arc<dyn ExecutionPlan>,
+    ) -> (MaterializedCteExec, MaterializedCteScanExec) {
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let schema = body.schema();
+        let exec = MaterializedCteExec::new(
+            body,
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&buffer),
+        );
+        let scan = MaterializedCteScanExec::new(0, "c", schema, 4).bind(buffer);
+        (exec, scan)
+    }
+
+    #[test]
+    fn scan_reports_body_statistics() -> Result<()> {
+        let body = unsorted_body(2)?;
         let context = StatisticsContext::new();
         let body_statistics = context.compute(body.as_ref(), &StatisticsArgs::new())?;
         assert_eq!(body_statistics.num_rows, Precision::Exact(6));
 
-        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
-        let scan = MaterializedCteScanExec::new(0, "c", schema, 4).bind(buffer);
+        let (_exec, scan) = bound_scan(body);
         let statistics = context.compute(&scan, &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Absent);
 
         let scan = scan.with_body_statistics(body_statistics);
-        assert!(scan.is_bound());
         let statistics = context.compute(&scan, &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Exact(6));
         // The 4 scan partitions do not map to the 2 body partitions.
@@ -1053,6 +1235,93 @@ mod tests {
         assert_eq!(
             statistics.column_statistics,
             vec![body_statistics.column_statistics[1].clone()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_mirrors_body_ordering_and_partitioning() -> Result<()> {
+        // No ordering and no hash partitioning: nothing to mirror.
+        let (_exec, scan) = bound_scan(unsorted_body(2)?);
+        assert!(
+            scan.with_body_properties(unsorted_body(2)?.as_ref())
+                .is_none()
+        );
+        assert!(scan.properties().output_ordering().is_none());
+        assert_eq!(scan.partition_count(), 4);
+
+        // Ordering.
+        let body = sorted(unsorted_body(2)?)?;
+        let mirror = scan.with_body_properties(body.as_ref()).unwrap();
+        assert_eq!(
+            mirror.properties().output_ordering(),
+            body.output_ordering()
+        );
+        assert_eq!(mirror.partition_count(), 2);
+        assert!(mirror.is_bound());
+
+        // Hash partitioning.
+        let body = hash_partitioned(unsorted_body(2)?, 3)?;
+        let mirror = scan.with_body_properties(body.as_ref()).unwrap();
+        assert_eq!(
+            &mirror.properties().partitioning,
+            body.output_partitioning()
+        );
+        assert!(mirror.properties().output_ordering().is_none());
+
+        // `bind` removes the properties of the body.
+        let (_exec, rebound) = bound_scan(body);
+        let rebound = mirror.bind(Arc::clone(rebound.buffer.as_ref().unwrap()));
+        assert_eq!(rebound.partition_count(), 4);
+        assert!(matches!(
+            &rebound.properties().partitioning,
+            Partitioning::UnknownPartitioning(4)
+        ));
+        Ok(())
+    }
+
+    /// A scan with the properties of the body replays one body partition per
+    /// partition, in order.
+    #[tokio::test]
+    async fn mirror_scan_replays_each_body_partition() -> Result<()> {
+        let body = sorted(unsorted_body(2)?)?;
+        let (_exec, scan) = bound_scan(Arc::clone(&body));
+        let scan = scan.with_body_properties(body.as_ref()).unwrap();
+        let context = Arc::new(TaskContext::default());
+        for partition in 0..2 {
+            let batches = collect(scan.execute(partition, Arc::clone(&context))?).await?;
+            let values: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    let array = b.column(0).as_any().downcast_ref::<Int32Array>();
+                    array.unwrap().values().to_vec()
+                })
+                .collect();
+            assert_eq!(values, vec![1, 2, 3]);
+        }
+        Ok(())
+    }
+
+    /// If the body changes after the scan got its properties, and the planner
+    /// did not check the scan, the scan fails. It must not interleave body
+    /// partitions and report them as sorted.
+    #[tokio::test]
+    async fn mirror_scan_rejects_other_body_partition_count() -> Result<()> {
+        let body = sorted(unsorted_body(2)?)?;
+        let (exec, scan) = bound_scan(Arc::clone(&body));
+        let scan = scan.with_body_properties(body.as_ref()).unwrap();
+        let _exec = MaterializedCteExec::new(
+            sorted(unsorted_body(3)?)?,
+            Arc::new(EmptyExec::new(int_schema())),
+            Arc::clone(exec.buffer()),
+        );
+        let context = Arc::new(TaskContext::default());
+        let error = collect(scan.execute(0, context)?).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has 2 partitions, but the CTE body has 3"),
+            "{error}"
         );
         Ok(())
     }
@@ -1384,6 +1653,53 @@ mod tests {
                 .collect();
             assert_eq!(values, (0..6500).collect::<Vec<_>>());
         }
+        Ok(())
+    }
+
+    /// A scan with a projection reports the properties of the body on its
+    /// own columns, and drops a hash partitioning on a column it does not read.
+    #[test]
+    fn projected_scan_mirrors_body_properties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![3, 1, 2])),
+                Arc::new(Int32Array::from(vec![6, 4, 5])),
+            ],
+        )?;
+        let body: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let b_scan = |body: &Arc<dyn ExecutionPlan>| -> Result<MaterializedCteScanExec> {
+            let (_exec, scan) = bound_scan(Arc::clone(body));
+            let b_schema = Arc::new(schema.project(&[1])?);
+            let buffer = Arc::clone(scan.buffer.as_ref().unwrap());
+            Ok(MaterializedCteScanExec::new(0, "c", b_schema, 4)
+                .with_body_projection(vec![1])?
+                .bind(buffer))
+        };
+
+        // Hash partitioning on `b`, which the scan reads as its column 0.
+        let partitioning = Partitioning::Hash(vec![col("b", &schema)?], 3);
+        let body: Arc<dyn ExecutionPlan> =
+            Arc::new(RepartitionExec::try_new(Arc::clone(&body), partitioning)?);
+        let scan = b_scan(&body)?;
+        let mirror = scan.with_body_properties(body.as_ref()).unwrap();
+        assert_eq!(
+            mirror.properties().partitioning.to_string(),
+            "Hash([b@0], 3)"
+        );
+
+        // Hash partitioning on `a`, which the scan does not read.
+        let input = Arc::clone(body.children()[0]);
+        let partitioning = Partitioning::Hash(vec![col("a", &schema)?], 3);
+        let body: Arc<dyn ExecutionPlan> =
+            Arc::new(RepartitionExec::try_new(input, partitioning)?);
+        let scan = b_scan(&body)?;
+        assert!(scan.with_body_properties(body.as_ref()).is_none());
         Ok(())
     }
 }
