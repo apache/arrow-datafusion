@@ -118,6 +118,12 @@ pub enum Partitioning {
     Hash(Vec<Arc<dyn PhysicalExpr>>, usize),
     /// Partition rows by source-declared ranges
     Range(RangePartitioning),
+    /// Provider-defined groups that colocate equal keys.
+    ///
+    /// Unlike [`Self::Hash`], this layout uses a provider-defined function and
+    /// cannot be a repartitioning target. Consumers that lack grouping support
+    /// must use [`Self::UnknownPartitioning`] with the same partition count.
+    Grouped(GroupedPartitioning),
     /// Unknown partitioning scheme with a known number of partitions
     UnknownPartitioning(usize),
 }
@@ -135,10 +141,101 @@ impl Display for Partitioning {
                 write!(f, "Hash([{phy_exprs_str}], {size})")
             }
             Partitioning::Range(range) => write!(f, "{range}"),
+            Partitioning::Grouped(grouped) => write!(
+                f,
+                "Grouped({}, {:?}, {})",
+                grouped.scheme(),
+                grouped.group_ids(),
+                grouped.partition_count()
+            ),
             Partitioning::UnknownPartitioning(size) => {
                 write!(f, "UnknownPartitioning({size})")
             }
         }
+    }
+}
+
+/// Source-defined grouping that keeps equal keys in the same output partition.
+///
+/// Equal schemes must identify the same key-to-group function and label encoding.
+/// Group IDs are unique and follow output partition order. Empty groups can
+/// retain their positions to align inputs.
+#[derive(Debug, Clone)]
+pub struct GroupedPartitioning {
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    layout: Arc<GroupLayout>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GroupLayout {
+    scheme: String,
+    group_ids: Vec<Vec<u8>>,
+}
+
+impl GroupedPartitioning {
+    /// Declare a grouping with nonempty keys, scheme, and unique group IDs.
+    pub fn try_new(
+        keys: Vec<Arc<dyn PhysicalExpr>>,
+        scheme: String,
+        group_ids: Vec<Vec<u8>>,
+    ) -> Result<Self> {
+        if keys.is_empty() || scheme.is_empty() || group_ids.is_empty() {
+            return datafusion_common::plan_err!(
+                "Grouped partitioning requires keys, a semantic scheme, and groups"
+            );
+        }
+        let unique: std::collections::HashSet<_> = group_ids.iter().collect();
+        if unique.len() != group_ids.len() {
+            return datafusion_common::plan_err!("Grouped partition IDs must be unique");
+        }
+        Ok(Self {
+            keys,
+            layout: Arc::new(GroupLayout { scheme, group_ids }),
+        })
+    }
+
+    /// Expressions that define the grouping keys.
+    pub fn keys(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.keys
+    }
+
+    /// Canonical identifier for the key-to-group function.
+    pub fn scheme(&self) -> &str {
+        &self.layout.scheme
+    }
+
+    /// Canonical group labels, in execution-partition order.
+    pub fn group_ids(&self) -> &[Vec<u8>] {
+        &self.layout.group_ids
+    }
+
+    /// Number of output partitions.
+    pub fn partition_count(&self) -> usize {
+        self.layout.group_ids.len()
+    }
+
+    /// Compare schemes and ordered group IDs. Callers check key expressions separately.
+    pub fn compatible_layout(&self, other: &Self) -> bool {
+        self.layout == other.layout
+    }
+
+    /// Remap key expressions without changing the group layout.
+    ///
+    /// Each replacement must preserve the original key value at its position.
+    pub fn with_keys(&self, keys: Vec<Arc<dyn PhysicalExpr>>) -> Result<Self> {
+        if keys.len() != self.keys.len() {
+            return datafusion_common::plan_err!("Grouped key remapping changed arity");
+        }
+        Ok(Self {
+            keys,
+            layout: Arc::clone(&self.layout),
+        })
+    }
+}
+
+impl PartialEq for GroupedPartitioning {
+    fn eq(&self, other: &Self) -> bool {
+        self.compatible_layout(other) && physical_exprs_equal(&self.keys, &other.keys)
     }
 }
 
@@ -742,6 +839,7 @@ impl Partitioning {
         match self {
             RoundRobinBatch(n) | Hash(_, n) | UnknownPartitioning(n) => *n,
             Range(range) => range.partition_count(),
+            Grouped(grouped) => grouped.partition_count(),
         }
     }
 
@@ -819,6 +917,12 @@ impl Partitioning {
                         allow_subset,
                     )
                 }
+                Partitioning::Grouped(grouped) => Self::key_satisfaction(
+                    grouped.keys(),
+                    required_exprs,
+                    eq_properties,
+                    false,
+                ),
                 Partitioning::RoundRobinBatch(_)
                 | Partitioning::UnknownPartitioning(_) => {
                     PartitioningSatisfaction::NotSatisfied
@@ -859,6 +963,7 @@ impl Partitioning {
             ),
             Self::RoundRobinBatch(_)
             | Self::Hash(_, _)
+            | Self::Grouped(_)
             | Self::UnknownPartitioning(_) => false,
         }
     }
@@ -924,6 +1029,18 @@ impl Partitioning {
                     Partitioning::Range(projected)
                 } else {
                     Partitioning::UnknownPartitioning(range.partition_count())
+                }
+            }
+            Partitioning::Grouped(grouped) => {
+                let keys = input_eq_properties
+                    .project_expressions(grouped.keys(), mapping)
+                    .collect::<Option<Vec<_>>>();
+                match keys {
+                    Some(keys) => Partitioning::Grouped(GroupedPartitioning {
+                        keys,
+                        layout: Arc::clone(&grouped.layout),
+                    }),
+                    None => Partitioning::UnknownPartitioning(grouped.partition_count()),
                 }
             }
             Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_) => {
@@ -995,6 +1112,15 @@ impl Partitioning {
                     protobuf::PhysicalHashRepartition {
                         hash_expr: ctx.encode_children_expressions(exprs)?,
                         partition_count: partition_count(*n)?,
+                    },
+                )
+            }
+            Partitioning::Grouped(grouped) => {
+                protobuf::partitioning::PartitionMethod::Grouped(
+                    protobuf::PhysicalGroupedPartitioning {
+                        keys: ctx.encode_children_expressions(grouped.keys())?,
+                        scheme: grouped.scheme().to_owned(),
+                        group_ids: grouped.group_ids().to_vec(),
                     },
                 )
             }
@@ -1070,6 +1196,18 @@ impl Partitioning {
             protobuf::partitioning::PartitionMethod::Unknown(n) => {
                 Partitioning::UnknownPartitioning(partition_count(*n)?)
             }
+            protobuf::partitioning::PartitionMethod::Grouped(grouped) => {
+                let keys = grouped
+                    .keys
+                    .iter()
+                    .map(|key| ctx.decode(key))
+                    .collect::<Result<Vec<_>>>()?;
+                Partitioning::Grouped(GroupedPartitioning::try_new(
+                    keys,
+                    grouped.scheme.clone(),
+                    grouped.group_ids.clone(),
+                )?)
+            }
             protobuf::partitioning::PartitionMethod::Range(range) => {
                 let sort_exprs = sort_exprs_try_from_proto(&range.sort_expr, ctx)?;
                 let sort_expr_count = sort_exprs.len();
@@ -1140,6 +1278,7 @@ impl PartialEq for Partitioning {
                 true
             }
             (Partitioning::Range(left), Partitioning::Range(right)) => left == right,
+            (Partitioning::Grouped(left), Partitioning::Grouped(right)) => left == right,
             _ => false,
         }
     }
@@ -3291,5 +3430,29 @@ mod partition_count_proto_tests {
             [sort_options],
         );
         assert_eq!(decoded_range.split_points(), split_points);
+    }
+}
+
+#[cfg(test)]
+mod grouped_tests {
+    use super::*;
+    use crate::expressions::Column;
+
+    #[test]
+    fn grouped_layout_requires_the_same_scheme() -> Result<()> {
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let groups = |scheme: &str| {
+            GroupedPartitioning::try_new(
+                vec![Arc::clone(&key)],
+                scheme.into(),
+                vec![vec![0], vec![2]],
+            )
+        };
+
+        assert!(
+            !groups("test:integer-modulo:4")?
+                .compatible_layout(&groups("test:other-hash:4")?)
+        );
+        Ok(())
     }
 }
