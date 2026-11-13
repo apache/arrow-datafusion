@@ -595,7 +595,7 @@ The opt-in automatic dictionary aggregation path adds these fields to public,
 exhaustively constructible structs:
 
 - `OptimizerOptions::enable_dictionary_aggregation: bool` (default `false`)
-- `CachedFileMetadata::physical_statistics: Option<PhysicalFileStatistics>`
+- `CachedFileMetadata::physical_statistics: Option<Arc<PhysicalFileStatistics>>`
 
 Downstream crates that construct these structs with exhaustive literals must
 add the corresponding fields. Use `false` for
