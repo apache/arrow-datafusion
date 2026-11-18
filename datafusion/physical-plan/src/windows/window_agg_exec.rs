@@ -485,7 +485,8 @@ pub struct WindowAggStream {
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
     baseline_metrics: BaselineMetrics,
     ordered_partition_by_indices: Vec<usize>,
-    /// Maximum number of rows emitted in a single output batch.
+    /// Maximum number of rows in an output batch, and in one call that
+    /// evaluates several partitions
     batch_size: usize,
 }
 
@@ -534,8 +535,12 @@ impl WindowAggStream {
             .collect::<Result<Vec<_>>>()?;
         let partition_points =
             evaluate_partition_ranges(batch.num_rows(), &partition_by_sort_keys)?;
-        let columns =
-            compute_window_aggregates(&self.window_expr, &batch, &partition_points)?;
+        let columns = compute_window_aggregates(
+            &self.window_expr,
+            &batch,
+            &partition_points,
+            self.batch_size,
+        )?;
 
         // combine with the original cols
         // note the setup of window aggregates is that they newly calculated window
