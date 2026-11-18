@@ -230,33 +230,6 @@ let statistics = Statistics::new_unknown(&self.schema())
     .with_num_rows(Precision::Exact(num_rows));
 ```
 
-### Materialized CTE scans have a projection
-
-`MaterializedCteScan` and `MaterializedCteScanExec` have a `projection`. It gives
-the indexes of the columns of the CTE body that the scan outputs. `None` means all
-the columns. `OptimizeProjections` uses it to remove from the body the columns
-that no scan reads.
-
-A custom optimizer rule that changes the schema of the body of a
-`MaterializedCte` must also change the `projection` of every scan of that CTE,
-because a scan reads the columns of the body by position. Use
-`MaterializedCteScan::with_body_columns` to remap a scan, and
-`MaterializedCteScan::with_body_schema` to give a scan the new types of the
-columns that it reads.
-
-The `schema` and `projection` fields of `MaterializedCteScan` are private, so
-that the two always match. Read them with `MaterializedCteScan::schema` and
-`MaterializedCteScan::projection`. Build a scan with `MaterializedCteScan::new`
-and `MaterializedCteScan::with_projection`. To build a physical scan with a
-projection, use `MaterializedCteScanExec::with_body_projection`. It returns an
-error if the projection does not have one index for each column of the scan
-schema.
-
-`LogicalPlan::check_invariants` checks that each scan of a `MaterializedCte`
-has the names and types of the columns that it reads from the body. The
-optimizer runs this check after each rule in debug builds, so a custom rule
-that does not remap the scans now fails with an error that names the rule.
-
 ### Null-aware sort-merge joins add a protobuf field
 
 `SortMergeJoinExec` now supports null-aware (`NOT IN`) semantics for
