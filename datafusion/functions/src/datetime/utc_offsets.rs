@@ -72,7 +72,6 @@ impl UtcOffsetSpans {
     }
 
     /// The epoch seconds at which the UTC offset changes, in ascending order.
-    #[cfg(test)]
     pub fn transitions(&self) -> &[i64] {
         &self.transitions
     }
