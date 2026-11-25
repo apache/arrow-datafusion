@@ -8,6 +8,7 @@ use super::{
         BuilderError, DerivedRelationBuilder, QueryBuilder, RelationBuilder,
         SelectBuilder, TableRelationBuilder, TableWithJoinsBuilder,
     },
+    dialect::TableVersionStyle,
     rewrite::{
         TableAliasRewriter, inject_column_aliases_into_subquery, normalize_union_schema,
         rewrite_plan_for_sort_on_non_projected_fields,
@@ -41,6 +42,7 @@ use datafusion_expr::{
     LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
     TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
+use datafusion_expr::{TableReadIdentity, TimeTravel};
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
 
@@ -869,6 +871,12 @@ impl Unparser<'_> {
                     self.new_ident_quoted_if_needs(scan.table_name.table().to_string()),
                 );
                 builder.name(ast::ObjectName::from(table_parts));
+                builder.version(
+                    scan.source
+                        .read_identity()
+                        .map(|identity| self.read_identity_to_sql(identity))
+                        .transpose()?,
+                );
                 relation.table(builder);
 
                 Ok(())
@@ -2335,6 +2343,69 @@ impl Unparser<'_> {
         flatten.outer(unnest.options.preserve_nulls());
 
         Ok(Some(flatten))
+    }
+
+    /// Converts the read identity of a table scan to a time travel clause.
+    /// [`TimeTravel`] identities use the syntax of the dialect, others are
+    /// unparsed by [`Dialect::read_identity_to_sql`].
+    ///
+    /// [`Dialect::read_identity_to_sql`]: super::dialect::Dialect::read_identity_to_sql
+    fn read_identity_to_sql(
+        &self,
+        identity: &dyn TableReadIdentity,
+    ) -> Result<ast::TableVersion> {
+        if let Some(version) = self.dialect.read_identity_to_sql(self, identity)? {
+            return Ok(version);
+        }
+        let Some(time_travel) = identity.downcast_ref::<TimeTravel>() else {
+            return not_impl_err!(
+                "This dialect does not support table read identity {identity}"
+            );
+        };
+        let (name, value) = match time_travel {
+            TimeTravel::AsOfVersion(value) => ("VERSION", value.clone()),
+            TimeTravel::AsOfTimestamp(ns) => (
+                "TIMESTAMP",
+                ScalarValue::TimestampNanosecond(Some(*ns), Some("UTC".into())),
+            ),
+        };
+        let value = self.expr_to_sql(&Expr::Literal(value, None))?;
+        Ok(match (self.dialect.table_version_style(), time_travel) {
+            (TableVersionStyle::At, _) => {
+                ast::TableVersion::Function(ast::Expr::Function(ast::Function {
+                    name: ast::ObjectName::from(vec![Ident::new("AT")]),
+                    uses_odbc_syntax: false,
+                    parameters: ast::FunctionArguments::None,
+                    args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: vec![ast::FunctionArg::Named {
+                            name: Ident::new(name),
+                            arg: ast::FunctionArgExpr::Expr(value),
+                            operator: ast::FunctionArgOperator::RightArrow,
+                        }],
+                        clauses: vec![],
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: vec![],
+                }))
+            }
+            (TableVersionStyle::AsOf, TimeTravel::AsOfVersion(_)) => {
+                ast::TableVersion::VersionAsOf(value)
+            }
+            (TableVersionStyle::AsOf, TimeTravel::AsOfTimestamp(_)) => {
+                ast::TableVersion::TimestampAsOf(value)
+            }
+            (TableVersionStyle::ForSystemTime, TimeTravel::AsOfTimestamp(_)) => {
+                ast::TableVersion::ForSystemTimeAsOf(value)
+            }
+            (TableVersionStyle::ForSystemTime, TimeTravel::AsOfVersion(_)) => {
+                return not_impl_err!(
+                    "This dialect does not support time travel to version {time_travel}"
+                );
+            }
+        })
     }
 
     fn is_scan_with_pushdown(scan: &TableScan) -> bool {
