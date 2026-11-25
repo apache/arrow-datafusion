@@ -661,6 +661,31 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### `FormatOptions::date_format` is now a validated `ConfigDateFormat`
+
+`FormatOptions::date_format` changed from `Option<String>` to
+`Option<ConfigDateFormat>`. The value is now checked when it is set, so
+`SET datafusion.format.date_format = '%H'` fails immediately instead of when
+query results are printed.
+
+**Who is affected:**
+
+- Code that reads or assigns `FormatOptions::date_format` directly.
+- Code that sets the value through SQL `SET` or `ConfigOptions::set` needs no
+  code changes, but invalid date formats are now rejected immediately.
+
+**Migration guide:**
+
+```rust,ignore
+// Before
+options.format.date_format = Some("%d/%m/%Y".to_string());
+let format: Option<String> = options.format.date_format.clone();
+
+// After
+options.format.date_format = Some("%d/%m/%Y".parse()?);
+let format: Option<&str> = options.format.date_format.as_ref().map(|f| f.as_str());
+```
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
