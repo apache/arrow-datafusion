@@ -663,6 +663,38 @@ impl SessionState {
         query.statement_to_plan(statement)
     }
 
+    /// Returns an [`ExprSimplifier`] for expressions over `df_schema`.
+    fn expr_simplifier(&self, df_schema: &DFSchema) -> ExprSimplifier {
+        let simplify_context = SimplifyContext::builder()
+            .with_schema(Arc::new(df_schema.clone()))
+            .with_config_options(Arc::clone(self.config_options()))
+            .with_query_execution_start_time(
+                self.execution_props().query_execution_start_time,
+            )
+            .build();
+        ExprSimplifier::new(simplify_context)
+    }
+
+    /// Applies type coercion and this session's function rewrites to `expr`.
+    fn coerce_and_rewrite(
+        &self,
+        simplifier: &ExprSimplifier,
+        expr: Expr,
+        df_schema: &DFSchema,
+    ) -> datafusion_common::Result<Expr> {
+        let config_options = self.config_options();
+        // apply type coercion here to ensure types match
+        let mut expr = simplifier.coerce(expr, df_schema)?;
+
+        // rewrite Exprs to functions if necessary
+        for rewrite in self.inner.analyzer.function_rewrites() {
+            expr = expr
+                .transform_up(|expr| rewrite.rewrite(expr, df_schema, config_options))?
+                .data;
+        }
+        Ok(expr)
+    }
+
     #[cfg(feature = "sql")]
     fn get_parser_options(&self) -> ParserOptions {
         let sql_parser_options = &self.config().options().sql_parser;
@@ -898,24 +930,8 @@ impl SessionState {
         expr: Expr,
         df_schema: &DFSchema,
     ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
-        let config_options = self.config_options();
-        let simplify_context = SimplifyContext::builder()
-            .with_schema(Arc::new(df_schema.clone()))
-            .with_config_options(Arc::clone(config_options))
-            .with_query_execution_start_time(
-                self.execution_props().query_execution_start_time,
-            )
-            .build();
-        let simplifier = ExprSimplifier::new(simplify_context);
-        // apply type coercion here to ensure types match
-        let mut expr = simplifier.coerce(expr, df_schema)?;
-
-        // rewrite Exprs to functions if necessary
-        for rewrite in self.inner.analyzer.function_rewrites() {
-            expr = expr
-                .transform_up(|expr| rewrite.rewrite(expr, df_schema, config_options))?
-                .data;
-        }
+        let simplifier = self.expr_simplifier(df_schema);
+        let expr = self.coerce_and_rewrite(&simplifier, expr, df_schema)?;
         create_physical_expr(
             &expr,
             df_schema,
