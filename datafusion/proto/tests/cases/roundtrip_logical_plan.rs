@@ -86,6 +86,7 @@ use datafusion_expr::{
     TryCast, Volatility, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowFunctionDefinition, WindowUDF, WindowUDFImpl, WriteOp,
 };
+use datafusion_expr::{TableReadIdentity, TimeTravel};
 use datafusion_functions_aggregate::average::avg_udaf;
 use datafusion_functions_aggregate::expr_fn::{
     approx_distinct, array_agg, avg, avg_distinct, bit_and, bit_or, bit_xor, bool_and,
@@ -3816,6 +3817,153 @@ async fn roundtrip_empty_table_scan() -> Result<()> {
     assert_eq!(
         format!("{}", plan.display_indent_schema()),
         format!("{}", restored.display_indent_schema()),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_table_scan_with_time_travel_identity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let ctx = SessionContext::new();
+
+    for time_travel in [
+        TimeTravel::AsOfVersion(ScalarValue::Int64(Some(3))),
+        TimeTravel::AsOfVersion(ScalarValue::from("v1")),
+        TimeTravel::AsOfTimestamp(1_704_067_200_000_000_000),
+    ] {
+        let table = Arc::new(
+            EmptyTable::new(Arc::clone(&schema))
+                .with_read_identity(Some(Arc::new(time_travel.clone()))),
+        );
+        let plan = LogicalPlanBuilder::scan(
+            "empty",
+            Arc::new(DefaultTableSource::new(table)),
+            None,
+        )?
+        .build()?;
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let restored = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        // `TableScan` equality includes the read identity of its source
+        assert_eq!(plan, restored);
+        let LogicalPlan::TableScan(scan) = restored else {
+            panic!("expected a TableScan");
+        };
+        assert_eq!(
+            scan.source.read_identity(),
+            Some(&time_travel as &dyn TableReadIdentity)
+        );
+    }
+    Ok(())
+}
+
+/// A table read identity for a number of seconds before the start of the
+/// query
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OffsetIdentity(i64);
+
+impl fmt::Display for OffsetIdentity {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "offset {}", self.0)
+    }
+}
+
+impl TableReadIdentity for OffsetIdentity {}
+
+/// Encodes [`OffsetIdentity`]s
+#[derive(Debug)]
+struct OffsetIdentityCodec {}
+
+impl LogicalExtensionCodec for OffsetIdentityCodec {
+    fn try_decode(
+        &self,
+        _buf: &[u8],
+        _inputs: &[LogicalPlan],
+        _ctx: &TaskContext,
+    ) -> Result<Extension> {
+        not_impl_err!("No extension codec provided")
+    }
+
+    fn try_encode(&self, _node: &Extension, _buf: &mut Vec<u8>) -> Result<()> {
+        not_impl_err!("No extension codec provided")
+    }
+
+    fn try_decode_table_provider(
+        &self,
+        _buf: &[u8],
+        _table_ref: &TableReference,
+        _schema: SchemaRef,
+        _ctx: &TaskContext,
+    ) -> Result<Arc<dyn TableProvider>> {
+        not_impl_err!("No table provider codec provided")
+    }
+
+    fn try_encode_table_provider(
+        &self,
+        _table_ref: &TableReference,
+        _node: Arc<dyn TableProvider>,
+        _buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        not_impl_err!("No table provider codec provided")
+    }
+
+    fn try_decode_read_identity(&self, buf: &[u8]) -> Result<Arc<dyn TableReadIdentity>> {
+        let offset = buf
+            .try_into()
+            .map_err(|_| internal_datafusion_err!("Invalid offset identity"))?;
+        Ok(Arc::new(OffsetIdentity(i64::from_le_bytes(offset))))
+    }
+
+    fn try_encode_read_identity(
+        &self,
+        identity: &dyn TableReadIdentity,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let Some(OffsetIdentity(offset)) = identity.downcast_ref() else {
+            return not_impl_err!("Unsupported table read identity {identity}");
+        };
+        buf.extend_from_slice(&offset.to_le_bytes());
+        Ok(())
+    }
+}
+
+// Read identities other than `TimeTravel` are encoded with the
+// `LogicalExtensionCodec`
+#[tokio::test]
+async fn roundtrip_table_scan_with_read_identity_extension() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let identity = OffsetIdentity(-60);
+    let table = Arc::new(
+        EmptyTable::new(schema).with_read_identity(Some(Arc::new(OffsetIdentity(-60)))),
+    );
+    let plan = LogicalPlanBuilder::scan(
+        "empty",
+        Arc::new(DefaultTableSource::new(table)),
+        None,
+    )?
+    .build()?;
+    let ctx = SessionContext::new();
+    let codec = OffsetIdentityCodec {};
+
+    let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &codec)?;
+    let restored =
+        logical_plan_from_bytes_with_extension_codec(&bytes, &ctx.task_ctx(), &codec)?;
+    assert_eq!(plan, restored);
+    let LogicalPlan::TableScan(scan) = restored else {
+        panic!("expected a TableScan");
+    };
+    assert_eq!(
+        scan.source.read_identity(),
+        Some(&identity as &dyn TableReadIdentity)
+    );
+
+    // Without a codec for it, the identity cannot be encoded
+    let err = logical_plan_to_bytes(&plan).unwrap_err().strip_backtrace();
+    assert_eq!(
+        err,
+        "This feature is not implemented: LogicalExtensionCodec is not provided for table read identity offset -60"
     );
     Ok(())
 }

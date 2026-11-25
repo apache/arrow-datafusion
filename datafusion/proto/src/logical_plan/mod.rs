@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -59,6 +60,7 @@ use datafusion_expr::{
         TableScan, TableScanBuilder, Values, Window,
     },
 };
+use datafusion_expr::{TableReadIdentity, TimeTravel};
 use datafusion_proto_common::protobuf_common;
 
 use self::to_proto::{serialize_expr, serialize_exprs};
@@ -124,7 +126,7 @@ macro_rules! dispatch_logical_plan {
     };
 }
 
-pub trait LogicalExtensionCodec: Debug + Send + Sync + std::any::Any {
+pub trait LogicalExtensionCodec: Debug + Send + Sync + Any {
     fn try_decode(
         &self,
         buf: &[u8],
@@ -207,6 +209,28 @@ pub trait LogicalExtensionCodec: Debug + Send + Sync + std::any::Any {
 
     fn try_encode_udwf(&self, _node: &WindowUDF, _buf: &mut Vec<u8>) -> Result<()> {
         Ok(())
+    }
+
+    /// Decodes a [`TableReadIdentity`] encoded by
+    /// [`Self::try_encode_read_identity`]
+    fn try_decode_read_identity(
+        &self,
+        _buf: &[u8],
+    ) -> Result<Arc<dyn TableReadIdentity>> {
+        not_impl_err!("LogicalExtensionCodec is not provided for table read identities")
+    }
+
+    /// Encodes a [`TableReadIdentity`] other than [`TimeTravel`], which is
+    /// encoded by DataFusion, to be decoded by
+    /// [`Self::try_decode_read_identity`]
+    fn try_encode_read_identity(
+        &self,
+        identity: &dyn TableReadIdentity,
+        _buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        not_impl_err!(
+            "LogicalExtensionCodec is not provided for table read identity {identity}"
+        )
     }
 }
 
@@ -358,6 +382,73 @@ fn from_table_reference(
     })?;
 
     Ok(TableReference::try_from(table_ref.clone())?)
+}
+
+fn from_read_identity(
+    identity: Option<&protobuf::TableReadIdentity>,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<Option<Arc<dyn TableReadIdentity>>> {
+    use protobuf::table_read_identity::TableReadIdentityEnum;
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    let identity: Arc<dyn TableReadIdentity> = match identity
+        .table_read_identity_enum
+        .as_ref()
+        .ok_or_else(|| proto_error("Missing required field in protobuf"))?
+    {
+        TableReadIdentityEnum::TimeTravel(time_travel) => {
+            use protobuf::time_travel::TimeTravelEnum;
+            Arc::new(
+                match time_travel
+                    .time_travel_enum
+                    .as_ref()
+                    .ok_or_else(|| proto_error("Missing required field in protobuf"))?
+                {
+                    TimeTravelEnum::AsOfVersion(value) => {
+                        TimeTravel::AsOfVersion(value.try_into()?)
+                    }
+                    TimeTravelEnum::AsOfTimestamp(ns) => TimeTravel::AsOfTimestamp(*ns),
+                },
+            )
+        }
+        TableReadIdentityEnum::Extension(buf) => {
+            extension_codec.try_decode_read_identity(buf)?
+        }
+    };
+    Ok(Some(identity))
+}
+
+fn to_read_identity(
+    identity: Option<&dyn TableReadIdentity>,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<Option<protobuf::TableReadIdentity>> {
+    use protobuf::table_read_identity::TableReadIdentityEnum;
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    let identity = match identity.downcast_ref::<TimeTravel>() {
+        Some(time_travel) => {
+            use protobuf::time_travel::TimeTravelEnum;
+            let time_travel_enum = match time_travel {
+                TimeTravel::AsOfVersion(value) => {
+                    TimeTravelEnum::AsOfVersion(value.try_into()?)
+                }
+                TimeTravel::AsOfTimestamp(ns) => TimeTravelEnum::AsOfTimestamp(*ns),
+            };
+            TableReadIdentityEnum::TimeTravel(protobuf::TimeTravel {
+                time_travel_enum: Some(time_travel_enum),
+            })
+        }
+        None => {
+            let mut buf = vec![];
+            extension_codec.try_encode_read_identity(identity, &mut buf)?;
+            TableReadIdentityEnum::Extension(buf)
+        }
+    };
+    Ok(Some(protobuf::TableReadIdentity {
+        table_read_identity_enum: Some(identity),
+    }))
 }
 
 /// Converts [LogicalPlan::TableScan] to [TableSource]
@@ -672,9 +763,14 @@ impl AsLogicalPlan for LogicalPlanNode {
                         .with_listing_options(options)
                         .with_schema(Arc::new(schema));
 
-                let provider = ListingTable::try_new(config)?.with_cache(
-                    ctx.runtime_env().cache_manager.get_file_statistic_cache(),
-                );
+                let provider = ListingTable::try_new(config)?
+                    .with_cache(
+                        ctx.runtime_env().cache_manager.get_file_statistic_cache(),
+                    )
+                    .with_read_identity(from_read_identity(
+                        scan.read_identity.as_ref(),
+                        extension_codec,
+                    )?);
 
                 let table_name =
                     from_table_reference(scan.table_name.as_ref(), "ListingTableScan")?;
@@ -725,6 +821,18 @@ impl AsLogicalPlan for LogicalPlanNode {
                     schema,
                     ctx,
                 )?;
+                // The codec restores the identity as part of the provider's
+                // state. Fail rather than silently reading other data.
+                let identity =
+                    from_read_identity(scan.read_identity.as_ref(), extension_codec)?;
+                if provider.read_identity() != identity.as_deref() {
+                    return internal_err!(
+                        "Decoded table provider for '{table_name}' reads identity {:?}, \
+                         but {:?} was encoded",
+                        provider.read_identity(),
+                        identity
+                    );
+                }
 
                 let table_scan =
                     TableScanBuilder::new(table_name, provider_as_source(provider))
@@ -1223,7 +1331,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                     None
                 };
 
-                let provider = ViewTable::new(input, definition);
+                let provider = ViewTable::new(input, definition).with_read_identity(
+                    from_read_identity(scan.read_identity.as_ref(), extension_codec)?,
+                );
 
                 let table_name =
                     from_table_reference(scan.table_name.as_ref(), "ViewScan")?;
@@ -1371,7 +1481,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let table_name =
                     from_table_reference(scan.table_name.as_ref(), "EmptyTableScan")?;
 
-                let provider = Arc::new(EmptyTable::new(Arc::clone(&schema)));
+                let provider =
+                    Arc::new(EmptyTable::new(Arc::clone(&schema)).with_read_identity(
+                        from_read_identity(scan.read_identity.as_ref(), extension_codec)?,
+                    ));
 
                 let table_scan =
                     TableScanBuilder::new(table_name, provider_as_source(provider))
@@ -1434,6 +1547,8 @@ impl AsLogicalPlan for LogicalPlanNode {
             }) => {
                 let provider = source_as_provider(source)?;
                 let schema = provider.schema();
+                let read_identity =
+                    to_read_identity(source.read_identity(), extension_codec)?;
 
                 let projection = match projection {
                     None => None,
@@ -1565,6 +1680,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 file_sort_order: exprs_vec,
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
+                                read_identity,
                             },
                         )),
                     })
@@ -1590,6 +1706,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                     .unwrap_or_default(),
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
+                                read_identity,
                             },
                         ))),
                     })
@@ -1620,6 +1737,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 schema: Some(schema),
                                 projection,
                                 filters,
+                                read_identity,
                             },
                         )),
                     })
@@ -1639,6 +1757,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         custom_table_data: bytes,
                         fetch: fetch.map(|f| f as u64),
                         skip: skip.map(|o| o as u64),
+                        read_identity,
                     });
                     let node = LogicalPlanNode {
                         logical_plan_type: Some(scan),

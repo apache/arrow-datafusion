@@ -93,6 +93,8 @@ message ListingTableScanNode {
   optional uint64 fetch = 17;
   // Optional number of rows to skip.
   optional uint64 skip = 18;
+  // Identifies the data the table scan reads, such as a version of the table.
+  TableReadIdentity read_identity = 19;
 }
 
 message ViewTableScanNode {
@@ -106,6 +108,8 @@ message ViewTableScanNode {
   optional uint64 fetch = 7;
   // Optional number of rows to skip.
   optional uint64 skip = 8;
+  // Identifies the data the table scan reads, such as a version of the table.
+  TableReadIdentity read_identity = 9;
 }
 
 // Logical Plan to Scan a CustomTableProvider registered at runtime
@@ -120,6 +124,8 @@ message CustomTableScanNode {
   optional uint64 fetch = 7;
   // Optional number of rows to skip.
   optional uint64 skip = 8;
+  // Identifies the data the table scan reads, such as a version of the table.
+  TableReadIdentity read_identity = 9;
 }
 
 message ProjectionNode {
@@ -877,6 +883,27 @@ message TableReference {
     BareTableReference bare = 1;
     PartialTableReference partial = 2;
     FullTableReference full = 3;
+  }
+}
+
+// Identifies the data a table scan reads, such as a version of the table
+message TableReadIdentity {
+  oneof table_read_identity_enum {
+    TimeTravel time_travel = 1;
+    // An identity defined outside DataFusion, encoded by a
+    // LogicalExtensionCodec
+    bytes extension = 2;
+  }
+}
+
+// The state of a table read in a time travel query
+message TimeTravel {
+  oneof time_travel_enum {
+    // A catalog specific version identifier, such as a snapshot id, a tag or
+    // a commit hash
+    datafusion_common.ScalarValue as_of_version = 1;
+    // A point in time, in nanoseconds since the Unix epoch (UTC)
+    int64 as_of_timestamp = 2;
   }
 }
 
@@ -1769,6 +1796,8 @@ message EmptyTableScanNode {
   datafusion_common.Schema schema = 2;
   ProjectionColumns projection = 3;
   repeated LogicalExprNode filters = 4;
+  // Identifies the data the table scan reads, such as a version of the table.
+  TableReadIdentity read_identity = 5;
 }
 
 enum GenerateSeriesName {

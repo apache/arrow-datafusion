@@ -129,6 +129,9 @@ pub struct ListingTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "18")]
     pub skip: ::core::option::Option<u64>,
+    /// Identifies the data the table scan reads, such as a version of the table.
+    #[prost(message, optional, tag = "19")]
+    pub read_identity: ::core::option::Option<TableReadIdentity>,
     #[prost(
         oneof = "listing_table_scan_node::FileFormatType",
         tags = "10, 11, 12, 15, 16"
@@ -171,6 +174,9 @@ pub struct ViewTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "8")]
     pub skip: ::core::option::Option<u64>,
+    /// Identifies the data the table scan reads, such as a version of the table.
+    #[prost(message, optional, tag = "9")]
+    pub read_identity: ::core::option::Option<TableReadIdentity>,
 }
 /// Logical Plan to Scan a CustomTableProvider registered at runtime
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -191,6 +197,9 @@ pub struct CustomTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "8")]
     pub skip: ::core::option::Option<u64>,
+    /// Identifies the data the table scan reads, such as a version of the table.
+    #[prost(message, optional, tag = "9")]
+    pub read_identity: ::core::option::Option<TableReadIdentity>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProjectionNode {
@@ -1386,6 +1395,45 @@ pub mod table_reference {
         Partial(super::PartialTableReference),
         #[prost(message, tag = "3")]
         Full(super::FullTableReference),
+    }
+}
+/// Identifies the data a table scan reads, such as a version of the table
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TableReadIdentity {
+    #[prost(oneof = "table_read_identity::TableReadIdentityEnum", tags = "1, 2")]
+    pub table_read_identity_enum: ::core::option::Option<
+        table_read_identity::TableReadIdentityEnum,
+    >,
+}
+/// Nested message and enum types in `TableReadIdentity`.
+pub mod table_read_identity {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum TableReadIdentityEnum {
+        #[prost(message, tag = "1")]
+        TimeTravel(super::TimeTravel),
+        /// An identity defined outside DataFusion, encoded by a
+        /// LogicalExtensionCodec
+        #[prost(bytes, tag = "2")]
+        Extension(::prost::alloc::vec::Vec<u8>),
+    }
+}
+/// The state of a table read in a time travel query
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TimeTravel {
+    #[prost(oneof = "time_travel::TimeTravelEnum", tags = "1, 2")]
+    pub time_travel_enum: ::core::option::Option<time_travel::TimeTravelEnum>,
+}
+/// Nested message and enum types in `TimeTravel`.
+pub mod time_travel {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum TimeTravelEnum {
+        /// A catalog specific version identifier, such as a snapshot id, a tag or
+        /// a commit hash
+        #[prost(message, tag = "1")]
+        AsOfVersion(super::super::datafusion_common::ScalarValue),
+        /// A point in time, in nanoseconds since the Unix epoch (UTC)
+        #[prost(int64, tag = "2")]
+        AsOfTimestamp(i64),
     }
 }
 /// PhysicalPlanNode is a nested type
@@ -2674,6 +2722,9 @@ pub struct EmptyTableScanNode {
     pub projection: ::core::option::Option<ProjectionColumns>,
     #[prost(message, repeated, tag = "4")]
     pub filters: ::prost::alloc::vec::Vec<LogicalExprNode>,
+    /// Identifies the data the table scan reads, such as a version of the table.
+    #[prost(message, optional, tag = "5")]
+    pub read_identity: ::core::option::Option<TableReadIdentity>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GenerateSeriesArgsContainsNull {
