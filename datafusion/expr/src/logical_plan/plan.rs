@@ -2230,7 +2230,11 @@ impl LogicalPlan {
                             _ => "".to_string(),
                         };
 
-                        write!(f, "TableScan: {table_name}{projected_fields}")?;
+                        write!(f, "TableScan: {table_name}")?;
+                        if let Some(identity) = source.read_identity() {
+                            write!(f, "@{identity}")?;
+                        }
+                        write!(f, "{projected_fields}")?;
 
                         if !filters.is_empty() {
                             let mut full_filter = vec![];
@@ -3324,6 +3328,7 @@ impl Debug for TableScan {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.debug_struct("TableScan")
             .field("table_name", &self.table_name)
+            .field("read_identity", &self.source.read_identity())
             .field("source", &"...")
             .field("projection", &self.projection)
             .field("projected_schema", &self.projected_schema)
@@ -3342,13 +3347,15 @@ impl PartialEq for TableScan {
             && self.filters == other.filters
             && self.fetch == other.fetch
             && self.skip == other.skip
+            && self.source.read_identity() == other.source.read_identity()
     }
 }
 
 impl Eq for TableScan {}
 
 // Manual implementation needed because of `source` and `projected_schema` fields.
-// Comparison excludes these field.
+// Comparison excludes these fields. Scans that only differ in the read
+// identity of their `source` are incomparable.
 impl PartialOrd for TableScan {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         #[derive(PartialEq, PartialOrd)]
@@ -3393,6 +3400,7 @@ impl Hash for TableScan {
         self.filters.hash(state);
         self.fetch.hash(state);
         self.skip.hash(state);
+        self.source.read_identity().hash(state);
     }
 }
 

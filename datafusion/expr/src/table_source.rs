@@ -6,6 +6,7 @@
 
 use crate::{Expr, LogicalPlan};
 
+use crate::TableReadIdentity;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Constraints, Result};
 
@@ -119,6 +120,15 @@ pub trait TableSource: Any + Sync + Send {
 
     /// Get the default value for a column, if available.
     fn get_column_default(&self, _column: &str) -> Option<&Expr> {
+        None
+    }
+
+    /// Identifies the data this source reads, see [`TableReadIdentity`] and
+    /// [`TableProvider::read_identity`]. `None` means the source does not
+    /// identify what it reads.
+    ///
+    /// [`TableProvider::read_identity`]: https://docs.rs/datafusion/latest/datafusion/datasource/trait.TableProvider.html#method.read_identity
+    fn read_identity(&self) -> Option<&dyn TableReadIdentity> {
         None
     }
 }

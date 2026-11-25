@@ -7,6 +7,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::TableRequest;
 use crate::expr::NullTreatment;
 #[cfg(feature = "sql")]
 use crate::logical_plan::LogicalPlan;
@@ -17,7 +18,7 @@ use crate::{
 use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
-    DFSchema, Result, TableReference, config::ConfigOptions,
+    DFSchema, Result, ScalarValue, TableReference, config::ConfigOptions,
     file_options::file_type::FileType, not_impl_err,
 };
 #[cfg(feature = "sql")]
@@ -31,6 +32,25 @@ use sqlparser::ast::{Expr as SQLExpr, Ident, ObjectName, TableAlias, TableFactor
 pub trait ContextProvider {
     /// Returns a table by reference, if it exists
     fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>>;
+
+    /// Returns a table by reference that serves `request`, if it exists.
+    ///
+    /// If the returned source reads different data than
+    /// [`Self::get_table_source`] would, it must report what it reads from
+    /// [`TableSource::read_identity`].
+    ///
+    /// The default implementation returns [`Self::get_table_source`] for an
+    /// empty request, and a "not implemented" error otherwise.
+    fn get_table_source_with_request(
+        &self,
+        name: TableReference,
+        request: &TableRequest,
+    ) -> Result<Arc<dyn TableSource>> {
+        if request.is_empty() {
+            return self.get_table_source(name);
+        }
+        not_impl_err!("Table '{name}' does not support the request: {request}")
+    }
 
     /// Return the type of a file based on its extension (e.g. `.parquet`)
     ///
@@ -74,6 +94,24 @@ pub trait ContextProvider {
         not_impl_err!("Recursive CTE is not implemented")
     }
 
+    /// Evaluates a constant expression to a [`ScalarValue`].
+    ///
+    /// An expression is constant if it has the same value for every row of a
+    /// query: it does not reference any columns or parameters, and does not
+    /// call volatile functions such as `random()`. Deterministic functions
+    /// and functions whose value is fixed for the duration of a query, such
+    /// as `now()`, are allowed.
+    ///
+    /// The result may be a null value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the expression is not constant, such as when it
+    /// references a column, or if evaluating it fails, such as for `1 / 0`.
+    fn evaluate_const_expr(&self, expr: Expr) -> Result<ScalarValue> {
+        not_impl_err!("Evaluating constant expressions is not supported: {expr}")
+    }
+
     /// Return [`ExprPlanner`] extensions for planning expressions
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
         &[]
@@ -82,6 +120,13 @@ pub trait ContextProvider {
     /// Return [`RelationPlanner`] extensions for planning table factors
     #[cfg(feature = "sql")]
     fn get_relation_planners(&self) -> &[Arc<dyn RelationPlanner>] {
+        &[]
+    }
+
+    /// Return [`TableRequestPlanner`] extensions for determining what a table
+    /// factor asks of its table, in the order they are applied
+    #[cfg(feature = "sql")]
+    fn get_table_request_planners(&self) -> &[Arc<dyn TableRequestPlanner>] {
         &[]
     }
 
@@ -417,6 +462,114 @@ pub trait RelationPlanner: Debug + Send + Sync {
         relation: TableFactor,
         context: &mut dyn RelationPlannerContext,
     ) -> Result<RelationPlanning>;
+}
+
+/// Determines what a SQL table factor asks of its table, as a
+/// [`TableRequest`].
+///
+/// Requests are determined before the tables of a query are retrieved from
+/// the catalog, so the catalog can return a table that serves the request, see
+/// [`ContextProvider::get_table_source_with_request`]. A [`RelationPlanner`]
+/// that plans a table factor itself, during planning, can only use the table
+/// as it was retrieved.
+///
+/// Planners are registered with [`SessionContext::register_table_request_planner`].
+///
+/// # Example
+///
+/// A planner that maps a table hint giving the number of partitions to scan
+/// a table with, such as `SELECT * FROM t WITH (2 * 4)`, to a request entry:
+///
+/// ```
+/// # use std::fmt::{Display, Formatter};
+/// # use datafusion_common::{Result, ScalarValue, TableReference};
+/// # use datafusion_expr::{TableRequest, TableRequestEntry};
+/// # use datafusion_expr::planner::{TableRequestContext, TableRequestPlanner};
+/// # use sqlparser::ast::TableFactor;
+/// /// Asks to scan the table with the given number of partitions
+/// #[derive(Debug, PartialEq, Eq, Hash)]
+/// struct ScanPartitions(ScalarValue);
+///
+/// impl Display for ScanPartitions {
+///     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+///         write!(f, "{} partitions", self.0)
+///     }
+/// }
+///
+/// impl TableRequestEntry for ScanPartitions {}
+///
+/// #[derive(Debug)]
+/// struct ScanPartitionsHintPlanner;
+///
+/// impl TableRequestPlanner for ScanPartitionsHintPlanner {
+///     fn plan_table_request(
+///         &self,
+///         _table: &TableReference,
+///         relation: &TableFactor,
+///         context: &dyn TableRequestContext,
+///         request: &mut TableRequest,
+///     ) -> Result<()> {
+///         let TableFactor::Table { with_hints, .. } = relation else {
+///             return Ok(());
+///         };
+///         if let [hint] = with_hints.as_slice() {
+///             let partitions = context.evaluate_const_expr(hint.clone())?;
+///             request.insert(ScanPartitions(partitions));
+///         }
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// [`SessionContext::register_table_request_planner`]: https://docs.rs/datafusion/latest/datafusion/execution/context/struct.SessionContext.html#method.register_table_request_planner
+#[cfg(feature = "sql")]
+pub trait TableRequestPlanner: Debug + Send + Sync {
+    /// Adds the entries for `relation` to `request`.
+    ///
+    /// `table` is the table or view the table factor references, normalized
+    /// but not resolved against the default catalog and schema, so `t` and
+    /// `public.t` are different references.
+    ///
+    /// Planners are applied in registration order, starting from an empty
+    /// request, so a planner sees, and may replace or remove, the entries of
+    /// the planners registered before it. A planner leaves syntax it does not
+    /// support to other planners.
+    ///
+    /// This is called for table factors that name a table or view: before
+    /// planning, to fetch the table from the catalog, when the table factor is
+    /// planned by DataFusion's default logic, and when a statement is
+    /// prepared, to check its requests. As it may be called more than once for
+    /// the same table factor, it must produce the same entries each time. It
+    /// is not called for references to CTEs, nor during planning for table
+    /// factors that a [`RelationPlanner`] plans itself.
+    fn plan_table_request(
+        &self,
+        table: &TableReference,
+        relation: &TableFactor,
+        context: &dyn TableRequestContext,
+        request: &mut TableRequest,
+    ) -> Result<()>;
+}
+
+/// Provides utilities for [`TableRequestPlanner::plan_table_request`] to
+/// interact with DataFusion's SQL planner.
+///
+/// Requests are determined before the tables of a query are retrieved from
+/// the catalog, so unlike [`RelationPlannerContext`], this context cannot
+/// plan relations or look up tables.
+#[cfg(feature = "sql")]
+pub trait TableRequestContext {
+    /// Evaluates a constant SQL expression, such as the `1 + 1` of
+    /// `VERSION AS OF 1 + 1`, to a [`ScalarValue`]. See
+    /// [`ContextProvider::evaluate_const_expr`] for which expressions are
+    /// constant. The result may be null.
+    ///
+    /// Returns an error if the expression is not constant, or if evaluating
+    /// it fails. Parameters, such as `$1`, are not supported. In a prepared
+    /// statement, the expression must also not depend on the time of
+    /// execution, such as with `now()`: the request is determined when the
+    /// statement is prepared, not when it is executed.
+    fn evaluate_const_expr(&self, expr: SQLExpr) -> Result<ScalarValue>;
 }
 
 /// Provides utilities for relation planners to interact with DataFusion's SQL

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arrow::datatypes::*;
 use async_trait::async_trait;
 use datafusion_common::{Result, project_schema};
+use datafusion_expr::TableReadIdentity;
 use datafusion_expr::{Expr, TableType};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::empty::EmptyExec;
@@ -22,6 +23,7 @@ use crate::TableProvider;
 pub struct EmptyTable {
     schema: SchemaRef,
     partitions: usize,
+    read_identity: Option<Arc<dyn TableReadIdentity>>,
 }
 
 impl EmptyTable {
@@ -30,7 +32,22 @@ impl EmptyTable {
         Self {
             schema,
             partitions: 1,
+            read_identity: None,
         }
+    }
+
+    /// Sets the [`TableReadIdentity`] reported by
+    /// [`TableProvider::read_identity`], which identifies the data this
+    /// provider reads.
+    ///
+    /// This only labels the provider, it does not change the data it reads:
+    /// the provider must already be set up to read that data.
+    pub fn with_read_identity(
+        mut self,
+        read_identity: Option<Arc<dyn TableReadIdentity>>,
+    ) -> Self {
+        self.read_identity = read_identity;
+        self
     }
 
     /// Creates a new EmptyTable with specified partition number.
@@ -48,6 +65,10 @@ impl TableProvider for EmptyTable {
 
     fn table_type(&self) -> TableType {
         TableType::Base
+    }
+
+    fn read_identity(&self) -> Option<&dyn TableReadIdentity> {
+        self.read_identity.as_deref()
     }
 
     async fn scan(

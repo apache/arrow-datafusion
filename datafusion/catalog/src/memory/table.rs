@@ -26,6 +26,7 @@ use datafusion_datasource::memory::{MemSink, MemorySourceConfig};
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
+use datafusion_expr::TableReadIdentity;
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, SortExpr, TableType};
@@ -70,6 +71,7 @@ pub struct MemTable {
     /// Optional pre-known sort order(s). Must be `SortExpr`s.
     /// inserting data into this table removes the order
     pub sort_order: Arc<Mutex<Vec<Vec<SortExpr>>>>,
+    read_identity: Option<Arc<dyn TableReadIdentity>>,
 }
 
 impl MemTable {
@@ -103,7 +105,22 @@ impl MemTable {
             constraints: Constraints::default(),
             column_defaults: HashMap::new(),
             sort_order: Arc::new(Mutex::new(vec![])),
+            read_identity: None,
         })
+    }
+
+    /// Sets the [`TableReadIdentity`] reported by
+    /// [`TableProvider::read_identity`], which identifies the data this
+    /// provider reads.
+    ///
+    /// This only labels the provider, it does not change the data it reads:
+    /// the provider must already be set up to read that data.
+    pub fn with_read_identity(
+        mut self,
+        read_identity: Option<Arc<dyn TableReadIdentity>>,
+    ) -> Self {
+        self.read_identity = read_identity;
+        self
     }
 
     /// Assign constraints
@@ -176,6 +193,10 @@ impl TableProvider for MemTable {
 
     fn constraints(&self) -> Option<&Constraints> {
         Some(&self.constraints)
+    }
+
+    fn read_identity(&self) -> Option<&dyn TableReadIdentity> {
+        self.read_identity.as_deref()
     }
 
     fn table_type(&self) -> TableType {

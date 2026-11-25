@@ -6,6 +6,7 @@
 
 use crate::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
 use async_trait::async_trait;
+use datafusion_expr::TableRequest;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -136,6 +137,17 @@ impl SchemaProvider for DynamicFileSchemaProvider {
         }
 
         self.factory.try_new(name).await
+    }
+
+    async fn table_with_request(
+        &self,
+        name: &str,
+        request: &TableRequest,
+    ) -> datafusion_common::Result<Option<Arc<dyn TableProvider>>> {
+        if request.is_empty() {
+            return self.table(name).await;
+        }
+        self.inner.table_with_request(name, request).await
     }
 
     fn register_table(

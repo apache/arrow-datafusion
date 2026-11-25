@@ -853,6 +853,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .map(|t| self.convert_data_type_to_field(&t))
                     .collect::<Result<_>>()?;
 
+                self.check_prepared_table_requests(&statement)?;
+
                 // Create planner context with parameters
                 let mut planner_context = PlannerContext::new()
                     .with_prepare_param_data_types(
@@ -1648,11 +1650,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         if !table_factor.joins.is_empty() {
             return not_impl_err!("DELETE FROM only supports single table, got: joins");
         }
-        let TableFactor::Table { name, .. } = table_factor.relation else {
+        let TableFactor::Table { name, version, .. } = table_factor.relation else {
             return not_impl_err!(
                 "DELETE FROM only supports single table, got: {table_factor:?}"
             );
         };
+        // DML targets are retrieved without a table request, so the clause
+        // would be ignored and the current state of the table modified
+        if version.is_some() {
+            return not_impl_err!("DELETE target time travel clauses are not supported");
+        }
 
         Ok(name)
     }
@@ -2322,6 +2329,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         predicate_expr: Option<SQLExpr>,
     ) -> Result<LogicalPlan> {
         let (table_name, table_alias) = match &table.relation {
+            // DML targets are retrieved without a table request, so the clause
+            // would be ignored and the current state of the table modified
+            TableFactor::Table {
+                version: Some(_), ..
+            } => {
+                return not_impl_err!(
+                    "UPDATE target time travel clauses are not supported"
+                );
+            }
             TableFactor::Table { name, alias, .. } => (name.clone(), alias.clone()),
             _ => plan_err!("Cannot update non-table relation!")?,
         };

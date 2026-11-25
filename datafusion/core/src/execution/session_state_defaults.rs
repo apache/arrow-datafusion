@@ -23,6 +23,8 @@ use datafusion_execution::config::SessionConfig;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_expr::planner::ExprPlanner;
+#[cfg(feature = "sql")]
+use datafusion_expr::planner::TableRequestPlanner;
 use datafusion_expr::registry::ExtensionTypeRegistrationRef;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
 use std::collections::HashMap;
@@ -87,6 +89,12 @@ impl SessionStateDefaults {
         ];
 
         expr_planners
+    }
+
+    /// returns the list of default [`TableRequestPlanner`]s
+    #[cfg(feature = "sql")]
+    pub fn default_table_request_planners() -> Vec<Arc<dyn TableRequestPlanner>> {
+        vec![]
     }
 
     /// returns the list of default [`ScalarUDF`]s

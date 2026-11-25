@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use datafusion_common::{Constraints, Statistics, not_impl_err};
 use datafusion_common::{DFSchemaRef, Result, internal_err};
 use datafusion_expr::Expr;
+use datafusion_expr::TableReadIdentity;
 use datafusion_expr::statistics::StatisticsRequest;
 use futures::future::BoxFuture;
 
@@ -68,6 +69,22 @@ pub trait TableProvider: Any + Debug + Sync + Send {
 
     /// Get the default value for a column, if available.
     fn get_column_default(&self, _column: &str) -> Option<&Expr> {
+        None
+    }
+
+    /// Identifies the data this provider reads, see [`TableReadIdentity`].
+    ///
+    /// A provider returned by [`SchemaProvider::table_with_request`] that
+    /// reads different data than [`SchemaProvider::table`] would must report
+    /// an identity. Providers returned by [`SchemaProvider::table`] may also
+    /// report one.
+    ///
+    /// Defaults to `None`, meaning the provider does not identify the data
+    /// it reads.
+    ///
+    /// [`SchemaProvider::table`]: crate::SchemaProvider::table
+    /// [`SchemaProvider::table_with_request`]: crate::SchemaProvider::table_with_request
+    fn read_identity(&self) -> Option<&dyn TableReadIdentity> {
         None
     }
 

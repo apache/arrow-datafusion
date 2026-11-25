@@ -30,6 +30,7 @@ use datafusion_datasource::{
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadata, FileStatisticsCache, SchemaFingerprint, TableScopedPath,
 };
+use datafusion_expr::TableReadIdentity;
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -199,6 +200,7 @@ pub struct ListingTable {
     /// validation. Constant for the table, so computed once here instead of per
     /// file.
     file_schema_fingerprint: Arc<SchemaFingerprint>,
+    read_identity: Option<Arc<dyn TableReadIdentity>>,
 }
 
 impl ListingTable {
@@ -272,6 +274,7 @@ impl ListingTable {
             column_defaults: HashMap::new(),
             expr_adapter_factory: config.expr_adapter_factory,
             file_schema_fingerprint,
+            read_identity: None,
         };
 
         Ok(table)
@@ -310,6 +313,20 @@ impl ListingTable {
     /// Specify the SQL definition for this table, if any
     pub fn with_definition(mut self, definition: Option<String>) -> Self {
         self.definition = definition;
+        self
+    }
+
+    /// Sets the [`TableReadIdentity`] reported by
+    /// [`TableProvider::read_identity`], which identifies the data this
+    /// provider reads.
+    ///
+    /// This only labels the provider, it does not change the data it reads:
+    /// the provider must already be set up to read that data.
+    pub fn with_read_identity(
+        mut self,
+        read_identity: Option<Arc<dyn TableReadIdentity>>,
+    ) -> Self {
+        self.read_identity = read_identity;
         self
     }
 
@@ -532,6 +549,10 @@ impl TableProvider for ListingTable {
 
     fn constraints(&self) -> Option<&Constraints> {
         Some(&self.constraints)
+    }
+
+    fn read_identity(&self) -> Option<&dyn TableReadIdentity> {
+        self.read_identity.as_deref()
     }
 
     fn table_type(&self) -> TableType {

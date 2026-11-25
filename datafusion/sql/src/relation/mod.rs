@@ -2,21 +2,27 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::resolve::ResolvedReference;
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
-    DFSchema, Diagnostic, Result, Span, Spans, TableReference, not_impl_err, plan_err,
+    DFSchema, Diagnostic, Result, ScalarValue, Span, Spans, TableReference, internal_err,
+    not_impl_err, plan_err,
 };
+use datafusion_expr::TableRequest;
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
-    PlannedRelation, RelationPlannerContext, RelationPlanning,
+    PlannedRelation, RelationPlannerContext, RelationPlanning, TableRequestContext,
 };
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, expr::Unnest};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility, expr::Unnest};
 use datafusion_expr::{Subquery, SubqueryAlias};
-use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
+use sqlparser::ast::{
+    Expr as SQLExpr, FunctionArg, FunctionArgExpr, Spanned, Statement, TableFactor,
+};
 
 mod join;
 
@@ -74,6 +80,73 @@ impl<S: ContextProvider> RelationPlannerContext for SqlToRelRelationContext<'_, 
         name: sqlparser::ast::ObjectName,
     ) -> Result<TableReference> {
         self.planner.object_name_to_table_reference(name)
+    }
+}
+
+struct SqlToRelTableRequestContext<'a, 'b, S: ContextProvider> {
+    planner: &'a SqlToRel<'b, S>,
+    /// The table factor whose request is determined
+    relation: &'a TableFactor,
+    /// Whether the statement is being prepared, in which case expressions
+    /// must not depend on the time of execution
+    prepared: bool,
+    /// The error message for an expression that depends on the time of
+    /// execution, in a prepared statement
+    execution_dependent: Cell<Option<String>>,
+}
+
+impl<'a, 'b, S: ContextProvider> SqlToRelTableRequestContext<'a, 'b, S> {
+    fn new(
+        planner: &'a SqlToRel<'b, S>,
+        relation: &'a TableFactor,
+        prepared: bool,
+    ) -> Self {
+        Self {
+            planner,
+            relation,
+            prepared,
+            execution_dependent: Cell::new(None),
+        }
+    }
+}
+
+impl<S: ContextProvider> TableRequestContext for SqlToRelTableRequestContext<'_, '_, S> {
+    fn evaluate_const_expr(&self, expr: SQLExpr) -> Result<ScalarValue> {
+        // A fresh planner context, so planning the expression can neither
+        // depend on nor affect the planning of the query that references the
+        // table, and the request is the same before and during planning
+        let expr = self.planner.sql_to_expr(
+            expr,
+            &DFSchema::empty(),
+            &mut PlannerContext::new(),
+        )?;
+        if expr.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? {
+            return not_impl_err!(
+                "Parameters are not supported in table requests: {}",
+                self.relation
+            );
+        }
+        // The request is determined when the statement is prepared, so
+        // functions such as `now()` would return the time of preparation
+        // rather than of execution
+        if self.prepared
+            && expr.exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::ScalarFunction(f)
+                        if f.func.signature().volatility != Volatility::Immutable
+                ))
+            })?
+        {
+            let message = format!(
+                "Table requests in prepared statements must not depend on the time \
+                 of execution, such as with now(): {}",
+                self.relation
+            );
+            self.execution_dependent.set(Some(message.clone()));
+            return not_impl_err!("{message}");
+        }
+        self.planner.context_provider.evaluate_const_expr(expr)
     }
 }
 
@@ -146,11 +219,35 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<PlannedRelation> {
         let relation_span = relation.span();
+        // References to CTEs are read without a request
+        let (table_ref, request) = match &relation {
+            TableFactor::Table {
+                name, args: None, ..
+            } => {
+                let table_ref = self.object_name_to_table_reference(name.clone())?;
+                let request =
+                    match get_cte_for_table_reference(planner_context, &table_ref) {
+                        Some(_) => TableRequest::new(),
+                        None => self.table_request(&table_ref, &relation)?,
+                    };
+                (Some(table_ref), request)
+            }
+            _ => (None, TableRequest::new()),
+        };
         let (plan, alias) = match relation {
             TableFactor::Table {
-                name, alias, args, ..
+                name,
+                alias,
+                args,
+                version,
+                ..
             } => {
                 if let Some(func_args) = args {
+                    if version.is_some() {
+                        return not_impl_err!(
+                            "Time travel is not supported for table functions"
+                        );
+                    }
                     let tbl_func_name =
                         name.0.first().unwrap().as_ident().unwrap().to_string();
                     let args = func_args
@@ -182,9 +279,25 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .build()?;
                     (plan, alias)
                 } else {
-                    // Normalize name and alias
-                    let table_ref = self.object_name_to_table_reference(name)?;
+                    let Some(table_ref) = table_ref else {
+                        return internal_err!(
+                            "The name of table '{name}' was not normalized"
+                        );
+                    };
                     let cte = get_cte_for_table_reference(planner_context, &table_ref);
+                    if cte.is_some() && version.is_some() {
+                        return plan_err!(
+                            "Time travel is not supported for CTE '{table_ref}'"
+                        );
+                    }
+                    if !request.is_empty() {
+                        let plan = self.requested_table_scan(
+                            table_ref,
+                            &request,
+                            relation_span,
+                        )?;
+                        return Ok(PlannedRelation::new(plan, alias));
+                    }
                     (
                         match (
                             cte,
@@ -299,6 +412,96 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         };
         Ok(PlannedRelation::new(plan, alias))
+    }
+
+    /// Determines what a table factor that references `table` asks of the
+    /// table, by applying the registered [`TableRequestPlanner`]s in order.
+    ///
+    /// Returns an empty request if the table is to be read by name only.
+    ///
+    /// [`TableRequestPlanner`]: datafusion_expr::planner::TableRequestPlanner
+    pub fn table_request(
+        &self,
+        table: &TableReference,
+        relation: &TableFactor,
+    ) -> Result<TableRequest> {
+        let context = SqlToRelTableRequestContext::new(self, relation, false);
+        self.plan_table_request(table, relation, &context)
+    }
+
+    fn plan_table_request(
+        &self,
+        table: &TableReference,
+        relation: &TableFactor,
+        context: &SqlToRelTableRequestContext<'_, '_, S>,
+    ) -> Result<TableRequest> {
+        let mut request = TableRequest::new();
+        for planner in self.context_provider.get_table_request_planners() {
+            planner.plan_table_request(table, relation, context, &mut request)?;
+        }
+        Ok(request)
+    }
+
+    /// Plans a scan of a table that serves `request`.
+    fn requested_table_scan(
+        &self,
+        table_ref: TableReference,
+        request: &TableRequest,
+        relation_span: sqlparser::tokenizer::Span,
+    ) -> Result<LogicalPlan> {
+        let provider = self
+            .context_provider
+            .get_table_source_with_request(table_ref.clone(), request)
+            .map_err(|e| {
+                e.with_diagnostic(Diagnostic::new_error(
+                    format!("cannot read table '{table_ref}' with request: {request}"),
+                    Span::try_from_sqlparser_span(relation_span),
+                ))
+            })?;
+        LogicalPlanBuilder::scan(table_ref, provider, None)?.build()
+    }
+
+    /// Rejects table requests in a prepared statement that depend on the time
+    /// of execution, such as `AT (TIMESTAMP => now())`.
+    ///
+    /// Table requests are determined, and the table is retrieved from the
+    /// catalog, when the statement is prepared. Functions such as `now()`
+    /// would therefore return the time of preparation rather than of
+    /// execution.
+    pub(crate) fn check_prepared_table_requests(
+        &self,
+        statement: &Statement,
+    ) -> Result<()> {
+        // Visit the same table factors as are retrieved from the catalog
+        // before planning, which excludes references to CTEs
+        let mut execution_dependent = false;
+        let result = crate::resolve::resolve_sql_references(
+            statement,
+            self.options.enable_ident_normalization,
+            |reference| {
+                let ResolvedReference::TableFactor(table, table_factor) = reference
+                else {
+                    return Ok(());
+                };
+                let context = SqlToRelTableRequestContext::new(self, table_factor, true);
+                // Other errors are reported when the statement is planned
+                let _ = self.plan_table_request(&table, table_factor, &context);
+                match context.execution_dependent.into_inner() {
+                    Some(message) => {
+                        execution_dependent = true;
+                        not_impl_err!("{message}")
+                    }
+                    None => Ok(()),
+                }
+            },
+        );
+        // Other errors, such as for invalid table names, are reported when the
+        // statement is planned
+        if execution_dependent {
+            result.map(|_| ())
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn create_relation_subquery(

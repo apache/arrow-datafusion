@@ -13,6 +13,7 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion_common::Column;
 use datafusion_common::error::Result;
+use datafusion_expr::TableReadIdentity;
 use datafusion_expr::TableType;
 use datafusion_expr::{Expr, LogicalPlan};
 use datafusion_expr::{LogicalPlanBuilder, TableProviderFilterPushDown};
@@ -28,6 +29,7 @@ pub struct ViewTable {
     table_schema: SchemaRef,
     /// SQL used to create the view, if available
     definition: Option<String>,
+    read_identity: Option<Arc<dyn TableReadIdentity>>,
 }
 
 impl ViewTable {
@@ -44,7 +46,22 @@ impl ViewTable {
             logical_plan,
             table_schema,
             definition,
+            read_identity: None,
         }
+    }
+
+    /// Sets the [`TableReadIdentity`] reported by
+    /// [`TableProvider::read_identity`], which identifies the data this
+    /// provider reads.
+    ///
+    /// This only labels the provider, it does not change the data it reads:
+    /// the provider must already be set up to read that data.
+    pub fn with_read_identity(
+        mut self,
+        read_identity: Option<Arc<dyn TableReadIdentity>>,
+    ) -> Self {
+        self.read_identity = read_identity;
+        self
     }
 
     /// Get definition ref
@@ -70,6 +87,10 @@ impl TableProvider for ViewTable {
 
     fn table_type(&self) -> TableType {
         TableType::View
+    }
+
+    fn read_identity(&self) -> Option<&dyn TableReadIdentity> {
+        self.read_identity.as_deref()
     }
 
     fn get_table_definition(&self) -> Option<&str> {

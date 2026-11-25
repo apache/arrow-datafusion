@@ -6,7 +6,8 @@
 //! representing collections of named tables.
 
 use async_trait::async_trait;
-use datafusion_common::{DataFusionError, exec_err};
+use datafusion_common::{DataFusionError, exec_err, not_impl_err};
+use datafusion_expr::TableRequest;
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -37,6 +38,30 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError>;
+
+    /// Retrieves a table from the schema by name that serves `request`, if
+    /// it exists, otherwise returns `None`.
+    ///
+    /// The request holds what a query asks of the table beyond its name, see
+    /// [`TableRequest`].
+    ///
+    /// If the returned provider reads different data than [`Self::table`]
+    /// would, it must report what it reads from
+    /// [`TableProvider::read_identity`].
+    ///
+    /// The default implementation returns [`Self::table`] for an empty
+    /// request, and a "not implemented" error otherwise, as ignoring a
+    /// request could silently produce wrong results.
+    async fn table_with_request(
+        &self,
+        name: &str,
+        request: &TableRequest,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        if request.is_empty() {
+            return self.table(name).await;
+        }
+        not_impl_err!("Table '{name}' does not support the request: {request}")
+    }
 
     /// Retrieves the type of a specific table from the schema by name, if it exists, otherwise
     /// returns `None`.  Implementations for which this operation is cheap but [Self::table] is

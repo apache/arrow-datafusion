@@ -26,6 +26,9 @@ mod expr_planner;
 /// Tests for Relation Planner extensions
 mod relation_planner;
 
+/// Tests for Table Request Planner extensions
+mod table_request_planner;
+
 /// Tests for insert operations
 mod insert_operation;
 

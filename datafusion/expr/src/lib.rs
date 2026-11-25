@@ -28,6 +28,7 @@ mod higher_order_function;
 mod literal;
 mod operation;
 mod partition_evaluator;
+mod table_request;
 mod table_source;
 mod udaf;
 mod udf;
@@ -130,6 +131,7 @@ pub use logical_plan::*;
 pub use partition_evaluator::PartitionEvaluator;
 #[cfg(feature = "sql")]
 pub use sqlparser;
+pub use table_request::{TableReadIdentity, TableRequest, TableRequestEntry};
 pub use table_source::{TableProviderFilterPushDown, TableSource, TableType};
 pub use udaf::{
     AggregateUDF, AggregateUDFImpl, DistinctHandling, ReversedUDAF, SetMonotonicity,

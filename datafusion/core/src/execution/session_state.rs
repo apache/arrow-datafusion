@@ -20,13 +20,17 @@ use crate::execution::SessionStateDefaults;
 use crate::execution::context::{EmptySerializerRegistry, FunctionFactory, QueryPlanner};
 use crate::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 #[cfg(feature = "sql")]
-use arrow_schema::DataType;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow_schema::FieldRef;
+#[cfg(feature = "sql")]
+use arrow_schema::{DataType, Schema};
 use datafusion_catalog::MemoryCatalogProviderList;
 use datafusion_catalog::information_schema::{
     INFORMATION_SCHEMA, InformationSchemaProvider,
 };
 use datafusion_catalog::{TableFunction, TableFunctionImpl};
+#[cfg(feature = "sql")]
+use datafusion_common::ScalarValue;
 use datafusion_common::alias::AliasGenerator;
 #[cfg(feature = "sql")]
 use datafusion_common::config::Dialect;
@@ -40,6 +44,7 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
 use datafusion_execution::runtime_env::RuntimeEnv;
+use datafusion_expr::TableRequest;
 #[cfg(feature = "sql")]
 use datafusion_expr::TableSource;
 use datafusion_expr::execution_props::ExecutionProps;
@@ -47,7 +52,7 @@ use datafusion_expr::expr_rewriter::FunctionRewrite;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::planner::ExprPlanner;
 #[cfg(feature = "sql")]
-use datafusion_expr::planner::{RelationPlanner, TypePlanner};
+use datafusion_expr::planner::{RelationPlanner, TableRequestPlanner, TypePlanner};
 use datafusion_expr::registry::{
     ExtensionTypeRegistryRef, FunctionRegistry, MemoryExtensionTypeRegistry,
     SerializerRegistry,
@@ -72,6 +77,7 @@ use datafusion_session::{
 use datafusion_sql::{
     parser::{DFParserBuilder, Statement},
     planner::{ContextProvider, ParserOptions, PlannerContext, SqlToRel},
+    resolve::ResolvedReference,
 };
 
 use async_trait::async_trait;
@@ -152,6 +158,9 @@ struct SessionStateInner {
     expr_planners: Vec<Arc<dyn ExprPlanner>>,
     #[cfg(feature = "sql")]
     relation_planners: Vec<Arc<dyn RelationPlanner>>,
+    /// Determine what a SQL table factor asks of its table
+    #[cfg(feature = "sql")]
+    table_request_planners: Vec<Arc<dyn TableRequestPlanner>>,
     /// Provides support for customizing the SQL type planning
     #[cfg(feature = "sql")]
     type_planner: Option<Arc<dyn TypePlanner>>,
@@ -254,6 +263,8 @@ impl Debug for SessionState {
 
         #[cfg(feature = "sql")]
         let ret = ret.field("relation_planners", &self.inner.relation_planners);
+        #[cfg(feature = "sql")]
+        let ret = ret.field("table_request_planners", &self.inner.table_request_planners);
 
         #[cfg(feature = "sql")]
         let ret = ret.field("type_planner", &self.inner.type_planner);
@@ -640,27 +651,168 @@ impl SessionState {
         &self,
         statement: Statement,
     ) -> datafusion_common::Result<LogicalPlan> {
-        let references = self.resolve_table_references(&statement)?;
+        let table_references = self.extract_table_references(&statement)?;
 
-        let mut provider = SessionContextProvider {
+        let tables = self.prefetch_tables(table_references).await?;
+
+        let provider = SessionContextProvider {
             state: self,
-            tables: HashMap::with_capacity(references.len()),
+            tables,
         };
+        let sql_to_rel = SqlToRel::new_with_options(&provider, self.get_parser_options());
+        sql_to_rel.statement_to_plan(statement)
+    }
 
-        for reference in references {
+    #[cfg(feature = "sql")]
+    fn extract_table_references(
+        &self,
+        statement: &Statement,
+    ) -> Result<Vec<(TableReference, TableRequest)>, DataFusionError> {
+        let provider = SessionContextProvider {
+            state: self,
+            tables: HashMap::new(),
+        };
+        let sql_to_rel = SqlToRel::new_with_options(&provider, self.get_parser_options());
+
+        let mut table_references = vec![];
+        let handle_reference = |reference: ResolvedReference<'_>| {
+            match reference {
+                ResolvedReference::TableFactor(table, table_factor) => self
+                    .add_table_request(
+                        &sql_to_rel,
+                        table,
+                        table_factor,
+                        &mut table_references,
+                    ),
+                ResolvedReference::Table(table) => {
+                    table_references.push((table, TableRequest::new()))
+                }
+                // CTEs are not retrieved from the catalog. The tables their
+                // bodies reference are reported separately.
+                ResolvedReference::Cte(_) => {}
+            }
+            Ok(())
+        };
+        datafusion_sql::resolve::resolve_references(
+            statement,
+            self.config()
+                .options()
+                .sql_parser
+                .enable_ident_normalization,
+            handle_reference,
+        )?;
+        Ok(table_references)
+    }
+
+    /// Determines the [`TableRequest`] of `table_factor`, which references
+    /// the table `reference`, ahead of planning, and adds the table to
+    /// `tables`, so it can be fetched from the catalog.
+    ///
+    /// Table factors whose request cannot be determined are skipped: the SQL
+    /// planner reports the same error, unless a [`RelationPlanner`] handles
+    /// the table factor itself.
+    #[cfg(feature = "sql")]
+    fn add_table_request(
+        &self,
+        sql_to_rel: &SqlToRel<'_, SessionContextProvider<'_>>,
+        reference: TableReference,
+        table_factor: &sqlparser::ast::TableFactor,
+        tables: &mut Vec<(TableReference, TableRequest)>,
+    ) {
+        // A `RelationPlanner` may handle a table factor with a request itself,
+        // starting from the table retrieved by name, so also fetch that
+        // table. Without relation planners, it would go unused.
+        let has_relation_planners = !self.relation_planners().is_empty();
+        match sql_to_rel.table_request(&reference, table_factor) {
+            Ok(request) => {
+                if has_relation_planners && !request.is_empty() {
+                    tables.push((reference.clone(), TableRequest::new()));
+                }
+                tables.push((reference, request));
+            }
+            Err(_) if has_relation_planners => {
+                tables.push((reference, TableRequest::new()))
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(feature = "sql")]
+    async fn prefetch_tables(
+        &self,
+        table_references: Vec<(TableReference, TableRequest)>,
+    ) -> datafusion_common::Result<
+        HashMap<(ResolvedTableReference, TableRequest), TableSourceResult>,
+    > {
+        let mut tables = HashMap::with_capacity(table_references.len());
+        for (reference, request) in table_references {
             let resolved = self.resolve_table_ref(reference);
-            if let Entry::Vacant(v) = provider.tables.entry(resolved) {
-                let resolved = v.key();
-                if let Ok(schema) = self.schema_for_ref(resolved.clone())
-                    && let Some(table) = schema.table(&resolved.table).await?
-                {
-                    v.insert(provider_as_source(table));
+            if let Entry::Vacant(v) = tables.entry((resolved, request)) {
+                let (resolved, request) = v.key();
+                let Ok(schema) = self.schema_for_ref(resolved.clone()) else {
+                    continue;
+                };
+                // Errors for tables read by name fail the statement, as before
+                // requests were introduced
+                if request.is_empty() {
+                    if let Some(table) = schema.table(&resolved.table).await? {
+                        v.insert(Ok(provider_as_source(table)));
+                    }
+                    continue;
+                }
+                match schema.table_with_request(&resolved.table, request).await {
+                    Ok(Some(table)) => {
+                        v.insert(Ok(provider_as_source(table)));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        v.insert(Err(Arc::new(e)));
+                    }
                 }
             }
         }
+        Ok(tables)
+    }
 
-        let query = SqlToRel::new_with_options(&provider, self.get_parser_options());
-        query.statement_to_plan(statement)
+    /// Evaluates a constant expression to a [`ScalarValue`].
+    ///
+    /// An expression is constant if it has the same value for every row of a
+    /// query: it does not reference any columns or parameters, and does not
+    /// call volatile functions such as `random()`. Deterministic functions
+    /// and functions whose value is fixed for the duration of a query, such
+    /// as `now()`, are allowed.
+    ///
+    /// The result may be a null value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the expression is not constant, such as when it
+    /// references a column, or if evaluating it fails, such as for `1 / 0`.
+    #[cfg(feature = "sql")]
+    fn evaluate_const_expr(&self, expr: Expr) -> datafusion_common::Result<ScalarValue> {
+        let schema = DFSchema::empty();
+        let simplifier = self.expr_simplifier(&schema);
+        let expr = self.coerce_and_rewrite(&simplifier, expr, &schema)?;
+        match simplifier.simplify(expr)? {
+            Expr::Literal(value, _) => Ok(value),
+            expr => {
+                // The simplifier leaves expressions that fail to evaluate, such
+                // as `1 / 0`, unchanged. Evaluate it to report why.
+                let batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::empty()),
+                    vec![],
+                    &RecordBatchOptions::new().with_row_count(Some(1)),
+                )?;
+                create_physical_expr(
+                    &expr,
+                    &schema,
+                    self.execution_props(),
+                    &PhysicalPlanningContext::default(),
+                )?
+                .evaluate(&batch)?;
+                plan_err!("Expression must evaluate to a constant, got: {expr}")
+            }
+        }
     }
 
     /// Returns an [`ExprSimplifier`] for expressions over `df_schema`.
@@ -801,6 +953,29 @@ impl SessionState {
         Arc::make_mut(&mut self.inner)
             .relation_planners
             .insert(0, planner);
+        Ok(())
+    }
+
+    #[cfg(feature = "sql")]
+    /// Returns the registered table request planners, in the order they are
+    /// applied.
+    pub fn table_request_planners(&self) -> &[Arc<dyn TableRequestPlanner>] {
+        &self.inner.table_request_planners
+    }
+
+    #[cfg(feature = "sql")]
+    /// Registers a [`TableRequestPlanner`] to determine what a SQL table
+    /// factor asks of its table.
+    ///
+    /// Planners are applied in registration order, so a newly registered
+    /// planner can replace or remove the entries of existing ones.
+    pub fn register_table_request_planner(
+        &mut self,
+        planner: Arc<dyn TableRequestPlanner>,
+    ) -> datafusion_common::Result<()> {
+        Arc::make_mut(&mut self.inner)
+            .table_request_planners
+            .push(planner);
         Ok(())
     }
 
@@ -1176,6 +1351,8 @@ pub struct SessionStateBuilder {
     #[cfg(feature = "sql")]
     relation_planners: Option<Vec<Arc<dyn RelationPlanner>>>,
     #[cfg(feature = "sql")]
+    table_request_planners: Option<Vec<Arc<dyn TableRequestPlanner>>>,
+    #[cfg(feature = "sql")]
     type_planner: Option<Arc<dyn TypePlanner>>,
     optimizer: Option<Optimizer>,
     physical_optimizers: Option<PhysicalOptimizer>,
@@ -1219,6 +1396,8 @@ impl SessionStateBuilder {
             expr_planners: None,
             #[cfg(feature = "sql")]
             relation_planners: None,
+            #[cfg(feature = "sql")]
+            table_request_planners: None,
             #[cfg(feature = "sql")]
             type_planner: None,
             optimizer: None,
@@ -1282,6 +1461,8 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             relation_planners: Some(existing.relation_planners),
             #[cfg(feature = "sql")]
+            table_request_planners: Some(existing.table_request_planners),
+            #[cfg(feature = "sql")]
             type_planner: existing.type_planner,
             optimizer: Some(existing.optimizer),
             physical_optimizers: Some(existing.physical_optimizers),
@@ -1331,6 +1512,11 @@ impl SessionStateBuilder {
         self.expr_planners
             .get_or_insert_with(Vec::new)
             .extend(SessionStateDefaults::default_expr_planners());
+
+        #[cfg(feature = "sql")]
+        self.table_request_planners
+            .get_or_insert_with(Vec::new)
+            .extend(SessionStateDefaults::default_table_request_planners());
 
         self.scalar_functions
             .get_or_insert_with(Vec::new)
@@ -1444,6 +1630,20 @@ impl SessionStateBuilder {
         relation_planners: Vec<Arc<dyn RelationPlanner>>,
     ) -> Self {
         self.relation_planners = Some(relation_planners);
+        self
+    }
+
+    #[cfg(feature = "sql")]
+    /// Sets the [`TableRequestPlanner`]s used to determine what a SQL table
+    /// factor asks of its table, in the order they are applied.
+    ///
+    /// This replaces the default planners, see
+    /// [`SessionStateDefaults::default_table_request_planners`].
+    pub fn with_table_request_planners(
+        mut self,
+        table_request_planners: Vec<Arc<dyn TableRequestPlanner>>,
+    ) -> Self {
+        self.table_request_planners = Some(table_request_planners);
         self
     }
 
@@ -1721,6 +1921,8 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             relation_planners,
             #[cfg(feature = "sql")]
+            table_request_planners,
+            #[cfg(feature = "sql")]
             type_planner,
             optimizer,
             physical_optimizers,
@@ -1757,6 +1959,8 @@ impl SessionStateBuilder {
             expr_planners: expr_planners.unwrap_or_default(),
             #[cfg(feature = "sql")]
             relation_planners: relation_planners.unwrap_or_default(),
+            #[cfg(feature = "sql")]
+            table_request_planners: table_request_planners.unwrap_or_default(),
             #[cfg(feature = "sql")]
             type_planner,
             optimizer: optimizer.unwrap_or_default(),
@@ -1947,6 +2151,15 @@ impl SessionStateBuilder {
         &mut self.relation_planners
     }
 
+    #[cfg(feature = "sql")]
+    /// Returns a mutable reference to the current [`TableRequestPlanner`]
+    /// list.
+    pub fn table_request_planners(
+        &mut self,
+    ) -> &mut Option<Vec<Arc<dyn TableRequestPlanner>>> {
+        &mut self.table_request_planners
+    }
+
     /// Returns the current type_planner value
     #[cfg(feature = "sql")]
     pub fn type_planner(&mut self) -> &mut Option<Arc<dyn TypePlanner>> {
@@ -2132,8 +2345,16 @@ impl From<SessionState> for SessionStateBuilder {
 #[cfg(feature = "sql")]
 struct SessionContextProvider<'a> {
     state: &'a SessionState,
-    tables: HashMap<ResolvedTableReference, Arc<dyn TableSource>>,
+    /// The tables referenced by the statement, with their request. Errors
+    /// retrieving a table with a request are kept and only reported if the
+    /// planner actually needs the table, as a [`RelationPlanner`] may handle
+    /// the request itself.
+    tables: HashMap<(ResolvedTableReference, TableRequest), TableSourceResult>,
 }
+
+/// The result of retrieving a table from the catalog
+#[cfg(feature = "sql")]
+type TableSourceResult = Result<Arc<dyn TableSource>, Arc<DataFusionError>>;
 
 #[cfg(feature = "sql")]
 impl ContextProvider for SessionContextProvider<'_> {
@@ -2143,6 +2364,10 @@ impl ContextProvider for SessionContextProvider<'_> {
 
     fn get_relation_planners(&self) -> &[Arc<dyn RelationPlanner>] {
         self.state.relation_planners()
+    }
+
+    fn get_table_request_planners(&self) -> &[Arc<dyn TableRequestPlanner>] {
+        self.state.table_request_planners()
     }
 
     fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
@@ -2157,11 +2382,29 @@ impl ContextProvider for SessionContextProvider<'_> {
         &self,
         name: TableReference,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
-        let name = self.state.resolve_table_ref(name);
-        self.tables
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| plan_datafusion_err!("table '{name}' not found"))
+        let key = (self.state.resolve_table_ref(name), TableRequest::new());
+        match self.tables.get(&key) {
+            Some(Ok(table)) => Ok(Arc::clone(table)),
+            Some(Err(e)) => Err(DataFusionError::Shared(Arc::clone(e))),
+            None => plan_err!("table '{}' not found", key.0),
+        }
+    }
+
+    fn evaluate_const_expr(&self, expr: Expr) -> datafusion_common::Result<ScalarValue> {
+        self.state.evaluate_const_expr(expr)
+    }
+
+    fn get_table_source_with_request(
+        &self,
+        name: TableReference,
+        request: &TableRequest,
+    ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+        let key = (self.state.resolve_table_ref(name), request.clone());
+        match self.tables.get(&key) {
+            Some(Ok(table)) => Ok(Arc::clone(table)),
+            Some(Err(e)) => Err(DataFusionError::Shared(Arc::clone(e))),
+            None => plan_err!("table '{}' not found for request: {request}", key.0),
+        }
     }
 
     fn get_table_function_source(
@@ -2810,6 +3053,69 @@ mod tests {
             .build();
         assert!(session_state.table_factories().get("test").is_some());
 
+        Ok(())
+    }
+
+    // Expressions may evaluate to null; whether that is valid is up to the
+    // caller
+    #[test]
+    fn evaluate_const_expr_allows_null() -> Result<()> {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{cast, lit};
+
+        let state = SessionStateBuilder::new().with_default_features().build();
+        assert_eq!(
+            state.evaluate_const_expr(cast(lit(ScalarValue::Null), DataType::Int64))?,
+            ScalarValue::Int64(None)
+        );
+        Ok(())
+    }
+
+    // Function rewrites apply when evaluating expressions to constants, as
+    // they do when planning queries
+    #[test]
+    fn evaluate_const_expr_applies_function_rewrites() -> Result<()> {
+        use datafusion_common::ScalarValue;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_common::tree_node::Transformed;
+        use datafusion_expr::expr_rewriter::FunctionRewrite;
+        use datafusion_expr::lit;
+        use datafusion_expr::registry::FunctionRegistry;
+
+        /// Rewrites the string `'old'` to `'new'`
+        #[derive(Debug)]
+        struct RenameOld;
+
+        impl FunctionRewrite for RenameOld {
+            fn name(&self) -> &str {
+                "rename_old"
+            }
+
+            fn rewrite(
+                &self,
+                expr: Expr,
+                _schema: &DFSchema,
+                _config: &ConfigOptions,
+            ) -> Result<Transformed<Expr>> {
+                Ok(match expr {
+                    Expr::Literal(ScalarValue::Utf8(Some(s)), _) if s == "old" => {
+                        Transformed::yes(lit("new"))
+                    }
+                    expr => Transformed::no(expr),
+                })
+            }
+        }
+
+        let mut state = SessionStateBuilder::new().with_default_features().build();
+        assert_eq!(
+            state.evaluate_const_expr(lit("old"))?,
+            ScalarValue::from("old")
+        );
+        state.register_function_rewrite(Arc::new(RenameOld))?;
+        assert_eq!(
+            state.evaluate_const_expr(lit("old"))?,
+            ScalarValue::from("new")
+        );
         Ok(())
     }
 

@@ -75,7 +75,7 @@ use datafusion_execution::registry::SerializerRegistry;
 use datafusion_expr::HigherOrderUDF;
 pub use datafusion_expr::execution_props::ExecutionProps;
 #[cfg(feature = "sql")]
-use datafusion_expr::planner::RelationPlanner;
+use datafusion_expr::planner::{RelationPlanner, TableRequestPlanner};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
     Expr, UserDefinedLogicalNode, WindowUDF,
@@ -1747,6 +1747,19 @@ impl SessionContext {
         planner: Arc<dyn RelationPlanner>,
     ) -> Result<()> {
         self.state.write().register_relation_planner(planner)
+    }
+
+    #[cfg(feature = "sql")]
+    /// Registers a [`TableRequestPlanner`] to determine what a SQL table
+    /// factor asks of its table.
+    ///
+    /// Planners are applied in registration order, so a newly registered
+    /// planner can replace or remove the entries of existing ones.
+    pub fn register_table_request_planner(
+        &self,
+        planner: Arc<dyn TableRequestPlanner>,
+    ) -> Result<()> {
+        self.state.write().register_table_request_planner(planner)
     }
 
     /// Deregisters a UDF within this context.

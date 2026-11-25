@@ -368,8 +368,10 @@ pub fn resolve_table_references(
 /// Finds the tables, views and CTEs referenced in a SQL statement.
 ///
 /// Unlike [`resolve_table_references`], this also reports the table factor
-/// through which a table is referenced, which determines how the table is
-/// read.
+/// through which a table is referenced, which determines the
+/// [`TableRequest`] used to read the table.
+///
+/// [`TableRequest`]: datafusion_expr::TableRequest
 ///
 /// Each reference is passed to `on_reference` as a [`ResolvedReference`].
 /// Callers should not make assumptions on the order in which references are passed
@@ -414,6 +416,16 @@ pub fn resolve_references(
 ) -> Result<()> {
     let mut visitor = RelationVisitor::new(enable_ident_normalization, on_reference);
     visit_statement(statement, &mut visitor)
+}
+
+/// Like [`resolve_references`], for a SQL statement as parsed by sqlparser
+pub(crate) fn resolve_sql_references(
+    statement: &Statement,
+    enable_ident_normalization: bool,
+    on_reference: impl FnMut(ResolvedReference<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut visitor = RelationVisitor::new(enable_ident_normalization, on_reference);
+    control_flow_to_result(statement.visit(&mut visitor))
 }
 
 #[cfg(test)]

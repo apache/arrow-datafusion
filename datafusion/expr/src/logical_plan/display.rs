@@ -387,6 +387,13 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                     "Relation Name": table_name.table(),
                 );
 
+                if let Some(identity) = source.read_identity() {
+                    object.push(
+                        "Read Identity",
+                        serde_json::Value::String(identity.to_string()),
+                    );
+                }
+
                 if let Some(s) = table_name.schema() {
                     object.push("Schema", serde_json::Value::String(s.to_string()));
                 }
