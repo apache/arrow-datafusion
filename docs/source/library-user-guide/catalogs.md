@@ -203,6 +203,123 @@ impl SchemaProvider for Schema {
 }
 ```
 
+### Table requests and time travel
+
+A query can ask more of a table than its name. For example, time travel queries
+such as `SELECT * FROM t VERSION AS OF 3` or
+`SELECT * FROM t TIMESTAMP AS OF '2024-01-01'` read a table as it existed at an
+earlier version or point in time. DataFusion collects what a query asks of a
+table in a [`TableRequest`], and passes it to
+`SchemaProvider::table_with_request`, so the catalog can return a table that
+serves it.
+
+A `TableRequest` holds at most one `TableRequestEntry` of each type.
+DataFusion maps time travel clauses to a [`TimeTravel`] entry, which is one of:
+
+- an `AsOfVersion`, holding any `ScalarValue` such as a snapshot id, a tag, a
+  branch name or a commit hash, or
+- an `AsOfTimestamp` in nanoseconds since the Unix epoch (UTC). It selects the
+  latest state committed at or before that time, so a commit made exactly at
+  that time is included.
+
+The default implementation of `table_with_request` returns the table for an
+empty request, and a "not implemented" error otherwise, so a catalog never
+silently ignores a request. The schema of the table may differ between
+versions, for example after the schema of the table evolved.
+
+The returned provider reports what it reads from `TableProvider::read_identity`,
+as a [`TableReadIdentity`]. This may differ from the request: a tag or a
+timestamp typically resolves to a snapshot id. A provider that reads different
+data than `SchemaProvider::table` would must report an identity, otherwise
+scans of different versions of the table could be merged. The built-in
+providers, such as `ListingTable` and `MemTable`, report the
+identity set with `with_read_identity`:
+
+```rust
+# use async_trait::async_trait;
+# use std::sync::Arc;
+# use arrow::datatypes::DataType;
+# use datafusion::catalog::{MemTable, TableProvider, SchemaProvider};
+# use datafusion::common::{not_impl_err, Result, ScalarValue};
+# use datafusion::logical_expr::{TableRequest, TimeTravel};
+#
+# #[derive(Debug)]
+# struct Schema {}
+#
+# impl Schema {
+#     fn snapshot(&self, _name: &str, _id: i64) -> Result<Option<MemTable>> { todo!() }
+#     fn latest_snapshot_at(&self, _nanos: i64) -> Result<i64> { todo!() }
+# }
+#
+#[async_trait]
+impl SchemaProvider for Schema {
+    async fn table_with_request(
+        &self,
+        name: &str,
+        request: &TableRequest,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        if request.is_empty() {
+            return self.table(name).await;
+        }
+        let Some(time_travel) = request.get::<TimeTravel>() else {
+            return not_impl_err!("Unsupported request for table '{name}': {request}");
+        };
+        // Resolve the requested state to a snapshot id
+        let id = match time_travel {
+            TimeTravel::AsOfVersion(value) => {
+                i64::try_from(value.cast_to(&DataType::Int64)?)?
+            }
+            TimeTravel::AsOfTimestamp(nanos) => self.latest_snapshot_at(*nanos)?,
+        };
+        let Some(table) = self.snapshot(name, id)? else {
+            return Ok(None);
+        };
+        // Report the snapshot that is read
+        let identity = TimeTravel::AsOfVersion(ScalarValue::from(id));
+        let table = table.with_read_identity(Some(Arc::new(identity)));
+        Ok(Some(Arc::new(table)))
+    }
+
+#    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> { todo!() }
+#    fn table_names(&self) -> Vec<std::string::String> { todo!() }
+#    fn table_exist(&self, _: &str) -> bool { todo!() }
+}
+```
+
+EXPLAIN shows the identity of the data that each table scan reads. Scans of the
+same table with equal identities are assumed to read the same data, and
+compare equal however it was requested:
+
+```text
+TableScan: t@3 projection=[id, name]
+```
+
+Providers returned by `SchemaProvider::table` may also report an identity, such
+as the id of the current snapshot.
+
+Time travel is built on extension points that are also available to other
+crates:
+
+- A `TableRequestPlanner`, registered with
+  `SessionContext::register_table_request_planner`, adds entries to the request
+  of a table from its SQL syntax, such as a table hint. DataFusion registers a
+  `TimeTravelPlanner` for time travel clauses by default. Planners are applied
+  in registration order, so a planner can also replace or remove the entries
+  of the planners registered before it. Time travel syntax that no planner
+  maps to an entry, such as Snowflake's `AT (OFFSET => ...)`, is currently
+  ignored.
+- A `TableRequestEntry` defined outside DataFusion can carry other requests,
+  such as reading the changes between two versions.
+- A `TableReadIdentity` defined outside DataFusion identifies other reads.
+  Plans with such identities are serialized with
+  `LogicalExtensionCodec::try_encode_read_identity` and
+  `try_decode_read_identity`, and unparsed to SQL with
+  `Dialect::read_identity_to_sql`.
+
+[`tablerequest`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/struct.TableRequest.html
+[`timetravel`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.TimeTravel.html
+[`tablereadidentity`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/trait.TableReadIdentity.html
+
 ## Implementing `MemoryCatalogProvider`
 
 As mentioned, the `CatalogProvider` can manage the schemas in a catalog, and the `MemoryCatalogProvider` is a simple implementation of the `CatalogProvider` trait. It stores schemas in a `DashMap`. With that the `CatalogProvider` trait can be implemented.

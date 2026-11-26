@@ -16,7 +16,7 @@ use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::prelude::*;
 use datafusion_common::{Result, ScalarValue, TableReference, not_impl_err, plan_err};
 use datafusion_expr::planner::{TableRequestContext, TableRequestPlanner};
-use datafusion_expr::{TableReadIdentity, TableRequest, TableRequestEntry};
+use datafusion_expr::{TableReadIdentity, TableRequest, TableRequestEntry, TimeTravel};
 use datafusion_sql::sqlparser::ast::{
     Expr as SQLExpr, FunctionArg, FunctionArgExpr, FunctionArguments, TableFactor,
     TableVersion,
@@ -63,11 +63,14 @@ impl SchemaProvider for CountingSchema {
         // Read the requested state as is, and identify it. Other entries,
         // such as scan hints, do not change the data that is read.
         let identity: Option<Arc<dyn TableReadIdentity>> =
-            match request.get::<HintedVersion>() {
-                Some(version) => Some(Arc::new(version.clone())),
-                None => request
+            if let Some(time_travel) = request.get::<TimeTravel>() {
+                Some(Arc::new(time_travel.clone()))
+            } else if let Some(version) = request.get::<HintedVersion>() {
+                Some(Arc::new(version.clone()))
+            } else {
+                request
                     .get::<BeforeStatement>()
-                    .map(|before| Arc::new(before.clone()) as _),
+                    .map(|before| Arc::new(before.clone()) as _)
             };
         let table = MemTable::try_new(self.table.schema(), vec![vec![]])?
             .with_read_identity(identity);
@@ -204,6 +207,25 @@ impl TableRequestPlanner for NoLockPlanner {
         }) {
             request.insert(NoLock);
         }
+        Ok(())
+    }
+}
+
+/// Example planner that removes the time travel entry of the default planner,
+/// which handles the time travel clause, to read the table as returned by the
+/// catalog instead
+#[derive(Debug)]
+struct IgnoreTimeTravelPlanner;
+
+impl TableRequestPlanner for IgnoreTimeTravelPlanner {
+    fn plan_table_request(
+        &self,
+        _table: &TableReference,
+        _relation: &TableFactor,
+        _context: &dyn TableRequestContext,
+        request: &mut TableRequest,
+    ) -> Result<()> {
+        request.remove::<TimeTravel>();
         Ok(())
     }
 }
@@ -394,6 +416,53 @@ async fn planner_adds_entry_from_time_travel_clause() {
       TableScan: counting.t@before statement "q1"
     "#);
     assert_eq!(schema.table_with_request_calls.load(Ordering::SeqCst), 1);
+}
+
+// The time travel entry of the default planner combines with the entries of
+// other planners
+#[tokio::test]
+async fn time_travel_combines_with_other_entries() {
+    let ctx = create_context(vec![Arc::new(NoLockPlanner)]);
+    ctx.sql("SET datafusion.sql_parser.dialect = 'MsSQL'")
+        .await
+        .unwrap();
+    let schema = register_counting_schema(&ctx, true).await;
+
+    let plan = ctx
+        .sql("SELECT * FROM counting.t FOR SYSTEM_TIME AS OF '2024-01-01' WITH (NOLOCK)")
+        .await
+        .unwrap()
+        .into_unoptimized_plan();
+    assert_snapshot!(plan, @r"
+    Projection: counting.t.id, counting.t.name
+      TableScan: counting.t@2024-01-01T00:00:00Z
+    ");
+    let request = schema.last_request.lock().unwrap().clone().unwrap();
+    assert_snapshot!(request, @"2024-01-01T00:00:00Z, NOLOCK");
+}
+
+// Planners are applied in registration order, after the default ones, so a
+// planner can remove the time travel entry of the default planner, to read
+// the table as returned by the catalog
+#[tokio::test]
+async fn planner_ignores_time_travel() {
+    let ctx = create_context(vec![Arc::new(IgnoreTimeTravelPlanner)]);
+    ctx.sql("SET datafusion.sql_parser.dialect = 'MsSQL'")
+        .await
+        .unwrap();
+    let schema = register_counting_schema(&ctx, true).await;
+
+    let plan = ctx
+        .sql("SELECT * FROM counting.t FOR SYSTEM_TIME AS OF '2024-01-01'")
+        .await
+        .unwrap()
+        .into_unoptimized_plan();
+    assert_snapshot!(plan, @r"
+    Projection: counting.t.id, counting.t.name
+      TableScan: counting.t
+    ");
+    assert_eq!(schema.table_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(schema.table_with_request_calls.load(Ordering::SeqCst), 0);
 }
 
 // Time travel clauses are rejected where the table is not read through a

@@ -30,6 +30,7 @@ mod operation;
 mod partition_evaluator;
 mod table_request;
 mod table_source;
+mod time_travel;
 mod udaf;
 mod udf;
 mod udwf;
@@ -133,6 +134,7 @@ pub use partition_evaluator::PartitionEvaluator;
 pub use sqlparser;
 pub use table_request::{TableReadIdentity, TableRequest, TableRequestEntry};
 pub use table_source::{TableProviderFilterPushDown, TableSource, TableType};
+pub use time_travel::TimeTravel;
 pub use udaf::{
     AggregateUDF, AggregateUDFImpl, DistinctHandling, ReversedUDAF, SetMonotonicity,
     StatisticsArgs, UdafDisplayNameBuilder, UdafHumanDisplayBuilder,

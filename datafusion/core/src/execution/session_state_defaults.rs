@@ -94,7 +94,9 @@ impl SessionStateDefaults {
     /// returns the list of default [`TableRequestPlanner`]s
     #[cfg(feature = "sql")]
     pub fn default_table_request_planners() -> Vec<Arc<dyn TableRequestPlanner>> {
-        vec![]
+        vec![Arc::new(
+            datafusion_sql::time_travel::TimeTravelPlanner::new(),
+        )]
     }
 
     /// returns the list of default [`ScalarUDF`]s
