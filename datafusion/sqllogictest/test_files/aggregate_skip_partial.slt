@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-# configMatrix: datafusion.execution.enable_migration_aggregate=true,false
-
 # The main goal of these tests is to verify correctness of transforming
 # input values to state by accumulators, supporting `convert_to_state`.
 
