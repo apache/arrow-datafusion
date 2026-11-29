@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion_common::{Result, exec_err};
 
@@ -160,6 +160,26 @@ async fn drop_missing_table_and_view() -> Result<()> {
     ] {
         ctx.sql(sql).await?.collect().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn information_schema_tables_reports_unlistable_schema() -> Result<()> {
+    let config = SessionConfig::new()
+        .with_information_schema(true)
+        .set_bool("datafusion.catalog.partition_information_schema", false);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql("CREATE TABLE healthy AS VALUES (1)")
+        .await?
+        .collect()
+        .await?;
+
+    let catalog = FlakyCatalogProvider::default();
+    catalog.register_schema("unlistable", Arc::new(UnlistableSchemaProvider))?;
+    ctx.register_catalog("flaky", Arc::new(catalog));
+
+    let err = sql_error(&ctx, "SELECT * FROM information_schema.tables").await;
+    assert!(err.contains(LOOKUP_FAILURE), "unexpected error: {err}");
     Ok(())
 }
 

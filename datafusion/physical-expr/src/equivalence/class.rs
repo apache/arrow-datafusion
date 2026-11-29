@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::any::Any;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -390,6 +389,11 @@ impl EquivalenceGroup {
 
     /// Adds `expr` as a constant expression to this equivalence group.
     pub fn add_constant(&mut self, const_expr: ConstExpr) {
+        // Evaluating a volatile expression again can produce a different value,
+        // so it cannot be treated as a constant.
+        if is_volatile(&const_expr.expr) {
+            return;
+        }
         // If the expression is already in an equivalence class, we should
         // adjust the constant-ness of the class if necessary:
         if let Some(idx) = self.map.get(&const_expr.expr) {
@@ -460,6 +464,11 @@ impl EquivalenceGroup {
         left: Arc<dyn PhysicalExpr>,
         right: Arc<dyn PhysicalExpr>,
     ) -> bool {
+        // Each evaluation of a volatile expression is independent, so it cannot
+        // share an equivalence class with another expression.
+        if is_volatile(&left) || is_volatile(&right) {
+            return false;
+        }
         let first_class = self.map.get(&left).copied();
         let second_class = self.map.get(&right).copied();
         match (first_class, second_class) {
@@ -802,6 +811,11 @@ impl EquivalenceGroup {
             IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len());
         let mut augmented = None;
         for (source, targets) in mapping.iter() {
+            // Each target evaluates a volatile source again, so the targets are
+            // not equal to each other or to anything in the input.
+            if is_volatile(source) {
+                continue;
+            }
             // We need to find equivalent projected expressions. For example,
             // consider a table with columns `[a, b, c]` with `a` == `b`, and
             // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
@@ -814,7 +828,7 @@ impl EquivalenceGroup {
             }
             // Retain deterministic expressions as equalities so orderings derived
             // through strict functions can be inferred after a merge clears orderings.
-            if !source.children().is_empty() && !is_volatile(source) {
+            if !source.children().is_empty() {
                 let augmented = augmented
                     .get_or_insert_with(|| self.augment_projection_mapping(mapping));
                 if let Some(projected) = Self::project_expr_indirect(augmented, source) {
@@ -992,7 +1006,7 @@ impl EquivalenceGroup {
         }
 
         // Type equality check through reflection
-        if (left as &dyn Any).type_id() != (right as &dyn Any).type_id() {
+        if left.as_ref().type_id() != right.as_ref().type_id() {
             return false;
         }
 
@@ -1001,7 +1015,22 @@ impl EquivalenceGroup {
             return false;
         }
 
-        // Check if all children are equal
+        // Compare properties stored on the node itself (for example, the operator
+        // of a BinaryExpr) by giving the left node the right node's children.
+        // PhysicalExpr equality then only differs if a non-child property differs.
+        let Ok(left_with_right_children) = Arc::clone(left).with_new_children(
+            right_children
+                .iter()
+                .map(|child| Arc::clone(child))
+                .collect(),
+        ) else {
+            return false;
+        };
+        if !left_with_right_children.eq(right) {
+            return false;
+        }
+
+        // Check if all children are equal, including through equivalence classes
         left_children
             .into_iter()
             .zip(right_children)
@@ -1061,7 +1090,7 @@ impl From<Vec<EquivalenceClass>> for EquivalenceGroup {
 mod tests {
     use super::*;
     use crate::equivalence::tests::create_test_params;
-    use crate::expressions::{BinaryExpr, Column, binary, col, lit};
+    use crate::expressions::{BinaryExpr, CastExpr, Column, binary, col, lit};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
     use datafusion_expr::Operator;
@@ -1261,6 +1290,56 @@ mod tests {
                 )) as _,
                 expected: true,
                 description: "Binary expressions with equivalent operands should be equal",
+            },
+            TestCase {
+                left: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                right: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                expected: true,
+                description: "Identical binary expressions should be equal",
+            },
+            TestCase {
+                left: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                right: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Modulo,
+                    Arc::clone(&lit_1),
+                )) as _,
+                expected: false,
+                description: "Binary expressions with different operators should not be equal",
+            },
+            TestCase {
+                left: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                right: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_x),
+                    Operator::Modulo,
+                    Arc::clone(&lit_1),
+                )) as _,
+                expected: false,
+                description: "Different operators should not be equal when operands are equivalent",
+            },
+            TestCase {
+                left: Arc::new(CastExpr::new(Arc::clone(&col_a), DataType::Int32, None))
+                    as _,
+                right: Arc::new(CastExpr::new(Arc::clone(&col_a), DataType::Int64, None))
+                    as _,
+                expected: false,
+                description: "Casts with different target types should not be equal",
             },
             TestCase {
                 left: Arc::new(BinaryExpr::new(
@@ -1820,6 +1899,37 @@ mod tests {
         let mut class = EquivalenceClass::new([a_plus_b_plus_c]);
         class.extend(other);
         assert_eq!(class.canonical_expr().unwrap(), &a);
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_volatile_expr_does_not_equate_targets() -> Result<()> {
+        use crate::ScalarFunctionExpr;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+
+        let schema = abc_schema();
+        let udf = Arc::new(create_udf(
+            "f",
+            vec![DataType::Int32],
+            DataType::Int32,
+            Volatility::Volatile,
+            Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+        ));
+        let volatile: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            udf,
+            vec![col("a", &schema)?],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?);
+        let mapping = ProjectionMapping::try_new(
+            [(Arc::clone(&volatile), "x".into()), (volatile, "y".into())],
+            &schema,
+        )?;
+
+        let projected = EquivalenceGroup::default().project(&mapping);
+        assert!(projected.is_empty());
+
         Ok(())
     }
 }
