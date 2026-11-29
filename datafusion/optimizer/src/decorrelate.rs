@@ -844,6 +844,13 @@ impl PullUpCorrelatedExpr {
             // unnested column.
             LogicalPlan::Unnest(_) => self.pass_through_pulled_up_cols(plan),
             LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
+                // A regrouped aggregate below gives no row for an outer row
+                // without a match, where the aggregate gave one. `IN` and the
+                // `EXISTS` retry run without count bug handling, so
+                // `collected_count_expr_map` can be empty here.
+                if self.regrouped_scalar_agg {
+                    self.can_pull_up = false;
+                }
                 self.pass_through_pulled_up_cols(plan)
             }
             _ => Ok(Transformed::no(plan)),
@@ -864,20 +871,16 @@ impl PullUpCorrelatedExpr {
     ///
     /// The count bug handling of a Projection or a Filter above reads the
     /// values an aggregate below gives on an empty input. Those values do not
-    /// hold once a Window or an Unnest runs over the aggregate, so the pull up
-    /// stops in that case.
+    /// hold once a Window, an Unnest or a Join runs over the aggregate, so the
+    /// pull up stops in that case.
     fn pass_through_pulled_up_cols(
         &mut self,
         plan: LogicalPlan,
     ) -> Result<Transformed<LogicalPlan>> {
-        // `EXISTS` retries the pull up without count bug handling, so
-        // `collected_count_expr_map` can be empty while such an aggregate is
-        // below `plan`.
-        if self.regrouped_scalar_agg
-            || plan
-                .inputs()
-                .iter()
-                .any(|input| self.collected_count_expr_map.contains_key(*input))
+        if plan
+            .inputs()
+            .iter()
+            .any(|input| self.collected_count_expr_map.contains_key(*input))
         {
             self.can_pull_up = false;
         }

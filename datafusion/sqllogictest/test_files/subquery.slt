@@ -5213,12 +5213,26 @@ SELECT o.a, EXISTS (
   SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) FROM t27691 o ORDER BY o.a;
 
-# The same holds for an Unnest. Expected: 1, 2, 4.
-query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
-SELECT o.a FROM t27691 o WHERE EXISTS (
-  SELECT unnest(make_array(c, c))
-  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+# Below an Unnest, the aggregate is still pulled up. These queries give no
+# row for an outer row without a match either way.
+query I
+SELECT o.a FROM t27691 o WHERE o.a IN (
+  SELECT unnest(make_array(m)) FROM (SELECT max(a) m FROM t27691_i WHERE a = o.a) e
 ) ORDER BY o.a;
+----
+1
+2
+
+query I
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (
+    SELECT unnest(make_array(c)) v
+    FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+  ) y WHERE v > 0
+) ORDER BY o.a;
+----
+1
+2
 
 # An aggregate without GROUP BY that reads no outer column does not.
 query I
