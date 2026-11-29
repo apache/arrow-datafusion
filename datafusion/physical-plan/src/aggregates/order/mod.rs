@@ -230,6 +230,14 @@ mod tests {
         let in_progress = expected + retained_sort_key;
         assert_eq!(group_clustering.size(), in_progress);
 
+        // Resetting drops the live key, but retains grouping-index capacity.
+        group_clustering.reset();
+        assert_eq!(group_clustering.size(), expected);
+
+        // Refill the key before completion to verify both transitions.
+        group_clustering.new_groups(&batch_group_values, &[0, 1], 2)?;
+        assert_eq!(group_clustering.size(), in_progress);
+
         // Completing drops the key, but retains grouping-index capacity.
         group_clustering.input_done();
         assert_eq!(group_clustering.size(), expected);
