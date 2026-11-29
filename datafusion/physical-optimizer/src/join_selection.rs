@@ -355,19 +355,21 @@ fn statistical_join_selection_subrule(
     })
 }
 
-/// Makes `new`, which replaces the join `old` over the same inputs, keep the
-/// order and distribution requirements that `old`'s inputs satisfy, because
-/// nothing restores them once `EnsureRequirements` has run.
+/// Returns `new`, the rewrite of the join `old` over the same inputs, adjusted
+/// so that its inputs still satisfy the order and distribution requirements
+/// that `old`'s inputs satisfied, or `None` when that is not possible and `old`
+/// should be kept. Once `EnsureRequirements` has run, nothing repairs a
+/// requirement that stops holding.
 ///
-/// A swap can make an input with several partitions the build side, which
-/// needs one partition, so that input gets a [`CoalescePartitionsExec`]. When
+/// When a swap makes an input with several partitions the build side, which
+/// needs one partition, that input gets a [`CoalescePartitionsExec`]. If
 /// `EnsureRequirements` runs later, it replaces this merge with the ones the
-/// plan needs. Returns `None`, so that the join is kept as it is, when the
-/// rewrite breaks any other requirement that held.
+/// plan needs.
 ///
-/// A hash join in [`PartitionMode::Auto`] has no requirement yet:
-/// `EnsureRequirements` resolves it and satisfies the requirements of the mode
-/// chosen for it.
+/// Returns `new` unchanged when `old`'s inputs did not satisfy its requirements
+/// to begin with, usually because `EnsureRequirements` has not run yet, or when
+/// `old` is a hash join in [`PartitionMode::Auto`], whose mode and requirements
+/// `EnsureRequirements` chooses later.
 fn keep_satisfied_requirements(
     old: &Arc<dyn ExecutionPlan>,
     new: Arc<dyn ExecutionPlan>,

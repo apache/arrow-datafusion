@@ -2271,7 +2271,9 @@ async fn test_join_selection_skips_real_dynamic_filter_pushdown() -> Result<()> 
 }
 
 /// A session whose physical optimizer runs [`JoinSelection`] right after
-/// [`EnsureRequirements`] instead of before it.
+/// [`EnsureRequirements`] instead of before it. `JoinSelection` must then leave
+/// a valid plan by itself, because no later `EnsureRequirements` pass repairs
+/// the requirements it breaks.
 fn session_with_join_selection_after_enforcement() -> SessionContext {
     let mut rules = PhysicalOptimizer::new().rules;
     let position = |rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>],
