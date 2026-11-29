@@ -217,38 +217,60 @@ SELECT id FROM t
 UNION ALL
 SELECT X'00010203040506070809000102030507';
 
-# Same extension name but different storage type (FixedSizeBinary(16) vs Binary) also fails
-statement error UNION types cannot be unified for column 'id'
-SELECT id FROM t
-UNION
-SELECT with_metadata(
-  X'00010203040506070809000102030507',
-  'ARROW:extension:name',
-  'arrow.uuid'
-);
+# A plain FixedSizeBinary(16) keeps the UUID type, as in 56.0.0
+query ?T
+SELECT id, arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION ALL
+  SELECT arrow_cast(X'00010203040506070809000102030507', 'FixedSizeBinary(16)')
+) ORDER BY id;
+----
+00010203040506070809000102030506 arrow.uuid
+00010203040506070809000102030507 arrow.uuid
 
-# Same extension name and storage type but different extension payload also fails
-# (e.g. arrow.fixed_shape_tensor with incompatible shapes [2, 5] vs [5, 2])
-statement error UNION types cannot be unified for column 'tensor'
-SELECT with_metadata(
-  with_metadata(
-    arrow_cast([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'FixedSizeList(10, Int64)'),
-    'ARROW:extension:name',
-    'arrow.fixed_shape_tensor'
-  ),
-  'ARROW:extension:metadata',
-  '{"shape":[2,5]}'
-) AS tensor
-UNION
-SELECT with_metadata(
-  with_metadata(
-    arrow_cast([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'FixedSizeList(10, Int64)'),
-    'ARROW:extension:name',
-    'arrow.fixed_shape_tensor'
-  ),
-  'ARROW:extension:metadata',
-  '{"shape":[5,2]}'
-) AS tensor;
+# The coerced storage type (Utf8View) already carries arrow.json in one input
+query TT
+SELECT j, arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
+  UNION ALL
+  SELECT with_metadata(arrow_cast('{"b":2}', 'Utf8View'), 'ARROW:extension:name', 'arrow.json')
+) ORDER BY j;
+----
+{"a":1} arrow.json
+{"b":2} arrow.json
+
+# Extension metadata that differs only in its bytes is not an error (#26810)
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata(with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{}') AS j
+  UNION ALL
+  SELECT with_metadata(with_metadata('{"b":2}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{ }')
+);
+----
+arrow.json
+arrow.json
+
+# Utf8View never carried arrow.json in any input, so the result would drop it
+statement error UNION types cannot be unified for column 'j'
+SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
+UNION ALL
+SELECT arrow_cast('{"b":2}', 'Utf8View');
+
+# Different extension names are an error, as in CASE and COALESCE
+statement error Cannot merge field metadata with differing values of 'ARROW:extension:name'
+SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
+UNION ALL
+SELECT with_metadata('x', 'ARROW:extension:name', 'arrow.opaque');
+
+# A NULL input's metadata does not pick the extension type
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata(NULL, 'ARROW:extension:name', 'arrow.opaque') AS j
+  UNION ALL
+  SELECT with_metadata('x', 'ARROW:extension:name', 'arrow.json')
+) WHERE j IS NOT NULL;
+----
+arrow.json
 
 # NULL branch does not force incompatibility and preserves extension metadata
 query T
