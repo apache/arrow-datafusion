@@ -114,12 +114,6 @@ impl PhysicalOptimizerRule for LimitPushPastWindows {
                 return Ok(out);
             }
 
-            // The ordering only holds further down while the nodes in between
-            // keep their input's order.
-            if node.output_ordering().is_none() {
-                ctx.ties_in_one_partition = false;
-            }
-
             // nodes along the way
             match node.limit_behavior() {
                 LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput => {}
@@ -690,8 +684,8 @@ mod tests {
         Arc::new(SortPreservingMergeExec::new(ordering, input).with_fetch(Some(100)))
     }
 
-    /// A `CoalescePartitionsExec` between the merge and the window does not keep
-    /// its input's order, so the merge's ordering says nothing below it.
+    /// A `CoalescePartitionsExec` between the merge and the window leaves the
+    /// merge's input without a hash partitioning, so no ordering covers it.
     #[test]
     fn an_unordered_node_under_the_merge_blocks_the_pushdown() {
         let window = sort_then_partitioned_window(hash_repartition(4), &["a"]).unwrap();
