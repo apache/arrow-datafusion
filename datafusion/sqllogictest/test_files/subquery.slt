@@ -5105,3 +5105,15 @@ DROP TABLE t26692;
 
 statement ok
 DROP TABLE t26692_2;
+
+# Scalar subqueries over the same table function with different arguments
+# must not be planned as one subquery (https://github.com/apache/datafusion/issues/27535)
+query II
+SELECT (SELECT * FROM generate_series(1, 1)) AS first, (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+query II
+SELECT (SELECT * FROM range(1, 2)) AS first, (SELECT * FROM range(2, 3)) AS second;
+----
+1 2

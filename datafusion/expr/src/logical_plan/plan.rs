@@ -3342,6 +3342,10 @@ impl PartialEq for TableScan {
             && self.filters == other.filters
             && self.fetch == other.fetch
             && self.skip == other.skip
+            // Table functions share a `table_name` across calls with different
+            // arguments, so only the same source reads the same data.
+            // `Hash` leaves `source` out, which stays consistent with this.
+            && Arc::ptr_eq(&self.source, &other.source)
     }
 }
 
