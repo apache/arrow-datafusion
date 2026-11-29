@@ -22,7 +22,7 @@ use datafusion_common::tree_node::{
 use datafusion_common::{JoinSide, JoinType, internal_err, plan_err};
 use datafusion_expr_common::sort_properties::SortProperties;
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{Distribution, LexOrdering};
+use datafusion_physical_expr::{Distribution, LexOrdering, Partitioning};
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::{
     EmissionType, replace_children_if_necessary,
@@ -364,7 +364,9 @@ fn statistical_join_selection_subrule(
 /// When a swap makes an input with several partitions the build side, which
 /// needs one partition, that input gets a [`CoalescePartitionsExec`]. If
 /// `EnsureRequirements` runs later, it replaces this merge with the ones the
-/// plan needs.
+/// plan needs. The merge the old build side had moves to the probe side, which
+/// needs none, and is dropped when `old`'s output had several partitions and no
+/// key, which nothing above the join can rely on.
 ///
 /// Returns `new` unchanged when `old`'s inputs did not satisfy its requirements
 /// to begin with, usually because `EnsureRequirements` has not run yet, or when
@@ -384,33 +386,56 @@ fn keep_satisfied_requirements(
     let is_input = |node: &Arc<dyn ExecutionPlan>| {
         inputs.iter().any(|input| Arc::ptr_eq(input, node))
     };
+    let is_unchanged = |node: &Arc<dyn ExecutionPlan>| {
+        is_input(node)
+            || inputs.iter().any(|input| {
+                input
+                    .downcast_ref::<CoalescePartitionsExec>()
+                    .is_some_and(|merge| Arc::ptr_eq(merge.input(), node))
+            })
+    };
+    // Several partitions without a key satisfy only an unspecified distribution.
+    let output_has_no_key = matches!(
+        old.output_partitioning(),
+        Partitioning::RoundRobinBatch(n) | Partitioning::UnknownPartitioning(n) if *n > 1
+    );
     let merged = new
         .transform_down(|node| {
-            if is_input(&node) {
+            if is_unchanged(&node) {
                 return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
             }
             let requirements = node.input_distribution_requirements();
-            let mut merged_any = false;
+            let mut changed = false;
             let children = node
                 .children()
                 .into_iter()
                 .enumerate()
                 .map(|(idx, child)| {
-                    let needs_one_partition = matches!(
-                        requirements.child_distribution(idx),
-                        Some(Distribution::SinglePartition)
-                    );
-                    if needs_one_partition
+                    let distribution = requirements.child_distribution(idx);
+                    if matches!(distribution, Some(Distribution::SinglePartition))
                         && child.output_partitioning().partition_count() > 1
                     {
-                        merged_any = true;
-                        Arc::new(CoalescePartitionsExec::new(Arc::clone(child))) as _
-                    } else {
-                        Arc::clone(child)
+                        changed = true;
+                        return Arc::new(CoalescePartitionsExec::new(Arc::clone(child)))
+                            as _;
                     }
+                    if output_has_no_key
+                        && is_input(child)
+                        && matches!(
+                            distribution,
+                            Some(Distribution::UnspecifiedDistribution)
+                        )
+                        && let Some(merge) =
+                            child.downcast_ref::<CoalescePartitionsExec>()
+                        && merge.fetch().is_none()
+                    {
+                        changed = true;
+                        return Arc::clone(merge.input());
+                    }
+                    Arc::clone(child)
                 })
                 .collect();
-            Ok(if merged_any {
+            Ok(if changed {
                 Transformed::yes(replace_children_if_necessary(node, children)?)
             } else {
                 Transformed::no(node)
@@ -419,7 +444,7 @@ fn keep_satisfied_requirements(
         .data;
     let mut broken = false;
     merged.apply(|node| {
-        if is_input(node) {
+        if is_unchanged(node) {
             return Ok(TreeNodeRecursion::Jump);
         }
         broken = check_input_requirements(node).is_err();

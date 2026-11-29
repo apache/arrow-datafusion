@@ -38,12 +38,13 @@ use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion_physical_optimizer::join_selection::JoinSelection;
 use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
+use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::displayable;
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::utils::JoinFilter;
 use datafusion_physical_plan::joins::{
-    HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+    CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
 };
 use datafusion_physical_plan::operator_statistics::{
     ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
@@ -2368,6 +2369,64 @@ async fn join_selection_swaps_larger_single_partition_input() -> Result<()> {
           DataSourceExec: partitions=2, partition_sizes=[1, 1]
         RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
           DataSourceExec: partitions=1, partition_sizes=[1]
+    ");
+    Ok(())
+}
+
+/// A cross join as `EnsureRequirements` leaves it: the larger input, merged into
+/// one partition, is the build side of the smaller input `probe`.
+fn enforced_cross_join(
+    big: Arc<dyn ExecutionPlan>,
+    probe: Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    Arc::new(CrossJoinExec::new(
+        Arc::new(CoalescePartitionsExec::new(big)),
+        probe,
+    ))
+}
+
+/// The join's output had two partitions without a key, which nothing above it
+/// can rely on, so after the swap the larger input is probed in its own two
+/// partitions instead of one.
+#[test]
+fn join_selection_after_enforcement_drops_merge_from_probe_side() -> Result<()> {
+    let (big, small) = create_big_and_small();
+    let join = enforced_cross_join(big, small);
+
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
+    ProjectionExec: expr=[big_col@1 as big_col, small_col@0 as small_col]
+      CrossJoinExec
+        CoalescePartitionsExec
+          StatisticsExec: col_count=1, row_count=Inexact(1024)
+        StatisticsExec: col_count=1, row_count=Inexact(262144)
+    ");
+    Ok(())
+}
+
+/// The join's output was hash partitioned, which something above it can rely
+/// on, so the merge stays on the probe side: the swapped join's output then has
+/// one partition, which satisfies any distribution.
+#[test]
+fn join_selection_after_enforcement_keeps_merge_for_hash_partitioned_output() -> Result<()>
+{
+    let (big, small) = create_big_and_small();
+    let key = col("small_col", &small.schema())?;
+    let small = Arc::new(RepartitionExec::try_new(
+        small,
+        Partitioning::Hash(vec![key], 2),
+    )?);
+    let join = enforced_cross_join(big, small);
+
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
+    ProjectionExec: expr=[big_col@1 as big_col, small_col@0 as small_col]
+      CrossJoinExec
+        CoalescePartitionsExec
+          RepartitionExec: partitioning=Hash([small_col@0], 2), input_partitions=2
+            StatisticsExec: col_count=1, row_count=Inexact(1024)
+        CoalescePartitionsExec
+          StatisticsExec: col_count=1, row_count=Inexact(262144)
     ");
     Ok(())
 }
