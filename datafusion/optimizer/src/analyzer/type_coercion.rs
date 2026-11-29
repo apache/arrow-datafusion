@@ -15,7 +15,7 @@ use crate::utils::{NamePreserver, merge_into_schema};
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::metadata::merge_metadata_for_union;
+use datafusion_common::metadata::{coerced_fields_metadata, merge_metadata_for_union};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
@@ -1649,12 +1649,38 @@ fn coerce_case_expression(
     Ok(Case::new(case_expr, when_then, else_expr))
 }
 
-/// Returns `true` if two fields have the same extension type (name, metadata,
-/// and underlying storage type).
-fn extension_types_equal(left: &Field, right: &Field) -> bool {
-    left.extension_type_name() == right.extension_type_name()
-        && left.extension_type_metadata() == right.extension_type_metadata()
-        && left.data_type() == right.data_type()
+/// Rejects UNION inputs whose extension type cannot be kept on the coerced
+/// storage type `coerced`.
+///
+/// TODO(#27383): replace with an extension-aware common type rule.
+fn check_union_extension_type(
+    name: &str,
+    fields: &[&Field],
+    coerced: &DataType,
+) -> Result<()> {
+    // Same rule as CASE and COALESCE: differing extension names are an error,
+    // differing extension metadata bytes are not (#26810).
+    coerced_fields_metadata(fields.iter().copied())?;
+    // NULL inputs are skipped, as in `coerced_fields_metadata`.
+    let Some(extension) = fields
+        .iter()
+        .filter(|f| !f.data_type().is_null())
+        .find_map(|f| f.extension_type_name())
+    else {
+        return Ok(());
+    };
+    // The merged metadata is only valid on a storage type that an input
+    // already carried this extension type on.
+    let keeps_storage = fields
+        .iter()
+        .any(|f| f.extension_type_name() == Some(extension) && f.data_type() == coerced);
+    if !keeps_storage {
+        return plan_err!(
+            "UNION types cannot be unified for column '{name}': extension type \
+            '{extension}' cannot be stored as {coerced}"
+        );
+    }
+    Ok(())
 }
 
 /// Get a common schema that is compatible with all inputs of UNION.
@@ -1704,6 +1730,7 @@ pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
     };
     coerce_union_schema_with_schema(inputs, first.schema())
 }
+
 fn coerce_union_schema_with_schema(
     inputs: &[Arc<LogicalPlan>],
     base_schema: &DFSchemaRef,
@@ -1734,43 +1761,8 @@ fn coerce_union_schema_with_schema(
                 .map(|plan| plan.schema().field(i).as_ref())
                 .collect();
 
-            // Validate extension type compatibility across non-Null inputs.
-            // Merging extension metadata onto a widened storage type (e.g.
-            // FixedSizeBinary(16)<arrow.uuid> + Binary -> Binary) produces an
-            // invalid logical schema that causes internal errors on UNION and
-            // silently drops the extension type on UNION ALL.
-            if let Some(ext_field) = input_fields
-                .iter()
-                .find(|f| f.extension_type_name().is_some())
-            {
-                for other in &input_fields {
-                    if matches!(other.data_type(), DataType::Null) {
-                        continue;
-                    }
-                    if !extension_types_equal(ext_field, other) {
-                        return plan_err!(
-                            "UNION types cannot be unified for column '{}': \
-                            extension type '{}' ({}) is incompatible with {}",
-                            field.name(),
-                            ext_field.extension_type_name().unwrap_or_default(),
-                            ext_field.data_type(),
-                            match other.extension_type_name() {
-                                Some(other_ext) => {
-                                    format!(
-                                        "extension type '{other_ext}' ({})",
-                                        other.data_type()
-                                    )
-                                }
-                                None => other.data_type().to_string(),
-                            }
-                        );
-                    }
-                }
-            }
-
-            // The stored schema may already contain an inferred common type. Feeding
-            // it back into coercion can change the result, notably for dictionaries.
-            let datatype = coerce_union_type(input_fields)?;
+            let datatype = coerce_union_type(input_fields.iter().copied())?;
+            check_union_extension_type(field.name(), &input_fields, &datatype)?;
             let nullable = field.is_nullable()
                 || inputs
                     .iter()
@@ -2074,7 +2066,7 @@ mod test {
         let right_plan = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::new(DFSchema::from_unqualified_fields(
-                vec![Field::new("id", DataType::FixedSizeBinary(16), false)].into(),
+                vec![Field::new("id", DataType::Binary, false)].into(),
                 std::collections::HashMap::new(),
             )?),
         }));
