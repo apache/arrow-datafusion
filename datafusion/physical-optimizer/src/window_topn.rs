@@ -327,11 +327,12 @@ impl PhysicalOptimizerRule for WindowTopN {
                 },
             )
         })?;
-        // `PartitionedTopKExec` emits its rows ordered by the partition keys in
-        // the default sort options, whatever order its input had. Once
-        // `EnsureRequirements` has made the plan's requirements hold, an
-        // operator above may rely on the order the window had, and nothing
-        // would restore it.
+        // The rewrite must not break an ordering or distribution requirement
+        // that held before it: `PartitionedTopKExec` emits rows ordered by the
+        // partition keys in the default sort options, whatever order its input
+        // had. The node relying on the window's order can be several levels
+        // above it, such as the `OutputRequirementExec` holding `ORDER BY`, so
+        // the check covers every node in the plan.
         if rewritten.transformed
             && input_requirements_hold(&plan)
             && !input_requirements_hold(&rewritten.data)
