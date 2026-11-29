@@ -6,9 +6,11 @@
 
 use crate::expr::Alias;
 use crate::expr_rewriter::normalize_col;
-use crate::{Cast, Expr, LogicalPlan, TryCast, expr::Sort};
+use crate::{Cast, Distinct, Expr, LogicalPlan, TryCast, expr::Sort};
 
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{Column, Result};
 
 /// Rewrite sort on aggregate expressions to sort on the column of aggregate output
@@ -23,7 +25,7 @@ pub fn rewrite_sort_cols_by_aggs(
     } else {
         vec![]
     };
-    let shadowed = shadowed_output_columns(plan);
+    let shadowed = shadowed_output_columns(plan)?;
     sorts
         .into_iter()
         .map(|e| {
@@ -59,20 +61,50 @@ fn rewrite_sort_col_by_aggs(
 
 /// Output columns that may mean something different above `plan` than the
 /// same name means inside its expressions (e.g. `price` in
-/// `10 - price AS price`). A projection's pass-through column means the same
-/// on both sides; other plans can alias too (`Aggregate`, `DistinctOn`), so
-/// all of their output columns count.
-fn shadowed_output_columns(plan: &LogicalPlan) -> Vec<Column> {
-    let LogicalPlan::Projection(projection) = plan else {
-        return plan.schema().columns();
+/// `10 - price AS price`). A projection item, group key or `DISTINCT ON`
+/// item that is a plain column means the same on both sides. Other plans
+/// count all of their output columns.
+fn shadowed_output_columns(plan: &LogicalPlan) -> Result<Vec<Column>> {
+    let columns = plan.schema().columns();
+    let output_exprs = match plan {
+        LogicalPlan::Projection(projection) => projection.expr.iter().collect(),
+        LogicalPlan::Aggregate(aggregate) => aggregate.output_expressions()?,
+        LogicalPlan::Distinct(Distinct::On(distinct_on)) => {
+            distinct_on.select_expr.iter().collect()
+        }
+        _ => return Ok(columns),
     };
-    projection
-        .expr
-        .iter()
-        .zip(projection.schema.columns())
+    Ok(output_exprs
+        .into_iter()
+        .zip(columns)
         .filter(|(expr, out)| !matches!(expr, Expr::Column(c) if c == out))
         .map(|(_, out)| out)
-        .collect()
+        .collect())
+}
+
+/// Does `expr` read a `shadowed` output column? The arguments of an aggregate
+/// or window function are evaluated over the input, so a same-named column
+/// inside them is the input column and is not checked.
+fn references_shadowed(expr: &Expr, shadowed: &[Column]) -> Result<bool> {
+    let mut found = false;
+    expr.apply(|e| {
+        Ok(match e {
+            Expr::AggregateFunction(_) | Expr::WindowFunction(_) => {
+                TreeNodeRecursion::Jump
+            }
+            Expr::Column(col)
+                if shadowed.iter().any(|out| {
+                    out.name == col.name
+                        && (col.relation.is_none() || col.relation == out.relation)
+                }) =>
+            {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
 }
 
 /// Rewrites a sort expression in terms of the output of the previous [`LogicalPlan`]
@@ -87,7 +119,8 @@ fn shadowed_output_columns(plan: &LogicalPlan) -> Vec<Column> {
 /// 1. given a projection with exprs: [a, b + c]
 /// 2. t produces an output schema with two columns "a", "b + c"
 ///
-/// An expression that references a `shadowed` output column is left as is: the column already names an output column,
+/// An expression that references a `shadowed` output column is left as is:
+/// the column already names an output column,
 /// and the expression is evaluated over the output. Projection expressions
 /// are written over the input, so an unqualified input column can share its
 /// name with a different output column (e.g.
@@ -104,12 +137,7 @@ fn rewrite_in_terms_of_projection(
     // assumption is that each item in exprs, such as "b + c" is
     // available as an output column named "b + c"
     expr.transform(|expr| {
-        if expr.column_refs().iter().any(|col| {
-            shadowed.iter().any(|out| {
-                out.name == col.name
-                    && (col.relation.is_none() || col.relation == out.relation)
-            })
-        }) {
+        if references_shadowed(&expr, shadowed)? {
             return Ok(Transformed::no(expr));
         }
 
@@ -185,15 +213,17 @@ mod test {
 
     use arrow::datatypes::{DataType, Field, Schema};
 
+    use crate::expr::WindowFunction;
     use crate::{
-        LogicalPlanBuilder, cast, col, lit, logical_plan::builder::LogicalTableSource,
-        try_cast,
+        LogicalPlanBuilder, WindowFunctionDefinition, cast, col, lit,
+        logical_plan::builder::LogicalTableSource, try_cast,
     };
 
     use super::*;
     use crate::test::function_stub::avg;
     use crate::test::function_stub::count;
     use crate::test::function_stub::max;
+    use crate::test::function_stub::max_udaf;
     use crate::test::function_stub::min;
     use crate::test::function_stub::sum;
 
@@ -358,7 +388,8 @@ mod test {
                 expected: sort(col("column2")),
             },
             TestCase {
-                desc: "column1 inside an expression is the output column too,                        so the expression is not matched to diff",
+                desc: "column1 inside an expression is the output column too, \
+                       so the expression is not matched to diff",
                 input: sort(lit(10) - col("column1")),
                 expected: sort(lit(10) - col("column1")),
             },
@@ -443,6 +474,122 @@ mod test {
             .unwrap();
         TestCase {
             desc: "column1 is the sum, not the group key k",
+            input: sort(col("column1")),
+            expected: sort(col("column1")),
+        }
+        .run(&plan);
+    }
+
+    /// Group keys and plain `DISTINCT ON` items pass through unchanged, and
+    /// window function arguments read the input, so these expressions still
+    /// resolve to the matching output column.
+    #[test]
+    fn pass_through_columns_of_other_plans_still_match() {
+        let values = || LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]]).unwrap();
+
+        let plan = values()
+            .aggregate(
+                vec![col("column1"), col("column1") + col("column2")],
+                Vec::<Expr>::new(),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "a group expression over a group key resolves to its output",
+            input: sort(col("column1") + col("column2")),
+            expected: sort(Expr::Column(Column::new_unqualified("column1 + column2"))),
+        }
+        .run(&plan);
+
+        let window = Expr::from(WindowFunction::new(
+            WindowFunctionDefinition::AggregateUDF(max_udaf()),
+            vec![col("column1")],
+        ));
+        let (qualifier, name) = window.qualified_name();
+        let plan = values()
+            .window(vec![window.clone()])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "a window over an input column resolves to the window output",
+            input: sort(window),
+            expected: sort(Expr::Column(Column::new(qualifier, name))),
+        }
+        .run(&plan);
+
+        let plan = values()
+            .distinct_on(
+                vec![col("column1")],
+                vec![col("column1"), (col("column1") + col("column2")).alias("s")],
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "column1 + column2 resolves to s",
+            input: sort(col("column1") + col("column2")),
+            expected: sort(col("s")),
+        }
+        .run(&plan);
+    }
+
+    /// An alias can reuse the name of an aggregate's argument; the argument
+    /// still means the input column.
+    #[test]
+    fn aggregate_argument_not_blocked_by_shadowed_name() {
+        let values = || LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]]).unwrap();
+
+        let plan = values()
+            .aggregate(vec![col("column1")], vec![min(col("column2"))])
+            .unwrap()
+            .project(vec![col("column1"), min(col("column2")).alias("column2")])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "min(column2) resolves to the projected column2",
+            input: sort(min(col("column2"))),
+            expected: sort(col("column2")),
+        }
+        .run(&plan);
+
+        let plan = values()
+            .aggregate(
+                vec![col("column1")],
+                vec![sum(col("column2")).alias("column2")],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "sum(column2) resolves to the aggregate output column2",
+            input: sort(sum(col("column2"))),
+            expected: sort(col("column2")),
+        }
+        .run(&plan);
+    }
+
+    /// A `DISTINCT ON` item can alias an input column name too.
+    #[test]
+    fn distinct_on_alias_not_matched_against_unqualified_input() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .distinct_on(
+                vec![col("column2")],
+                vec![
+                    col("column1").alias("column2"),
+                    col("column2").alias("column1"),
+                ],
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "column1 is the output column1, not the input column1 AS column2",
             input: sort(col("column1")),
             expected: sort(col("column1")),
         }

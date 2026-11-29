@@ -4455,7 +4455,7 @@ impl Aggregate {
     }
 
     /// Get the output expressions.
-    fn output_expressions(&self) -> Result<Vec<&Expr>> {
+    pub(crate) fn output_expressions(&self) -> Result<Vec<&Expr>> {
         static INTERNAL_ID_EXPR: LazyLock<Expr> = LazyLock::new(|| {
             Expr::Column(Column::from_name(Aggregate::INTERNAL_GROUPING_ID))
         });
