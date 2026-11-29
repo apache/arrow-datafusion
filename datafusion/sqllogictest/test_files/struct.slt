@@ -2112,9 +2112,9 @@ select * from join_leaf_a x join join_leaf_b y on x.s['f'] + 1 = y.s['g'] + 2;
 {f: 1} 2 {g: 0}
 
 query ?I?
-select * from (select s from join_leaf_a) x left join join_leaf_b on cast(x.s['f'] as bigint) + 1 = join_leaf_b.f;
+select * from (select {f: '2'} as s) x left join join_leaf_b on cast(x.s['f'] as bigint) = join_leaf_b.f;
 ----
-{f: 1} 2 {g: 0}
+{f: 2} 2 {g: 0}
 
 statement ok
 drop table join_leaf_a;

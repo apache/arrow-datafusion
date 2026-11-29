@@ -2420,6 +2420,10 @@ pub fn wrap_projection_for_join_if_necessary(
             if matches!(key, Expr::Cast(_)) || matches!(key, Expr::TryCast(_)) {
                 let alias = format!("{key}");
                 key.clone().alias(alias)
+            } else if !matches!(key, Expr::Column(_)) {
+                // Alias every other non-column key to its schema_name so
+                // LogicalPlanBuilder::project preserves the column name expected by join_on.
+                key.clone().alias(key.schema_name().to_string())
             } else {
                 key.clone()
             }
@@ -2427,18 +2431,7 @@ pub fn wrap_projection_for_join_if_necessary(
         .collect::<Vec<_>>();
 
     let need_project = join_keys.iter().any(|key| !matches!(key, Expr::Column(_)));
-    let (plan, alias_join_keys) = if need_project {
-        // Normalize and columnize keys before extending the projection so join_on
-        // matches the field names produced by LogicalPlanBuilder::project.
-        let alias_join_keys = {
-            let mut normalizer = ColumnNormalizer::new(&input);
-            let columnizer = Columnizer::new(&input);
-            alias_join_keys
-                .into_iter()
-                .map(|key| columnizer.columnize(normalizer.normalize(key)?))
-                .collect::<Result<Vec<_>>>()?
-        };
-
+    let plan = if need_project {
         // Include all columns from the input and extend them with the join keys
         let mut projection = input_schema
             .columns()
@@ -2454,12 +2447,11 @@ pub fn wrap_projection_for_join_if_necessary(
             .collect::<HashSet<Expr>>();
         projection.extend(join_key_items);
 
-        let plan = LogicalPlanBuilder::from(input)
+        LogicalPlanBuilder::from(input)
             .project(projection.into_iter().map(SelectExpr::from))?
-            .build()?;
-        (plan, alias_join_keys)
+            .build()?
     } else {
-        (input, alias_join_keys)
+        input
     };
 
     let join_on = alias_join_keys
@@ -3556,7 +3548,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_projection_for_join_if_necessary_normalizes_aliased_keys() -> Result<()> {
+    fn wrap_projection_for_join_if_necessary_aliases_non_column_keys() -> Result<()> {
         let schema = Schema::new(vec![
             Field::new("__datafusion_extracted_1", DataType::Int64, false),
             Field::new("s", DataType::Int64, false),
@@ -3571,7 +3563,7 @@ mod tests {
         assert!(single_projected);
         assert_eq!(
             single_join_on,
-            vec![Column::from_name("x.__datafusion_extracted_1 + Int64(1)")]
+            vec![Column::from_name("__datafusion_extracted_1 + Int64(1)")]
         );
         assert_eq!(
             single_wrapped
@@ -3579,8 +3571,13 @@ mod tests {
                 .qualified_field_from_column(&single_join_on[0])?
                 .1
                 .name(),
-            "x.__datafusion_extracted_1 + Int64(1)"
+            "__datafusion_extracted_1 + Int64(1)"
         );
+        assert_snapshot!(single_wrapped, @r"
+        Projection: x.__datafusion_extracted_1, x.s, x.__datafusion_extracted_1 + Int64(1) AS __datafusion_extracted_1 + Int64(1)
+          SubqueryAlias: x
+            TableScan: a
+        ");
 
         let (wrapped, join_on, projected) = wrap_projection_for_join_if_necessary(
             &[
@@ -3594,21 +3591,26 @@ mod tests {
         assert_eq!(
             join_on,
             vec![
-                Column::from_name("x.__datafusion_extracted_1 + Int64(1)"),
+                Column::from_name("__datafusion_extracted_1 + Int64(1)"),
                 Column::from_name("x.__datafusion_extracted_1 + Int64(1)"),
             ]
         );
-        for key in &join_on {
-            assert_eq!(
-                wrapped.schema().qualified_field_from_column(key)?.1.name(),
-                "x.__datafusion_extracted_1 + Int64(1)"
-            );
-        }
-        assert_snapshot!(wrapped, @r"
-        Projection: x.__datafusion_extracted_1, x.s, x.__datafusion_extracted_1 + Int64(1)
-          SubqueryAlias: x
-            TableScan: a
-        ");
+        assert_eq!(
+            wrapped
+                .schema()
+                .qualified_field_from_column(&join_on[0])?
+                .1
+                .name(),
+            "__datafusion_extracted_1 + Int64(1)"
+        );
+        assert_eq!(
+            wrapped
+                .schema()
+                .qualified_field_from_column(&join_on[1])?
+                .1
+                .name(),
+            "x.__datafusion_extracted_1 + Int64(1)"
+        );
 
         let (wrapped_cast, cast_join_on, cast_projected) =
             wrap_projection_for_join_if_necessary(
@@ -3626,7 +3628,7 @@ mod tests {
         assert_eq!(
             cast_join_on,
             vec![
-                Column::from("x.__datafusion_extracted_1"),
+                Column::from("__datafusion_extracted_1"),
                 Column::from_name("CAST(__datafusion_extracted_1 AS Int32)"),
             ]
         );
