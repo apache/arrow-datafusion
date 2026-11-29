@@ -362,3 +362,51 @@ FROM nested_zeros ORDER BY id;
 
 statement ok
 DROP TABLE nested_zeros;
+
+#####
+## GROUP BY over input sorted on the float key
+#####
+
+# The aggregate emits a group once its run of sorted keys ends. A run must
+# not end between -0.0 and 0.0, or a group is emitted early and returned
+# twice. batch_size = 3 makes the zeros meet inside a batch while a group
+# continues into the next one.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 3;
+
+statement ok
+CREATE TABLE sorted_zeros(a DOUBLE, g INT) AS VALUES
+  (-0.0, 1), (-0.0, 2), (0.0, 2), (0.0, 1);
+
+query TT
+EXPLAIN SELECT a, g, count(*) FROM (SELECT * FROM sorted_zeros ORDER BY a LIMIT 10) s GROUP BY a, g;
+----
+logical_plan
+01)Projection: s.a, s.g, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[s.a, s.g]], aggr=[[count(Int64(1))]]
+03)----SubqueryAlias: s
+04)------Sort: sorted_zeros.a ASC NULLS LAST, fetch=10
+05)--------TableScan: sorted_zeros projection=[a, g]
+physical_plan
+01)ProjectionExec: expr=[a@0 as a, g@1 as g, count(Int64(1))@2 as count(*)]
+02)--AggregateExec: mode=Single, gby=[a@0 as a, g@1 as g], aggr=[count(Int64(1))], group_clustering_mode=Partial([0])
+03)----SortExec: TopK(fetch=10), expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[2]
+
+query RII rowsort
+SELECT a, g, count(*) FROM (SELECT * FROM sorted_zeros ORDER BY a LIMIT 10) s GROUP BY a, g;
+----
+0 1 2
+0 2 2
+
+statement ok
+DROP TABLE sorted_zeros;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+SET datafusion.execution.batch_size = 8192;
