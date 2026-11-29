@@ -75,10 +75,9 @@ impl ToDateFunc {
                 args,
                 |s| match Date32Type::parse(s) {
                     Some(v) => Ok(v),
-                    None => arrow_err!(ParseError(
-                        "Unable to cast to Date32 for converting from i64 to i32 failed"
-                            .to_string()
-                    )),
+                    None => {
+                        arrow_err!(ParseError(format!("Error parsing '{s}' as Date32")))
+                    }
                 },
                 "to_date",
                 &Date32,
@@ -496,14 +495,32 @@ mod tests {
 
     #[test]
     fn test_to_date_string_with_invalid_number() {
-        let date_str = "202412311";
-        let date_scalar = ScalarValue::Utf8(Some(date_str.into()));
+        for date_str in ["202412311", "1995-02-30", "not-a-date", ""] {
+            let expected = format!(
+                "Arrow error: Parser error: Error parsing '{date_str}' as Date32"
+            );
 
-        let to_date_result =
-            invoke_to_date_with_args(vec![ColumnarValue::Scalar(date_scalar)], 1);
+            for scalar in [
+                ScalarValue::Utf8(Some(date_str.into())),
+                ScalarValue::LargeUtf8(Some(date_str.into())),
+                ScalarValue::Utf8View(Some(date_str.into())),
+            ] {
+                let err =
+                    invoke_to_date_with_args(vec![ColumnarValue::Scalar(scalar)], 1)
+                        .unwrap_err();
+                assert_eq!(err.strip_backtrace(), expected);
+            }
 
-        if let Ok(ColumnarValue::Scalar(ScalarValue::Date32(_))) = to_date_result {
-            panic!("Conversion of {date_str} succeeded, but should have failed. ");
+            for array in [
+                Arc::new(GenericStringArray::<i32>::from(vec![date_str]))
+                    as Arc<dyn Array>,
+                Arc::new(GenericStringArray::<i64>::from(vec![date_str])),
+                Arc::new(StringViewArray::from(vec![date_str])),
+            ] {
+                let err = invoke_to_date_with_args(vec![ColumnarValue::Array(array)], 1)
+                    .unwrap_err();
+                assert_eq!(err.strip_backtrace(), expected);
+            }
         }
     }
 
