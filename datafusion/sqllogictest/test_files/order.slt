@@ -687,6 +687,16 @@ ORDER BY a + 1 DESC NULLS LAST;
 2
 NULL
 
+# ORDER BY column1 names the output column1 (input column2), not the input
+# column1 that the first SELECT expression reads
+query II
+SELECT DISTINCT column1 AS column2, column2 AS column1
+FROM (VALUES (1, 20), (2, 10))
+ORDER BY column1;
+----
+2 10
+1 20
+
 query II
 SELECT DISTINCT a + 1 AS v, b * 2 AS w
 FROM (VALUES (2, 1), (1, 1), (1, 3), (2, 2), (1, 3)) AS input(a, b)

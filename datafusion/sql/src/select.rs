@@ -573,6 +573,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     // Match a + 1 against the aliased projection expression and
                     // use v as the sort key, as in ORDER BY v.
                     for sort in &mut order_by_rex {
+                        // A bare column may name an output column whose name an input
+                        // column in another expression shares, e.g. ORDER BY column1 in
+                        // SELECT DISTINCT column1 AS column2, column2 AS column1.
                         if matches!(sort.expr, Expr::Column(_)) {
                             continue;
                         }
