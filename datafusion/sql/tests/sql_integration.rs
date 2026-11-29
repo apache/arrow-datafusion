@@ -6217,3 +6217,46 @@ fn test_reserved_column_name_explain_copy() {
         "Error during planning: __common_expr_1 is a reserved DataFusion column name, please use another name"
     );
 }
+
+#[test]
+fn test_pipe_where_window_function() {
+    let sql = "SELECT person.id, person.age FROM person |> WHERE ROW_NUMBER() OVER (PARTITION BY person.age ORDER BY person.id) = 1";
+    let plan = logical_plan(sql).unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: person.id, person.age
+      Filter: row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = Int64(1)
+        WindowAggr: windowExpr=[[row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+          Projection: person.id, person.age
+            TableScan: person
+    "
+    );
+}
+
+#[test]
+fn test_pipe_where_multiple_windows_and_predicate() {
+    let sql = "SELECT person.id, person.age, person.state, person.salary FROM person |> WHERE ROW_NUMBER() OVER (PARTITION BY person.age ORDER BY person.id) = 1 AND SUM(person.salary) OVER (PARTITION BY person.state) > 0 AND person.age > 20";
+    let plan = logical_plan(sql).unwrap();
+    assert_snapshot!(
+        plan,
+        @r#"
+    Projection: person.id, person.age, person.state, person.salary
+      Filter: row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = Int64(1) AND sum(person.salary) PARTITION BY [person.state] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING > Int64(0) AND person.age > Int64(20)
+        WindowAggr: windowExpr=[[sum(person.salary) PARTITION BY [person.state] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+          WindowAggr: windowExpr=[[row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+            Projection: person.id, person.age, person.state, person.salary
+              TableScan: person
+    "#
+    );
+}
+
+#[test]
+fn test_pipe_where_rejects_aggregate_function() {
+    let sql = "SELECT person.id, person.age FROM person |> WHERE SUM(person.age) > 0";
+    let err = logical_plan(sql).unwrap_err().strip_backtrace();
+    assert_eq!(
+        err,
+        "Error during planning: Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"
+    );
+}

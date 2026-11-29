@@ -177,3 +177,42 @@ query TII
 ----
 apples 2 123
 bananas 5 NULL
+
+# WHERE pipe with window functions (acts like QUALIFY, keeping schema unchanged)
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> WHERE row_number() OVER (PARTITION BY k ORDER BY v DESC) = 1;
+----
+1 20
+2 30
+
+# WHERE pipe combining window and non-window predicates across chained pipe stages
+query TI
+(
+  SELECT 'apples' AS item, 2 AS sales
+  UNION ALL
+  SELECT 'bananas' AS item, 5 AS sales
+  UNION ALL
+  SELECT 'apples' AS item, 7 AS sales
+  UNION ALL
+  SELECT 'cherries' AS item, 4 AS sales
+)
+|> AGGREGATE SUM(sales) AS total_sales GROUP BY item
+|> WHERE row_number() OVER (ORDER BY total_sales DESC, item ASC) <= 2 AND item != 'cherries'
+|> ORDER BY total_sales DESC;
+----
+apples 9
+bananas 5
+
+# WHERE pipe with multiple window functions
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30), (2, 5)) AS t(k, v)
+|> WHERE row_number() OVER (PARTITION BY k ORDER BY v DESC) = 1 AND sum(v) OVER (PARTITION BY k) >= 30;
+----
+1 20
+2 30
+
+# WHERE pipe still rejects aggregate functions directly
+statement error Aggregate functions are not allowed in the WHERE clause
+SELECT * FROM test
+|> WHERE sum(a) > 1;
