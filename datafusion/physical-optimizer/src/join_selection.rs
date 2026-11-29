@@ -366,7 +366,8 @@ fn statistical_join_selection_subrule(
 /// `EnsureRequirements` runs later, it replaces this merge with the ones the
 /// plan needs. The merge the old build side had moves to the probe side, which
 /// needs none, and is dropped when `old`'s output had several partitions and no
-/// key, which nothing above the join can rely on.
+/// key, which nothing above the join can rely on. `old` is also kept when `new`
+/// would lose the key `old`'s output was partitioned on.
 ///
 /// Returns `new` unchanged when `old`'s inputs did not satisfy its requirements
 /// to begin with, usually because `EnsureRequirements` has not run yet, or when
@@ -454,7 +455,37 @@ fn keep_satisfied_requirements(
             TreeNodeRecursion::Continue
         })
     })?;
-    Ok((!broken).then_some(merged))
+    Ok((!broken && keeps_output_key(old, &merged)).then_some(merged))
+}
+
+/// Returns whether `new`'s output is partitioned on the hash or range key of
+/// `old`'s output, if it had one, into as many partitions. A node above the
+/// join, such as a partitioned join, may rely on that key. A swapped
+/// partitioned join keeps it through its equal join columns, but an
+/// [`InterleaveExec`](datafusion_physical_plan::union::InterleaveExec) above
+/// needs the same columns, and only a later `EnsureRequirements` repairs it.
+fn keeps_output_key(old: &Arc<dyn ExecutionPlan>, new: &Arc<dyn ExecutionPlan>) -> bool {
+    let partitioning = old.output_partitioning();
+    let key = match partitioning {
+        Partitioning::Hash(exprs, _) => exprs.clone(),
+        Partitioning::Range(range) => range
+            .ordering()
+            .iter()
+            .map(|sort_expr| Arc::clone(&sort_expr.expr))
+            .collect(),
+        Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_) => {
+            return true;
+        }
+    };
+    let new_partitioning = new.output_partitioning();
+    new_partitioning.partition_count() == partitioning.partition_count()
+        && new_partitioning
+            .satisfaction(
+                &Distribution::KeyPartitioned(key),
+                new.equivalence_properties(),
+                false,
+            )
+            .is_satisfied()
 }
 
 /// Pipeline-fixing join selection subrule.

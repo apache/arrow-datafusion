@@ -2404,11 +2404,11 @@ fn join_selection_after_enforcement_drops_merge_from_probe_side() -> Result<()> 
     Ok(())
 }
 
-/// The join's output was hash partitioned, which something above it can rely
-/// on, so the merge stays on the probe side: the swapped join's output then has
-/// one partition, which satisfies any distribution.
+/// The join's output was hash partitioned, which something above it, such as a
+/// partitioned join, can rely on. A swap would give the output the larger
+/// input's partitioning, so the join is kept.
 #[test]
-fn join_selection_after_enforcement_keeps_merge_for_hash_partitioned_output() -> Result<()>
+fn join_selection_after_enforcement_keeps_join_with_hash_partitioned_output() -> Result<()>
 {
     let (big, small) = create_big_and_small();
     let key = col("small_col", &small.schema())?;
@@ -2420,13 +2420,82 @@ fn join_selection_after_enforcement_keeps_merge_for_hash_partitioned_output() ->
 
     let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
     assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
-    ProjectionExec: expr=[big_col@1 as big_col, small_col@0 as small_col]
-      CrossJoinExec
-        CoalescePartitionsExec
-          RepartitionExec: partitioning=Hash([small_col@0], 2), input_partitions=2
-            StatisticsExec: col_count=1, row_count=Inexact(1024)
-        CoalescePartitionsExec
-          StatisticsExec: col_count=1, row_count=Inexact(262144)
+    CrossJoinExec
+      CoalescePartitionsExec
+        StatisticsExec: col_count=1, row_count=Inexact(262144)
+      RepartitionExec: partitioning=Hash([small_col@0], 2), input_partitions=2
+        StatisticsExec: col_count=1, row_count=Inexact(1024)
+    ");
+    Ok(())
+}
+
+/// The cross join's output is hash partitioned like the aggregate it probes,
+/// and the partitioned join above relies on that. Swapping the cross join would
+/// give its output the other input's partitioning, so it is kept.
+#[tokio::test]
+async fn join_selection_after_enforcement_keeps_output_key_for_partitioned_parent()
+-> Result<()> {
+    let ctx = session_with_join_selection_after_enforcement();
+    for threshold in ["", "_rows"] {
+        ctx.sql(&format!(
+            "SET datafusion.optimizer.hash_join_single_partition_threshold{threshold} = 0"
+        ))
+        .await?
+        .collect()
+        .await?;
+    }
+    let tables = [
+        (
+            "big",
+            [
+                record_batch!(("a", Int32, [1, 2]))?,
+                record_batch!(("a", Int32, [3, 4]))?,
+            ],
+        ),
+        (
+            "small",
+            [
+                record_batch!(("k", Int32, [1]))?,
+                record_batch!(("k", Int32, [2]))?,
+            ],
+        ),
+        (
+            "t",
+            [
+                record_batch!(("k", Int32, [1]))?,
+                record_batch!(("k", Int32, [2]))?,
+            ],
+        ),
+    ];
+    for (name, batches) in tables {
+        let schema = batches[0].schema();
+        let partitions = batches.into_iter().map(|batch| vec![batch]).collect();
+        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))?;
+    }
+
+    let batches = ctx
+        .sql(
+            "SELECT x.a, x.k \
+             FROM (SELECT a, s.k FROM big, (SELECT k FROM small GROUP BY k) s) x \
+             JOIN t ON x.k = t.k \
+             ORDER BY x.a, x.k",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_snapshot!(batches_to_string(&batches), @r"
+    +---+---+
+    | a | k |
+    +---+---+
+    | 1 | 1 |
+    | 1 | 2 |
+    | 2 | 1 |
+    | 2 | 2 |
+    | 3 | 1 |
+    | 3 | 2 |
+    | 4 | 1 |
+    | 4 | 2 |
+    +---+---+
     ");
     Ok(())
 }
