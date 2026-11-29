@@ -2270,17 +2270,11 @@ impl ExecutionPlan for AggregateExec {
             })),
             ChildrenPropertiesMode::Recompute => {
                 let aggr_expr = match self.mode.input_mode() {
-                    AggregateInputMode::Partial => find_partial_aggr_exprs(&children[0])
-                        .filter(|partial| {
-                            partial.len() == self.aggr_expr().len()
-                                && partial
-                                    .iter()
-                                    .zip(self.aggr_expr())
-                                    .all(|(p, c)| p.name() == c.name())
-                        }),
-                    AggregateInputMode::Raw => None,
-                }
-                .unwrap_or_else(|| self.aggr_expr().to_vec());
+                    AggregateInputMode::Partial => {
+                        match_state_direction(self.aggr_expr(), &children[0])
+                    }
+                    AggregateInputMode::Raw => self.aggr_expr().to_vec(),
+                };
                 let mut me = AggregateExec::try_new_with_schema(
                     self.mode,
                     Arc::clone(self.group_by()),
@@ -3093,23 +3087,46 @@ fn determine_finer(
     }
 }
 
-/// Returns the aggregate expressions of the `Partial` [`AggregateExec`]
-/// whose state `input` carries.
+/// Reverses the expressions in `aggr_expr` that the producer of the state in
+/// `input` has reversed (#27458).
 ///
-/// Rebuilding a `Partial` aggregate over a differently ordered input can
-/// reverse an order-sensitive expression, which changes the layout of its
-/// state. The stage that merges that state must use the same expressions.
-fn find_partial_aggr_exprs(
+/// Only the direction is copied: the producer's expressions can carry
+/// settings valid only for its own input, such as `with_beneficial_ordering`.
+fn match_state_direction(
+    aggr_expr: &[Arc<AggregateFunctionExpr>],
     input: &Arc<dyn ExecutionPlan>,
-) -> Option<Vec<Arc<AggregateFunctionExpr>>> {
+) -> Vec<Arc<AggregateFunctionExpr>> {
+    let Some(producer) = find_state_producer(input) else {
+        return aggr_expr.to_vec();
+    };
+    let producer = producer.aggr_expr();
+    if producer.len() != aggr_expr.len() {
+        return aggr_expr.to_vec();
+    }
+    aggr_expr
+        .iter()
+        .zip(producer)
+        .map(|(expr, produced)| {
+            // `first_value` and `last_value` reverse into each other and merge
+            // by comparing orderings, so they need no sync.
+            if expr.is_reversed() == produced.is_reversed()
+                || expr.fun().name() != produced.fun().name()
+            {
+                return Arc::clone(expr);
+            }
+            expr.reverse_expr()
+                .map_or_else(|| Arc::clone(expr), Arc::new)
+        })
+        .collect()
+}
+
+/// Returns the nearest [`AggregateExec`] below `input` if it outputs state.
+fn find_state_producer(input: &Arc<dyn ExecutionPlan>) -> Option<&AggregateExec> {
     let mut plan = input;
     loop {
         if let Some(agg_exec) = plan.downcast_ref::<AggregateExec>() {
-            return if *agg_exec.mode() == AggregateMode::Partial {
-                Some(agg_exec.aggr_expr().to_vec())
-            } else {
-                None
-            };
+            return (agg_exec.mode().output_mode() == AggregateOutputMode::Partial)
+                .then_some(agg_exec);
         }
         match plan.children().as_slice() {
             [child] => plan = child,
@@ -10740,6 +10757,91 @@ mod tests {
         let current_expr = dyn_filter.filter.current()?;
         assert_eq!(format!("{current_expr}"), format!("{}", lit(true)));
 
+        Ok(())
+    }
+
+    /// A `Final` above a `PartialReduce` must follow a `Partial` that
+    /// reversed `nth_value` after the input ordering changed (#27458).
+    #[tokio::test]
+    async fn final_over_partial_reduce_follows_reversed_partial() -> Result<()> {
+        use crate::execution_plan::replace_children_if_necessary;
+        use datafusion_functions_aggregate::nth_value::nth_value_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 20, 10])),
+                Arc::new(Int64Array::from(vec![3, 2, 1])),
+            ],
+        )?;
+        let input_sorted_by_b = |descending: bool| -> Result<Arc<dyn ExecutionPlan>> {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(descending, false),
+            )])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Ok(Arc::new(TestMemoryExec::update_cache(&Arc::new(input))))
+        };
+        // nth_value(a, 2 ORDER BY b ASC)
+        let aggr = vec![Arc::new(
+            AggregateExprBuilder::new(
+                nth_value_udaf(),
+                vec![col("a", &schema)?, lit(2i64)],
+            )
+            .order_by(vec![PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(false, false),
+            )])
+            .schema(Arc::clone(&schema))
+            .alias("nth")
+            .build()?,
+        )];
+        let group_by = PhysicalGroupBy::new_single(vec![]);
+        let new_agg =
+            |mode, input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                let group_by = if mode == AggregateMode::Partial {
+                    group_by.clone()
+                } else {
+                    group_by.as_final()
+                };
+                Ok(Arc::new(AggregateExec::try_new(
+                    mode,
+                    group_by,
+                    aggr.clone(),
+                    vec![None],
+                    input,
+                    Arc::clone(&schema),
+                )?))
+            };
+        let partial = new_agg(AggregateMode::Partial, input_sorted_by_b(false)?)?;
+        let reduce = new_agg(AggregateMode::PartialReduce, Arc::clone(&partial))?;
+        let final_agg = new_agg(AggregateMode::Final, Arc::clone(&reduce))?;
+
+        // Rebuild bottom-up over input sorted by `b DESC`, as an optimizer
+        // rule that swaps a join below the aggregate does.
+        let partial =
+            replace_children_if_necessary(partial, vec![input_sorted_by_b(true)?])?;
+        let reduce = replace_children_if_necessary(reduce, vec![partial])?;
+        let final_agg = replace_children_if_necessary(final_agg, vec![reduce])?;
+
+        let batches = crate::collect(final_agg, Arc::new(TaskContext::default())).await?;
+        assert_snapshot!(batches_to_string(&batches), @r"
+        +-----+
+        | nth |
+        +-----+
+        | 20  |
+        +-----+
+        ");
         Ok(())
     }
 }

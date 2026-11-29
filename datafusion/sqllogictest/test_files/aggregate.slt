@@ -10855,3 +10855,54 @@ statement ok
 DROP TABLE l;
 
 # End nth_value with a swapped join below the aggregate test.
+
+# The Final must not take the Partial's pre-ordered last_value.
+statement ok
+set datafusion.execution.batch_size = 8;
+
+statement ok
+set datafusion.execution.target_partitions = 16;
+
+query I
+COPY (SELECT value::int AS ts, CAST(value AS VARCHAR) AS x FROM generate_series(1, 2000) ORDER BY value)
+TO 'test_files/scratch/aggregate/lv_r.parquet'
+STORED AS PARQUET;
+----
+2000
+
+query I
+COPY (SELECT value::int AS k FROM generate_series(0, 500) ORDER BY value DESC)
+TO 'test_files/scratch/aggregate/lv_l.parquet'
+STORED AS PARQUET;
+----
+501
+
+statement ok
+CREATE EXTERNAL TABLE lv_r (ts INT, x VARCHAR)
+STORED AS PARQUET
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/aggregate/lv_r.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE lv_l (k INT)
+STORED AS PARQUET
+WITH ORDER (k DESC)
+LOCATION 'test_files/scratch/aggregate/lv_l.parquet';
+
+query TT
+SELECT first_value(lv_r.x ORDER BY lv_r.ts), last_value(lv_r.x ORDER BY lv_r.ts)
+FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
+----
+1 500
+
+statement ok
+DROP TABLE lv_r;
+
+statement ok
+DROP TABLE lv_l;
+
+statement ok
+reset datafusion.execution.batch_size;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
