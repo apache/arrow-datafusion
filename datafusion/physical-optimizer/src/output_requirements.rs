@@ -103,14 +103,10 @@ enum RuleMode {
     Remove,
 }
 
-/// A temporary parent that expresses the query's output requirements as input
-/// requirements on its child. For example, a global `ORDER BY a` requires both
-/// ascending order on `a` and a single partition to hold the merged result.
+/// A temporary [`ExecutionPlan`] that encodes a query's output requirements
 ///
-/// Optimizer rules read these requirements through
-/// [`ExecutionPlan::required_input_ordering`] and
-/// [`ExecutionPlan::input_distribution_requirements`]. [`OutputRequirements`]
-/// removes this planning-only operator before execution.
+/// See [`OutputRequirements`] for details. This operator is only used during
+/// optimization and is removed before execution.
 #[derive(Debug)]
 pub struct OutputRequirementExec {
     input: Arc<dyn ExecutionPlan>,
