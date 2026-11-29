@@ -148,6 +148,7 @@ redirects = {
     "library-user-guide/upgrading": "/library-user-guide/upgrading/index.html",
     "library-user-guide/upgrading/57.0.0": "index.html",
     # Upgrade guides for past releases are in the versioned documentation
+    # Keep old permalinks still working
     "library-user-guide/upgrading/56.0.0": "https://datafusion.apache.org/versions/56.0.0/library-user-guide/upgrading/56.0.0.html",
     "library-user-guide/upgrading/55.0.0": "https://datafusion.apache.org/versions/55.2.0/library-user-guide/upgrading/55.0.0.html",
     "library-user-guide/upgrading/54.0.0": "https://datafusion.apache.org/versions/54.1.0/library-user-guide/upgrading/54.0.0.html",
