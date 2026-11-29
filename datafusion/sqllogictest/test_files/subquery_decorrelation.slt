@@ -1019,15 +1019,6 @@ CREATE TABLE t2(a INT, b INT, c INT) AS VALUES
 (5, 5, 5),
 (1, NULL, 2);
 
-statement ok
-CREATE TABLE t3(a INT, b INT, c INT) AS VALUES
-(1, 2, 1),
-(2, 1, NULL),
-(2, 2, 2),
-(NULL, NULL, 1),
-(3, 3, 3),
-(1, 1, 2);
-
 # scalar_subquery_derived_table_redefines_correlated_column
 # Fails today. Expected (DuckDB):
 # 1 0
@@ -1038,8 +1029,13 @@ CREATE TABLE t3(a INT, b INT, c INT) AS VALUES
 # 3 2
 # 4 0
 # NULL 2
-query error Schema contains qualified field name t2\.c and unqualified field name c which would be ambiguous
+query error
 SELECT t1.a, (SELECT count(*) FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) AS v FROM t1;
+----
+DataFusion error: Optimizer rule 'scalar_subquery_to_join' failed
+caused by
+Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
+
 
 # exists_derived_table_redefines_correlated_column
 # Fails today. Expected (DuckDB):
@@ -1049,8 +1045,13 @@ SELECT t1.a, (SELECT count(*) FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1
 # 2
 # 3
 # NULL
-query error Schema contains qualified field name t2\.c and unqualified field name c which would be ambiguous
+query error
 SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x);
+----
+DataFusion error: Optimizer rule 'decorrelate_predicate_subquery' failed
+caused by
+Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
+
 
 # lateral_derived_table_redefines_correlated_column
 # Fails today. Expected (DuckDB):
@@ -1065,8 +1066,13 @@ SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT a, b + 1 AS c FROM t2 WH
 # 3 2
 # NULL 1
 # NULL 2
-query error Schema contains qualified field name t2\.c and unqualified field name c which would be ambiguous
+query error
 SELECT t1.a, s.x FROM t1 CROSS JOIN LATERAL (SELECT x.a AS x FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) s;
+----
+DataFusion error: Optimizer rule 'decorrelate_lateral_join' failed
+caused by
+Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
+
 
 # exists_with_rollup
 # Fails today. Expected (DuckDB):
@@ -1170,6 +1176,3 @@ DROP TABLE t1;
 
 statement ok
 DROP TABLE t2;
-
-statement ok
-DROP TABLE t3;
