@@ -143,8 +143,9 @@ impl Sampler {
     }
 }
 
-/// A line protocol over two FIFOs between a benchmark process and an
-/// orchestrator that decides when each iteration runs.
+/// A protocol of newline-terminated text messages, sent over two FIFOs between
+/// a benchmark process and an orchestrator that decides when each iteration
+/// runs.
 ///
 /// | Direction            | Line             | Meaning                               |
 /// |----------------------|------------------|---------------------------------------|
