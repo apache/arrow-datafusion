@@ -377,8 +377,7 @@ every field needs to be updated.
 
 ## Past Upgrade Guides
 
-The upgrade guides for released versions are in the documentation for each
-release:
+The upgrade guides for released versions can be found here:
 
 - [DataFusion 56.0.0](https://datafusion.apache.org/versions/56.0.0/library-user-guide/upgrading/56.0.0.html)
 - [DataFusion 55.0.0](https://datafusion.apache.org/versions/55.2.0/library-user-guide/upgrading/55.0.0.html)
