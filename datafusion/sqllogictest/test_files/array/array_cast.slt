@@ -172,5 +172,37 @@ select flatten(arrow_cast(make_array([1, 2], [3, 4]), 'List(FixedSizeList(2, Int
 ----
 [1, 2, 3, 4] [[1, 2], [3, 4]] [1, 2, 3, 4] [[1, 2], [3, 4]] [1, 2, 3, 4] [[1, 2], [3, 4]]
 
+# https://github.com/apache/datafusion/issues/25224
+statement ok
+create table flatten_null_slot_table
+as values
+([1, 2, 3], [1, 2, 3], 1),
+([4, 5, 6], [7], 2);
+
+query I?
+select column3, flatten(array_append([[9]], nullif(column1, column2)))
+from flatten_null_slot_table order by column3;
+----
+1 [9]
+2 [9, 4, 5, 6]
+
+query I??
+select
+  column3,
+  array_agg(nullif(column1, column2)),
+  flatten(array_agg(nullif(column1, column2)))
+from flatten_null_slot_table group by column3 order by column3;
+----
+1 [NULL] []
+2 [[4, 5, 6]] [4, 5, 6]
+
+query ?
+select flatten([arrow_cast([1, 2, 3], 'FixedSizeList(3, Int64)'), arrow_cast(NULL, 'FixedSizeList(3, Int64)')]);
+----
+[1, 2, 3]
+
+statement ok
+drop table flatten_null_slot_table
+
 
 include ./cleanup.slt.part
