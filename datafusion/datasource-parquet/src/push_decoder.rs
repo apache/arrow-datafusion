@@ -22,6 +22,7 @@
 //! The opener constructs both halves and hands the state off to
 //! [`PushDecoderStreamState::into_stream`] for consumption.
 
+use crate::struct_field_statistics::StructFieldMatcher;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -175,6 +176,8 @@ pub(crate) struct RowGroupPruner {
     /// container-level pruning. Sourced from
     /// `datafusion.execution.parquet.max_in_list_size`.
     max_in_list_size: usize,
+    /// Statistics for expressions such as struct field accesses.
+    stats_matcher: Option<Arc<StructFieldMatcher>>,
 }
 
 impl RowGroupPruner {
@@ -197,7 +200,18 @@ impl RowGroupPruner {
             predicate_creation_errors,
             predicate_evaluation_errors,
             max_in_list_size,
+            stats_matcher: None,
         }
+    }
+
+    /// Use `stats_matcher` for the statistics of expressions such as
+    /// struct field accesses, as the scan's row group pruning does.
+    pub(crate) fn with_stats_matcher(
+        mut self,
+        stats_matcher: Arc<StructFieldMatcher>,
+    ) -> Self {
+        self.stats_matcher = Some(stats_matcher);
+        self
     }
 
     /// Returns `true` when the statistics for `row_group_indices` prove that
@@ -221,11 +235,12 @@ impl RowGroupPruner {
             .watcher()
             .is_some_and(|tracker| tracker.changed());
         if self.needs_initial_build || dynamic_changed {
-            self.pruning_predicate = PruningPredicateBuilder::new()
+            let builder = PruningPredicateBuilder::new()
                 .with_file_schema(Arc::clone(&self.arrow_schema))
                 .with_error_counter(&self.predicate_creation_errors)
                 .with_max_in_list_size(self.max_in_list_size)
-                .build(Arc::clone(&self.predicate));
+                .with_statistics_expr_matcher(self.stats_matcher.clone().map(|r| r as _));
+            self.pruning_predicate = builder.build(Arc::clone(&self.predicate));
             self.needs_initial_build = false;
         }
 

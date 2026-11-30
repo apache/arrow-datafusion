@@ -21,6 +21,7 @@ use crate::push_decoder::{
     RowFilterContext, RowGroupPruner, RowGroupReverser,
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
+use crate::struct_field_statistics::StructFieldMatcher;
 use crate::{
     Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
     ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
@@ -517,6 +518,9 @@ struct FiltersPreparedParquetOpen {
     loaded: MetadataLoadedParquetOpen,
     pruning_predicate: Option<Arc<PruningPredicate>>,
     page_pruning_predicate: Option<Arc<PagePruningAccessPlanFilter>>,
+    /// Binds struct fields to the leaves of this file. Every pruning
+    /// predicate of the file uses it as its matcher.
+    stats_matcher: Arc<StructFieldMatcher>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -1226,11 +1230,19 @@ impl MetadataLoadedParquetOpen {
         }
 
         // Build predicates for this specific file
+        let stats_matcher = Arc::new(StructFieldMatcher::new(
+            Arc::clone(&physical_file_schema),
+            reader_metadata
+                .metadata()
+                .file_metadata()
+                .schema_descr_ptr(),
+        ));
         let pruning_predicate = build_pruning_predicates(
             prepared.predicate.as_ref(),
             &physical_file_schema,
             &prepared.predicate_creation_errors,
             prepared.max_in_list_size,
+            Some(&stats_matcher),
         );
 
         // Only build page pruning predicate if page index is enabled
@@ -1255,6 +1267,7 @@ impl MetadataLoadedParquetOpen {
             },
             pruning_predicate,
             page_pruning_predicate,
+            stats_matcher,
         })
     }
 }
@@ -1616,6 +1629,7 @@ impl RowGroupsPrunedParquetOpen {
             loaded,
             pruning_predicate: _,
             page_pruning_predicate,
+            stats_matcher,
         } = prepared;
         let MetadataLoadedParquetOpen {
             prepared,
@@ -1888,14 +1902,17 @@ impl RowGroupsPrunedParquetOpen {
         // a threshold change is a single atomic load — not a tree walk per
         // RG check.
         let row_group_pruner = match &prepared.predicate {
-            Some(predicate) if pruner_eligible => Some(RowGroupPruner::new(
-                Arc::clone(predicate),
-                Arc::clone(&prepared.physical_file_schema),
-                Arc::clone(reader_metadata.metadata()),
-                prepared.predicate_creation_errors.clone(),
-                prepared.file_metrics.predicate_evaluation_errors.clone(),
-                prepared.max_in_list_size,
-            )),
+            Some(predicate) if pruner_eligible => Some(
+                RowGroupPruner::new(
+                    Arc::clone(predicate),
+                    Arc::clone(&prepared.physical_file_schema),
+                    Arc::clone(reader_metadata.metadata()),
+                    prepared.predicate_creation_errors.clone(),
+                    prepared.file_metrics.predicate_evaluation_errors.clone(),
+                    prepared.max_in_list_size,
+                )
+                .with_stats_matcher(stats_matcher),
+            ),
             _ => None,
         };
         let row_groups_pruned_dynamic = prepared
@@ -2112,13 +2129,15 @@ pub(crate) fn build_pruning_predicates(
     file_schema: &SchemaRef,
     predicate_creation_errors: &Count,
     max_in_list_size: usize,
+    stats_matcher: Option<&Arc<StructFieldMatcher>>,
 ) -> Option<Arc<PruningPredicate>> {
     let predicate = predicate.as_ref()?;
-    PruningPredicateBuilder::new()
+    let builder = PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(file_schema))
         .with_error_counter(predicate_creation_errors)
         .with_max_in_list_size(max_in_list_size)
-        .build(Arc::clone(predicate))
+        .with_statistics_expr_matcher(stats_matcher.cloned().map(|r| r as _));
+    builder.build(Arc::clone(predicate))
 }
 
 /// Returns a `ArrowReaderMetadata` with the page index loaded, loading
@@ -2444,6 +2463,13 @@ mod test {
         let options = ArrowReaderOptions::new();
         let reader_metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), options.clone()).unwrap();
+        let stats_matcher = Arc::new(StructFieldMatcher::new(
+            arrow_schema,
+            reader_metadata
+                .metadata()
+                .file_metadata()
+                .schema_descr_ptr(),
+        ));
         let mut open = RowGroupsPrunedParquetOpen {
             prepared: FiltersPreparedParquetOpen {
                 loaded: MetadataLoadedParquetOpen {
@@ -2453,6 +2479,7 @@ mod test {
                 },
                 pruning_predicate: None,
                 page_pruning_predicate,
+                stats_matcher,
             },
             row_groups: RowGroupAccessPlanFilter::new(plan),
             decoder_read_plans: None,

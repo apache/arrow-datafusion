@@ -33,6 +33,7 @@ mod sort;
 pub mod source;
 #[cfg(test)]
 mod statistics_order_tests;
+mod struct_field_statistics;
 mod supported_predicates;
 #[cfg(test)]
 mod test_util;
