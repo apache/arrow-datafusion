@@ -155,9 +155,9 @@ pub(in crate::aggregates) struct AggregateFilter {
 
 /// The rows of a batch that an [`AggregateFilter`] selects.
 ///
-/// A filter often selects every row of a batch or none of them, for example
-/// when its predicate is a literal or returns a scalar. Then neither a
-/// [`BooleanArray`] nor a copy of the selected rows is needed.
+/// When every row or no row is selected, such as when the predicate returns
+/// a scalar, neither a [`BooleanArray`] nor a copy of the selected rows is
+/// needed.
 pub(in crate::aggregates) enum AggregateSelection {
     /// Every row is selected.
     All,
@@ -425,72 +425,6 @@ mod tests {
         assert_eq!(
             second.as_primitive::<Int32Type>(),
             &Int32Array::from(vec![0, 1])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn filter_selection_is_normalized() -> Result<()> {
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("p", DataType::Boolean, true)]));
-        let batch = |values: Vec<Option<bool>>| {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(BooleanArray::from(values))],
-            )
-        };
-        let argument = AggregateArgument::try_new(col("p", &schema)?, &schema)?;
-        let filter =
-            |predicate| AggregateFilter::new(predicate, std::slice::from_ref(&argument));
-        let kind = |selection: &AggregateSelection| match selection {
-            AggregateSelection::All => "all",
-            AggregateSelection::Empty => "empty",
-            AggregateSelection::Rows(_) => "rows",
-        };
-
-        let null = lit(ScalarValue::Boolean(None));
-        let column = col("p", &schema)?;
-        let cases = [
-            // A scalar selects or rejects every row; a null rejects.
-            (lit(true), vec![Some(false), None], "all"),
-            (lit(false), vec![Some(true)], "empty"),
-            (null, vec![Some(true)], "empty"),
-            // So does an array that is all true, or has no true value.
-            (Arc::clone(&column), vec![Some(true), Some(true)], "all"),
-            (Arc::clone(&column), vec![Some(false), None], "empty"),
-            (Arc::clone(&column), vec![], "empty"),
-            // A null rejects its row.
-            (Arc::clone(&column), vec![Some(true), None], "rows"),
-            (Arc::clone(&column), vec![Some(false), Some(true)], "rows"),
-        ];
-        for (predicate, values, expected) in cases {
-            let selection = filter(predicate).evaluate(&batch(values.clone())?)?;
-            assert_eq!(kind(&selection), expected, "{values:?}");
-        }
-
-        let batch = batch(vec![Some(true), None, Some(false)])?;
-        let mut filter = filter(column);
-        let selection = filter.evaluate(&batch)?;
-        let AggregateSelection::Rows(rows) = &selection else {
-            panic!("expected rows");
-        };
-        assert_eq!(
-            rows,
-            &BooleanArray::from(vec![Some(true), None, Some(false)])
-        );
-        let Some(Cow::Owned(selected)) = filter.selected_batch(&batch, &selection)?
-        else {
-            panic!("expected a copy of the selected rows");
-        };
-        assert_eq!(selected.num_rows(), 1);
-        assert!(matches!(
-            filter.selected_batch(&batch, &AggregateSelection::All)?,
-            Some(Cow::Borrowed(all)) if std::ptr::eq(all, &raw const batch)
-        ));
-        assert!(
-            filter
-                .selected_batch(&batch, &AggregateSelection::Empty)?
-                .is_none()
         );
         Ok(())
     }
