@@ -781,6 +781,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Try process group by unnest
         let input = self.try_process_aggregate_unnest(input)?;
 
+        // Fast path: without an unnest there is nothing to rewrite.
+        if !expr_groups
+            .iter()
+            .flatten()
+            .any(has_unnest_expr_recursively)
+        {
+            return Ok(RewrittenUnnestExprGroups {
+                plan: input,
+                expr_groups,
+            });
+        }
+
         let mut intermediate_plan = input;
         let mut intermediate_expr_groups = expr_groups;
 
