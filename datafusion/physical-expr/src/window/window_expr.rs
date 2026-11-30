@@ -87,8 +87,9 @@ pub trait WindowExpr: Send + Sync + Debug {
 
     /// Evaluates the window function on `partitions`, consecutive ranges of
     /// whole partitions in `batch`, in one call, and returns one result per
-    /// row of `partitions`. Returns `None` if this expression does not support
-    /// it, in which case [`Self::evaluate`] is called for each partition.
+    /// row of `partitions`. Returns `None` to have [`Self::evaluate`] called for
+    /// each of these partitions instead, for example if this expression does not
+    /// support it.
     fn evaluate_partitions(
         &self,
         _batch: &RecordBatch,
@@ -224,34 +225,32 @@ pub trait AggregateWindowExpr: WindowExpr {
         )
     }
 
-    /// Evaluates the window function on `partitions` in one call (see
+    /// Evaluates the window function on `partitions` in one call, or returns
+    /// `None` where evaluating them one at a time is cheaper (see
     /// [`WindowExpr::evaluate_partitions`]). The arguments, FILTER and ORDER BY
     /// are evaluated once for all partitions.
     fn aggregate_evaluate_partitions(
         &self,
         batch: &RecordBatch,
         partitions: &[Range<usize>],
-    ) -> Result<ArrayRef> {
-        // A single partition can be larger than a batch, so its frames are
-        // not collected
-        if let [partition] = partitions {
-            return self
-                .aggregate_evaluate(&batch.slice(partition.start, partition.len()));
+    ) -> Result<Option<ArrayRef>> {
+        let span = partition_span(partitions);
+        // The gather below costs more than evaluating partitions one at a time
+        // once they average 32 rows
+        let is_constant = self.is_constant_in_partition();
+        if is_constant && span.len() >= 32 * partitions.len() {
+            return Ok(None);
         }
-        let offset = partitions.first().map_or(0, |p| p.start);
-        let num_rows = partitions.last().map_or(0, |p| p.end) - offset;
-        let batch = batch.slice(offset, num_rows);
+        let offset = span.start;
+        let batch = batch.slice(offset, span.len());
         let values = self.evaluate_args(&batch)?;
-        let filter_mask_arr = self
-            .filter_expr()
-            .map(|expr| expr.evaluate(&batch)?.into_array(num_rows))
-            .transpose()?;
+        let filter_mask_arr =
+            evaluate_expressions_to_arrays(self.filter_expr(), &batch)?.pop();
         let filter_mask = filter_mask_arr
             .as_deref()
             .map(as_boolean_array)
             .transpose()?;
         // A constant result is evaluated once, on the whole partition
-        let is_constant = self.is_constant_in_partition();
         let frames = if is_constant {
             partitions
                 .iter()
@@ -284,17 +283,16 @@ pub trait AggregateWindowExpr: WindowExpr {
                 last_range = frame;
             }
         }
+        let results = ScalarValue::iter_to_array(results)?;
         if !is_constant {
-            return ScalarValue::iter_to_array(results);
+            return Ok(Some(results));
         }
         // Repeat the result of each partition for its rows
-        let indices = UInt32Array::from_iter_values(
-            partitions
-                .iter()
-                .enumerate()
-                .flat_map(|(idx, p)| std::iter::repeat_n(idx as u32, p.len())),
-        );
-        Ok(take(&ScalarValue::iter_to_array(results)?, &indices, None)?)
+        let mut indices = Vec::with_capacity(batch.num_rows());
+        for (idx, partition) in partitions.iter().enumerate() {
+            indices.resize(indices.len() + partition.len(), idx as u32);
+        }
+        Ok(Some(take(&results, &UInt32Array::from(indices), None)?))
     }
 
     /// Statefully evaluates the window function against the batch. Maintains
@@ -687,6 +685,11 @@ fn is_row_ahead(
     Ok(ahead)
 }
 
+/// The rows of `partitions`, consecutive ranges of whole partitions
+pub(crate) fn partition_span(partitions: &[Range<usize>]) -> Range<usize> {
+    partitions.first().map_or(0, |p| p.start)..partitions.last().map_or(0, |p| p.end)
+}
+
 /// Calculates the frame of every row of `partitions`, consecutive ranges of
 /// whole partitions, relative to the start of the first partition.
 /// `order_bys` holds the ORDER BY values of the rows of `partitions`.
@@ -696,12 +699,13 @@ pub(crate) fn calculate_frames(
     order_bys: &[ArrayRef],
     partitions: &[Range<usize>],
 ) -> Result<Vec<Range<usize>>> {
-    let offset = partitions.first().map_or(0, |p| p.start);
+    let span = partition_span(partitions);
+    let offset = span.start;
     let sort_options = order_by.iter().map(|o| o.options).collect();
     let mut window_frame_ctx =
         WindowFrameContext::new(Arc::clone(window_frame), sort_options);
     let mut partition_order_bys = Vec::with_capacity(order_bys.len());
-    let mut frames = Vec::with_capacity(partitions.last().map_or(0, |p| p.end) - offset);
+    let mut frames = Vec::with_capacity(span.len());
     for partition in partitions {
         let start = partition.start - offset;
         partition_order_bys.clear();

@@ -1066,8 +1066,9 @@ pub struct SortedSearch {
     ordered_partition_by_indices: Vec<usize>,
     input_schema: SchemaRef,
     /// Whether partitions that start and end inside one input batch are
-    /// evaluated directly instead of being buffered, by one
-    /// [`WindowExpr::evaluate_partitions`] call. Only when every window
+    /// evaluated directly instead of being buffered, with
+    /// [`WindowExpr::evaluate_partitions`] or, where it declines,
+    /// [`WindowExpr::evaluate`] on each partition. Only when every window
     /// expression is an aggregate, for which this is the calculation
     /// `evaluate_stateful` does for whole partitions, or a window function
     /// that evaluates its frames independently. Other functions can call

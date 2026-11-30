@@ -30,8 +30,9 @@ pub(crate) fn create_schema(
 /// Evaluates `window_expr` on each of the whole partitions of `batch` in
 /// `partitions`, and returns one array per window expression that covers
 /// `partitions` in order. An expression that evaluates several partitions in
-/// one call gets runs of at most `batch_size` rows, or of one larger
-/// partition, so that its frames stay batch-sized.
+/// one call gets runs of at most `batch_size` rows, so that its frames stay
+/// batch-sized. A run of one partition, which can be larger, and a run that
+/// an expression declines are evaluated one partition at a time.
 pub(crate) fn compute_window_aggregates(
     window_expr: &[Arc<dyn WindowExpr>],
     batch: &RecordBatch,
@@ -40,20 +41,25 @@ pub(crate) fn compute_window_aggregates(
 ) -> Result<Vec<ArrayRef>> {
     // The arrays to concatenate for each expression
     let mut results = vec![vec![]; window_expr.len()];
-    // The expressions that are evaluated one partition at a time
+    // The expressions that declined the current run
     let mut per_partition = vec![];
-    for (idx, expr) in window_expr.iter().enumerate() {
-        for run in partition_runs(partitions, batch_size) {
-            let Some(result) = expr.evaluate_partitions(batch, run)? else {
-                results[idx] = Vec::with_capacity(partitions.len());
-                per_partition.push(idx);
-                break;
+    for run in partition_runs(partitions, batch_size) {
+        per_partition.clear();
+        for (idx, expr) in window_expr.iter().enumerate() {
+            let result = if run.len() > 1 {
+                expr.evaluate_partitions(batch, run)?
+            } else {
+                None
             };
-            results[idx].push(result);
+            match result {
+                Some(result) => results[idx].push(result),
+                None => per_partition.push(idx),
+            }
         }
-    }
-    if !per_partition.is_empty() {
-        for range in partitions {
+        if per_partition.is_empty() {
+            continue;
+        }
+        for range in run {
             let partition = batch.slice(range.start, range.len());
             for &idx in &per_partition {
                 results[idx].push(window_expr[idx].evaluate(&partition)?);
@@ -78,10 +84,9 @@ fn partition_runs(
     let mut rest = partitions;
     std::iter::from_fn(move || {
         let first = rest.first()?;
-        let len = 1 + rest[1..]
-            .iter()
-            .take_while(|p| p.end - first.start <= max_rows)
-            .count();
+        let len = rest
+            .partition_point(|p| p.end - first.start <= max_rows)
+            .max(1);
         let (run, tail) = rest.split_at(len);
         rest = tail;
         Some(run)

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
 use crate::window::window_expr::{
-    WindowEvalContext, WindowFn, calculate_frames, get_orderby_values,
+    WindowEvalContext, WindowFn, calculate_frames, get_orderby_values, partition_span,
 };
 use crate::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 use crate::{EquivalenceProperties, PhysicalExpr};
@@ -75,20 +75,16 @@ impl StandardWindowExpr {
     }
 
     /// Evaluates `evaluator`, which uses the window frame, on the frame of every
-    /// row of `partitions`, consecutive ranges of whole partitions in `batch`,
-    /// in one call
+    /// row of `partitions`, consecutive ranges of whole partitions, in one call.
+    /// `batch` holds the rows of `partitions`.
     fn evaluate_frames(
         &self,
         mut evaluator: Box<dyn PartitionEvaluator>,
         batch: &RecordBatch,
         partitions: &[Range<usize>],
     ) -> Result<ArrayRef> {
-        // Rows outside `partitions` are not evaluated
-        let offset = partitions.first().map_or(0, |p| p.start);
-        let num_rows = partitions.last().map_or(0, |p| p.end) - offset;
-        let batch = batch.slice(offset, num_rows);
-        let mut values = self.evaluate_args(&batch)?;
-        let order_bys = get_orderby_values(self.order_by_columns(&batch)?);
+        let mut values = self.evaluate_args(batch)?;
+        let order_bys = get_orderby_values(self.order_by_columns(batch)?);
         let ranges =
             calculate_frames(&self.window_frame, &self.order_by, &order_bys, partitions)?;
         values.extend(order_bys);
@@ -147,7 +143,10 @@ impl WindowExpr for StandardWindowExpr {
         {
             return Ok(None);
         }
-        self.evaluate_frames(evaluator, batch, partitions).map(Some)
+        let span = partition_span(partitions);
+        let batch = batch.slice(span.start, span.len());
+        self.evaluate_frames(evaluator, &batch, partitions)
+            .map(Some)
     }
 
     /// Evaluate the window function against the batch. This function facilitates

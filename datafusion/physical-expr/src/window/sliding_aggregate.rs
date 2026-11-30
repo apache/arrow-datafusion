@@ -104,7 +104,6 @@ impl WindowExpr for SlidingAggregateWindowExpr {
         partitions: &[Range<usize>],
     ) -> Result<Option<ArrayRef>> {
         self.aggregate_evaluate_partitions(batch, partitions)
-            .map(Some)
     }
 
     fn evaluate_stateful(

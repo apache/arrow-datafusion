@@ -217,18 +217,28 @@ async fn test_udwf_bounded_window() {
     // and x = 2 has 7 of the 10 rows
     assert_eq!(test_state.max_values_len(), 7);
 
-    // With it, one call sees both partitions, with the same results
-    let test_state = TestState {
-        evaluates_frames_independently: true,
-        ..TestState::new().with_uses_window_frame()
-    };
-    let TestContext { ctx, test_state } = TestContext::new(test_state);
-    execute(&ctx, "SET datafusion.execution.target_partitions = 1")
+    // With it, one call sees both partitions, with the same results. With
+    // 4-row batches, a call gets at most `batch_size` rows or one larger
+    // partition, so that the frames of `WindowAggExec` stay batch-sized.
+    for (batch_size, max_values_len) in [(8192, 10), (4, 7)] {
+        let test_state = TestState {
+            evaluates_frames_independently: true,
+            ..TestState::new().with_uses_window_frame()
+        };
+        let TestContext { ctx, test_state } = TestContext::new(test_state);
+        execute(&ctx, "SET datafusion.execution.target_partitions = 1")
+            .await
+            .unwrap();
+        execute(
+            &ctx,
+            &format!("SET datafusion.execution.batch_size = {batch_size}"),
+        )
         .await
         .unwrap();
-    let independent = execute(&ctx, BOUNDED_WINDOW_QUERY).await.unwrap();
-    assert_eq!(batches_to_string(&independent), batches_to_string(&actual));
-    assert_eq!(test_state.max_values_len(), 10);
+        let independent = execute(&ctx, BOUNDED_WINDOW_QUERY).await.unwrap();
+        assert_eq!(batches_to_string(&independent), batches_to_string(&actual));
+        assert_eq!(test_state.max_values_len(), max_values_len);
+    }
 }
 
 /// Basic stateful user defined window function

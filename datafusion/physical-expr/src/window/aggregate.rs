@@ -203,7 +203,6 @@ impl WindowExpr for PlainAggregateWindowExpr {
         partitions: &[Range<usize>],
     ) -> Result<Option<ArrayRef>> {
         self.aggregate_evaluate_partitions(batch, partitions)
-            .map(Some)
     }
 
     fn evaluate_stateful(
