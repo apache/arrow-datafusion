@@ -520,6 +520,42 @@ DROP TABLE mark_join;
 statement ok
 RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;
 
+# x = s + 1 keeps the ordering on x through a projection that drops x, as
+# s + 1, so ORDER BY s + 1 needs no sort.
+query I
+COPY (VALUES (2, 1), (3, 2), (5, 4), (6, 0), (7, 6))
+TO 'test_files/scratch/equivalence_properties/shifted.csv'
+OPTIONS ('format.has_header' 'true');
+----
+5
+
+statement ok
+CREATE EXTERNAL TABLE shifted (x BIGINT, s BIGINT)
+STORED AS CSV
+WITH ORDER (x)
+LOCATION 'test_files/scratch/equivalence_properties/shifted.csv'
+OPTIONS ('format.has_header' 'true');
+
+query I
+SELECT s FROM (SELECT x, s FROM shifted WHERE x = s + 1) ORDER BY s + 1;
+----
+1
+2
+4
+6
+
+query TT
+EXPLAIN SELECT s FROM (SELECT x, s FROM shifted WHERE x = s + 1) ORDER BY s + 1;
+----
+physical_plan
+01)SortPreservingMergeExec: [s@0 + 1 ASC NULLS LAST]
+02)--FilterExec: x@0 = s@1 + 1, projection=[s@1]
+03)----RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, maintains_sort_order=true
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shifted.csv]]}, projection=[x, s], output_ordering=[x@0 ASC NULLS LAST], file_type=csv, has_header=true
+
+statement ok
+DROP TABLE shifted;
+
 statement ok
 set datafusion.execution.target_partitions = 4;
 

@@ -2130,4 +2130,36 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_project_dropped_column_not_through_volatile_expression() -> Result<()> {
+        use crate::ScalarFunctionExpr;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+
+        // a = f(b) with a volatile f is not an equivalence, so a projection
+        // that keeps only b must not project a to f(b).
+        let schema = abc_schema();
+        let udf = Arc::new(create_udf(
+            "f",
+            vec![DataType::Int32],
+            DataType::Int32,
+            Volatility::Volatile,
+            Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+        ));
+        let volatile: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            udf,
+            vec![col("b", &schema)?],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?);
+        let a = col("a", &schema)?;
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(Arc::clone(&a), volatile);
+        let mapping = ProjectionMapping::from_indices(&[1], &schema)?;
+
+        assert!(group.project_expr(&mapping, &a).is_none());
+
+        Ok(())
+    }
 }
