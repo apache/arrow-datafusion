@@ -269,15 +269,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             TableFactor::UNNEST {
                 alias,
                 array_exprs,
-                with_offset,
-                with_offset_alias,
+                with_offset: false,
+                with_offset_alias: None,
                 with_ordinality,
             } => {
-                if with_offset || with_offset_alias.is_some() {
-                    return not_impl_err!(
-                        "UNNEST table factor with offset is not supported yet"
-                    );
-                }
                 if with_ordinality {
                     return not_impl_err!("UNNEST with ordinality is not supported yet");
                 }
@@ -304,6 +299,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
                 let logical_plan = self.try_process_unnest(input, unnest_exprs)?;
                 (logical_plan, alias)
+            }
+            TableFactor::UNNEST { .. } => {
+                return not_impl_err!(
+                    "UNNEST table factor with offset is not supported yet"
+                );
             }
             TableFactor::Function {
                 lateral: _, // Lateral scope is handled by create_relation_subquery.

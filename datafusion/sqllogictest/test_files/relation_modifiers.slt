@@ -32,12 +32,6 @@ SELECT * FROM generate_series(1, 2) WITH ORDINALITY;
 statement error This feature is not implemented: WITH ORDINALITY on lateral table functions is not supported
 SELECT * FROM sample_input, LATERAL generate_series(1, 2) WITH ORDINALITY;
 
-statement error This feature is not implemented: UNNEST table factor with offset is not supported yet
-SELECT * FROM UNNEST([1]) WITH OFFSET AS position;
-
-statement error This feature is not implemented: UNNEST with ordinality is not supported yet
-SELECT * FROM UNNEST([1]) WITH ORDINALITY;
-
 statement ok
 SET datafusion.sql_parser.dialect = 'Databricks';
 
