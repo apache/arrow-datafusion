@@ -2864,6 +2864,28 @@ physical_plan
 statement ok
 DROP TABLE leaf_split_mem;
 
+# https://github.com/apache/datafusion/issues/27776
+# The predicate still reads id, but the scan must not output it through repartition.
+query TT
+EXPLAIN SELECT s['value'] + 1 AS v FROM leaf_split WHERE id > 2;
+----
+logical_plan
+01)Projection: __datafusion_extracted_1 + Int64(1) AS v
+02)--Filter: leaf_split.id > Int64(2)
+03)----Projection: get_field(leaf_split.s, Utf8("value")) AS __datafusion_extracted_1, leaf_split.id
+04)------TableScan: leaf_split projection=[id, s], partial_filters=[leaf_split.id > Int64(2)]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_extracted_1@0 + 1 as v]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[get_field(s@1, value) as __datafusion_extracted_1], file_type=parquet, predicate=id@0 > 2, pruning_predicate=id_null_count@1 != row_count@2 AND id_max@0 > 2, required_guarantees=[]
+
+query I rowsort
+SELECT s['value'] + 1 AS v FROM leaf_split WHERE id > 2;
+----
+151
+251
+301
+
 statement ok
 SET datafusion.execution.batch_size = 8192;
 
