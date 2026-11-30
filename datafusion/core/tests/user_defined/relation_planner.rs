@@ -659,6 +659,22 @@ mod tests {
         ");
     }
 
+    #[tokio::test]
+    async fn delegation_rejects_unsupported_table_sample() {
+        let ctx = create_context_with_simple_table("real_table", vec![42])
+            .with_planner(PassThroughPlanner);
+
+        let err = ctx
+            .sql("SELECT * FROM real_table TABLESAMPLE SYSTEM (10 PERCENT)")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.find_root(), datafusion_common::DataFusionError::NotImplemented(message)
+                if message.contains("TABLESAMPLE")),
+            "unexpected error: {err}"
+        );
+    }
+
     // Catalog is used when no planner claims the relation.
     #[tokio::test]
     async fn catalog_fallback_when_no_planner() {
