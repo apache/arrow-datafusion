@@ -509,6 +509,22 @@ use of the <code class="docutils literal notranslate"><span class="pre">Executio
 is needed. The new implementation was already enabled by default, so default query
 behavior is unchanged.</p>
 </section>
+<section id="parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata">
+<h3><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata<a class="headerlink" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code> keeps the <code class="docutils literal notranslate"><span class="pre">ParquetMetaData</span></code> of every file it writes so that it can
+be read back with <code class="docutils literal notranslate"><span class="pre">ParquetSink::written()</span></code>. That is unchanged for sinks you
+construct yourself. Retention can now be turned off with
+<code class="docutils literal notranslate"><span class="pre">ParquetSink::with_retain_written_metadata(false)</span></code>, and the sinks that
+<code class="docutils literal notranslate"><span class="pre">ParquetFormat::create_writer_physical_plan</span></code> builds for <code class="docutils literal notranslate"><span class="pre">COPY</span></code> and <code class="docutils literal notranslate"><span class="pre">INSERT</span></code> do
+so: nothing on that path reads the metadata, and keeping it made the memory of a
+statement grow with the number of files written (see <a class="reference external" href="https://github.com/apache/datafusion/issues/27026">#27026</a>). If you relied on
+downcasting the sink of such a plan to call <code class="docutils literal notranslate"><span class="pre">written()</span></code>, construct the
+<code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code> yourself instead.</p>
+<p>The retention setting is not part of the protobuf encoding of a <code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>.
+A sink decoded with <code class="docutils literal notranslate"><span class="pre">datafusion-proto</span></code>, for example on a remote executor of a
+distributed engine, is built with <code class="docutils literal notranslate"><span class="pre">ParquetSink::new</span></code> and retains metadata again,
+even if the sink that was encoded had turned it off.</p>
+</section>
 <section id="range-partitioning-accepts-equal-split-points">
 <h3>Range partitioning accepts equal split points<a class="headerlink" href="#range-partitioning-accepts-equal-split-points" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">datafusion_common::validate_range_split_points</span></code> and the logical and physical
@@ -866,6 +882,7 @@ every field needs to be updated.</p>
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-57-0-0">DataFusion 57.0.0</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata"><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#range-partitioning-accepts-equal-split-points">Range partitioning accepts equal split points</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#new-field-dictionary-read-max-distinct-values-added-to-parquetoptions">New field <code class="docutils literal notranslate"><span class="pre">dictionary_read_max_distinct_values</span></code> added to <code class="docutils literal notranslate"><span class="pre">ParquetOptions</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#substrait-consumers-use-explicit-scope-context">Substrait consumers use explicit scope context</a></li>
