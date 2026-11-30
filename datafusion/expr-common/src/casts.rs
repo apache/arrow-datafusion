@@ -175,6 +175,36 @@ pub fn is_timestamp_precision_narrowing_cast(
     timestamp_unit_scale(source_unit) > timestamp_unit_scale(target_unit)
 }
 
+/// Returns whether `TRY_CAST` from `source_type` to `target_type` can produce
+/// NULL for values whose comparison rewrite would otherwise return a Boolean.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn try_cast_comparison_can_lose_null(
+    source_type: &DataType,
+    target_type: &DataType,
+) -> bool {
+    let source_type = unwrap_dictionary_type(source_type);
+    let target_type = unwrap_dictionary_type(target_type);
+    if is_decimal_type(target_type)
+        && (is_integer_type(source_type) || is_decimal_type(source_type))
+        && !is_lossless_decimal_cast(source_type, target_type)
+    {
+        return true;
+    }
+
+    match (source_type, target_type) {
+        (DataType::Timestamp(source_unit, _), DataType::Timestamp(target_unit, _)) => {
+            timestamp_unit_scale(target_unit) > timestamp_unit_scale(source_unit)
+        }
+        _ => false,
+    }
+}
+
 enum PreimageOutcome {
     NotApplicable,
     NoRewrite,
@@ -239,9 +269,10 @@ fn wrap_dictionary_scalar(source_type: &DataType, scalar: ScalarValue) -> Scalar
 /// decimal sources to a decimal target are admitted when the source scale is
 /// nonnegative and the target scale is at least the source scale: a successful
 /// cast only multiplies the unscaled value by an integral power of ten.
-/// Precision or width overflow is the explicit exception: `CAST` errors and
-/// `TRY_CAST` yields NULL for such source values, while the rewritten predicate
-/// compares the source value and returns TRUE/FALSE. This rule is type-based
+/// Precision or width overflow is the explicit exception for strict `CAST`:
+/// those values error during the cast, while the rewritten predicate compares
+/// the source value and returns TRUE/FALSE. Callers must keep an overflow-prone
+/// `TRY_CAST` intact so its NULL result is preserved. This rule is type-based
 /// and does not distinguish implicit coercions from explicit casts.
 ///
 /// This is a conservative gate used by [`exact_preimage_cast`] for the non
@@ -533,9 +564,8 @@ fn date64_to_timestamp_preimage(
 /// every bound together with the source unit and timezone, so nothing from the
 /// target type leaks into the rewritten predicate. Rejected casts return `None`.
 ///
-/// Retained policy: at extreme source values where the cast itself overflows,
-/// `CAST` can error and `TRY_CAST` can return `NULL` while the rewritten
-/// source-unit comparison returns a Boolean.
+/// At extreme source values where the cast itself overflows, callers may only
+/// rewrite strict `CAST`; `TRY_CAST` must remain intact to preserve NULL.
 fn timestamp_preimage(
     source_type: &DataType,
     source: &DataType,
