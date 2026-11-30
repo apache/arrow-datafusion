@@ -98,10 +98,12 @@ impl GroupCursor {
             });
         }
 
-        // Case 1: All probe rows have unique match
+        // Case 1: All matches are singletons.
+        // By convention, upstream batches follow the configured `batch_size`,
+        // so materialize all matches directly without slicing or coalescing.
         let singletons = match &self.matches {
             LookupResult::U32(matches) if !matches.has_groups() => {
-                buffers.clear_for(matches.len());
+                buffers.clear_for(matches.len(), 0);
                 buffers
                     .build_rows
                     .extend(matches.row_or_start().iter().map(|&row| u64::from(row)));
@@ -127,7 +129,7 @@ impl GroupCursor {
         }
 
         // Case 2: Probe rows have multiple matches
-        buffers.clear_for(batch_size);
+        buffers.clear_for(batch_size, batch_size);
         let newly_matched_probe_rows = match (&self.matches, index.group_rows()) {
             (LookupResult::U32(matches), GroupRows::U32(rows)) => {
                 self.position.expand(rows, matches, batch_size, buffers)
@@ -235,18 +237,18 @@ impl PairBuffer {
         }
     }
 
-    fn clear_for(&mut self, batch_size: usize) {
+    fn clear_for(&mut self, build_capacity: usize, probe_capacity: usize) {
         if let Some((build, probe)) = self.retained.take() {
             self.build_rows = build.into();
             self.probe_rows = probe.into();
         }
         self.build_rows.clear();
         self.probe_rows.clear();
-        if self.build_rows.capacity() < batch_size {
-            self.build_rows.reserve_exact(batch_size);
+        if self.build_rows.capacity() < build_capacity {
+            self.build_rows.reserve_exact(build_capacity);
         }
-        if self.probe_rows.capacity() < batch_size {
-            self.probe_rows.reserve_exact(batch_size);
+        if self.probe_rows.capacity() < probe_capacity {
+            self.probe_rows.reserve_exact(probe_capacity);
         }
     }
 
