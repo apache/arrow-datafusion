@@ -50,6 +50,9 @@ pub struct Sampler {
     lockstep: Option<&'static Mutex<Lockstep>>,
     started: Instant,
     samples: Vec<f64>,
+    /// In lockstep mode, whether the orchestrator ended this query with
+    /// `stop`. A sampler dropped before that belongs to a failed query.
+    stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +71,7 @@ impl Sampler {
             lockstep: None,
             started: Instant::now(),
             samples: Vec::with_capacity(iterations),
+            stopped: false,
         }
     }
 
@@ -91,6 +95,7 @@ impl Sampler {
             lockstep: None,
             started: Instant::now(),
             samples: vec![],
+            stopped: false,
         }
     }
 
@@ -104,6 +109,7 @@ impl Sampler {
             lockstep: Some(lockstep),
             started: Instant::now(),
             samples: vec![],
+            stopped: false,
         }
     }
 
@@ -112,6 +118,7 @@ impl Sampler {
         let n = self.samples.len();
         if let Some(lockstep) = self.lockstep {
             let run = lockstep.lock().expect("lockstep poisoned").ask();
+            self.stopped = !run;
             return run.then_some(n);
         }
         if n == 0 {
@@ -143,6 +150,17 @@ impl Sampler {
     }
 }
 
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if let Some(lockstep) = self.lockstep
+            && !self.stopped
+            && let Ok(mut lockstep) = lockstep.lock()
+        {
+            lockstep.send("failed");
+        }
+    }
+}
+
 /// A protocol of newline-terminated text messages, sent over two FIFOs between
 /// a benchmark process and an orchestrator that decides when each iteration
 /// runs.
@@ -152,8 +170,10 @@ impl Sampler {
 /// | process → orchestrator | `ready`        | The process wants to run an iteration. |
 /// | orchestrator → process | `run` / `stop` | Run it, or end the current query.      |
 /// | process → orchestrator | `elapsed <s>`  | The iteration took `<s>` seconds.      |
+/// | process → orchestrator | `failed`       | The query failed. The process moved on. |
 ///
-/// After `stop`, the next `ready` belongs to the next query. Both processes
+/// A process sends `failed` in place of `elapsed` or `ready` when the query
+/// returns an error. After `stop` or `failed`, the next `ready` belongs to the next query. Both processes
 /// must run the same queries in the same order. The process blocks while it
 /// waits for `run`, so the other process has the machine to itself.
 #[derive(Debug)]

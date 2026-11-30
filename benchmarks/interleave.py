@@ -24,6 +24,9 @@ Without `--max-time`, each query runs exactly `--iterations` pairs. A single
 iteration longer than `--max-time` thus gives one iteration per side when
 `--iterations` is 1.
 
+If a query fails on one side, the script ends that query on both sides and
+moves on, like a sequential run does.
+
 Each process writes its own results file (pass `-o` in each command), so
 `compare.py` reads the output as usual.
 
@@ -35,12 +38,14 @@ Example:
 """
 
 import argparse
+import errno
 import math
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 MIN_SAMPLES_FOR_CI = 6
 
@@ -90,9 +95,26 @@ class Side:
         self.reader = None
 
     def open(self):
-        # The process opens its input first, then its output. Opening in
-        # the same order avoids a deadlock.
-        self.writer = open(self.to_proc_path, "w", buffering=1)
+        # A blocking open of a FIFO waits for the other end forever, even
+        # when the process exits first (for example a `dfbench` that rejects
+        # `--lockstep-in`). So poll a non-blocking open, and give up once the
+        # process has exited. The process opens its output right after its
+        # input, so the blocking open of the reader afterwards returns.
+        while True:
+            try:
+                fd = os.open(self.to_proc_path, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"{self.name}: exited with code {self.proc.returncode} "
+                    "before it opened the lockstep FIFOs"
+                )
+            time.sleep(0.05)
+        os.set_blocking(fd, True)
+        self.writer = os.fdopen(fd, "w", buffering=1)
         self.reader = open(self.from_proc_path, "r")
 
     def read_line(self):
@@ -109,13 +131,19 @@ class Side:
         return True
 
     def run_one(self):
+        """Returns the elapsed seconds, or None when the query failed."""
         self.writer.write("run\n")
         line = self.read_line()
+        if line == "failed":
+            return None
         if line is None or not line.startswith("elapsed "):
             raise RuntimeError(f"{self.name}: expected 'elapsed', got {line!r}")
         elapsed = float(line.split()[1])
-        if not self.wait_ready():
-            raise RuntimeError(f"{self.name}: exited inside a query")
+        line = self.read_line()
+        if line == "failed":
+            return None
+        if line != "ready":
+            raise RuntimeError(f"{self.name}: expected 'ready', got {line!r}")
         return elapsed
 
     def stop(self):
@@ -138,16 +166,25 @@ def run_query(args, a, b, query):
     ratios = []
     spent = 0.0
     pairs = 0
-    while not should_stop(args, pairs, spent, ratios):
+    failed = None
+    while failed is None and not should_stop(args, pairs, spent, ratios):
         order = (a, b) if pairs % 2 == 0 else (b, a)
         for side in order:
             elapsed = side.run_one()
+            if elapsed is None:
+                failed = side
+                break
             times[side.name].append(elapsed)
             spent += elapsed
-        ratios.append(times[b.name][-1] / times[a.name][-1])
-        pairs += 1
-    a.stop()
-    b.stop()
+        else:
+            ratios.append(times[b.name][-1] / times[a.name][-1])
+            pairs += 1
+    for side in (a, b):
+        if side is not failed:
+            side.stop()
+    if failed is not None:
+        print(f"[interleave] query {query}: failed on {failed.name}", file=sys.stderr)
+        return
     width = median_ci_rel_half_width(ratios)
     width_text = "n/a" if width is None else f"±{width * 100:.1f}%"
     print(
@@ -192,6 +229,10 @@ def main():
                     )
                 query += 1
                 run_query(args, a, b, query)
+        except BaseException:
+            for side in (a, b):
+                side.proc.kill()
+            raise
         finally:
             for side in (a, b):
                 if side.writer:
