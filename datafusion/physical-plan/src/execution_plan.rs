@@ -483,8 +483,7 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// Reset this node's internal state for sequential reuse.
     ///
     /// To reset an entire plan after execution, you must use [`reset_plan_states`]. See
-    /// [Concurrent execution and plan
-    /// reuse](ExecutionPlan#concurrent-execution-and-plan-reuse) for more details
+    /// [Concurrent execution and plan reuse] for more details.
     ///
     /// This method is called when an [`ExecutionPlan`] needs to be re-executed,
     /// such as in recursive queries. Unlike [`ExecutionPlan::replace_children`], this method
@@ -496,13 +495,16 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// necessarily resetting any internal state. Implementations that require resetting of some
     /// internal state should override this method to provide the necessary logic.
     ///
-    /// This method should *not* reset state recursively for children, as it is expected that
-    /// it will be called from within a walk of the execution plan tree so that it will be called on each child later
-    /// or was already called on each child.
+    /// This method should *not* reset state recursively for children, as it is
+    /// expected that it will be called from within a walk of the execution plan
+    /// tree as is done by [`reset_plan_states`]. Implementations should only
+    /// reset their own state, and not assume that this method or was already
+    /// called on each child.
     ///
     /// Note to implementers: unlike [`ExecutionPlan::replace_children`] this method does not accept new children as an argument,
     /// thus it is expected that any cached plan properties will remain valid after the reset.
     ///
+    /// [Concurrent execution and plan reuse]: ExecutionPlan#concurrent-execution-and-plan-reuse
     /// [`DynamicFilterPhysicalExpr`]: datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         let children = self.children().into_iter().cloned().collect();
@@ -2055,8 +2057,7 @@ pub fn check_not_null_constraints(
 /// Even though this function may return a new `Arc`, the returned plan may
 /// share state with the original plan. Thus, the returned plan may not be used
 /// concurrently with the original plan or other plans derived from it. See
-/// [Concurrent execution and plan
-/// reuse](ExecutionPlan#concurrent-execution-and-plan-reuse) for more details.
+/// [Concurrent execution and plan reuse] for more details.
 ///
 /// For example, `CrossJoinExec`, loads the left table into memory and stores it
 /// in the plan. The left table must be cleared before the plan can run with new
@@ -2070,6 +2071,8 @@ pub fn check_not_null_constraints(
 /// recursive term between iterations is a supported use of this function.
 /// [#19905](https://github.com/apache/datafusion/issues/19905) tracks known
 /// issues with recursive work tables and dynamic filters during plan reuse.
+///
+/// [Concurrent execution and plan reuse]: ExecutionPlan#concurrent-execution-and-plan-reuse
 pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|plan| {
         let new_plan = Arc::clone(&plan).reset_state()?;
