@@ -2779,6 +2779,56 @@ ORDER BY CAST(price AS BIGINT);
 5 5
 1 9
 
+# With GROUP BY, ORDER BY a SELECT alias that reuses another group key's
+# name must also sort by the output column.
+# https://github.com/apache/datafusion/issues/27814
+query II
+SELECT column1 AS column2, column2 AS column1
+FROM (VALUES (1, 20), (2, 10))
+GROUP BY column1, column2
+ORDER BY column1;
+----
+2 10
+1 20
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+GROUP BY price
+ORDER BY price;
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+GROUP BY price
+ORDER BY 2;
+----
+5 5
+1 9
+
+# A qualified name is the input column, even if an alias shares its name.
+query II
+SELECT DISTINCT t.column1 AS a2, t.column2 AS column1
+FROM (VALUES (3, 1), (1, 2), (2, 3)) AS t
+GROUP BY t.column1, t.column2
+ORDER BY t.column1;
+----
+1 2
+2 3
+3 1
+
+# Only a bare alias skips the match: an expression that equals a SELECT
+# item still sorts by it.
+query II
+SELECT DISTINCT sum(price) + 1 AS total, max(price) AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY sum(price) + 1;
+----
+7 5
+
 statement ok
 set datafusion.explain.logical_plan_only = true;
 

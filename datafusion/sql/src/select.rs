@@ -1486,6 +1486,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let rewritten_expr =
                     rebase_expr(&sort_expr.expr, &aggr_projection_exprs, input)?;
 
+                // `ORDER BY v` (or its position) where `v` is a SELECT alias
+                // already names that output column. Matching it below would
+                // pick the alias of a same-named input column instead.
+                if let Expr::Column(c) = &sort_expr.expr
+                    && c.relation.is_none()
+                    && select_exprs
+                        .iter()
+                        .any(|e| matches!(e, Expr::Alias(a) if a.name == c.name))
+                {
+                    return Ok(sort_expr.with_expr(rewritten_expr));
+                }
+
                 // Check if this ORDER BY expression matches any aliased SELECT expression
                 // If so, use the SELECT's alias instead of the raw expression
                 let final_expr = select_exprs_post_aggr
