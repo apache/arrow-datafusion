@@ -333,14 +333,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     ) -> Result<LogicalPlan> {
         // A SELECT reads an integer literal in GROUP BY as an ordinal, which pipe
         // syntax doesn't allow. Grouping by it as a constant instead would be
-        // surprising, so reject literals
+        // surprising, so reject it
         if let Some(literal) = group_by_expr
             .iter()
             .map(|item| &item.expr.expr)
-            .find(|expr| matches!(expr, SQLExpr::Value(_)))
+            .find(|expr| is_integer_literal(expr))
         {
             return plan_err!(
-                "Literals are not allowed in the GROUP BY of |> AGGREGATE: {literal}"
+                "Integer literals are not allowed in the GROUP BY of |> AGGREGATE: {literal}"
             );
         }
         let group_by = group_by_expr
@@ -416,6 +416,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
             _ => Ok(plan),
         }
+    }
+}
+
+/// Whether a SELECT would read `expr` in GROUP BY as a column ordinal
+fn is_integer_literal(expr: &SQLExpr) -> bool {
+    match expr {
+        SQLExpr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse::<i64>().is_ok(),
+            _ => false,
+        },
+        _ => false,
     }
 }
 

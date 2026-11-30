@@ -258,14 +258,23 @@ SELECT * FROM (VALUES (1, [1, 2]), (2, [3]), (3, [1])) AS t(k, xs)
 3 1
 
 # Pipe syntax doesn't allow column ordinals in AGGREGATE's GROUP BY, which a
-# SELECT would read an integer literal as, so literals are rejected
-statement error DataFusion error: Error during planning: Literals are not allowed in the GROUP BY of \|> AGGREGATE: 2
+# SELECT would read an integer literal as, so integer literals are rejected
+statement error DataFusion error: Error during planning: Integer literals are not allowed in the GROUP BY of \|> AGGREGATE: 2
 SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
 |> AGGREGATE count(*) AS c GROUP BY 2
 
-statement error DataFusion error: Error during planning: Literals are not allowed in the GROUP BY of \|> AGGREGATE: 'x'
+# but other literals group by a constant
+query TI
 SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
-|> AGGREGATE count(*) AS c GROUP BY k, 'x'
+|> AGGREGATE count(*) AS c GROUP BY 'x'
+----
+x 2
+
+query RI
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY 2.5
+----
+2.5 2
 
 # Window functions aren't allowed in AGGREGATE pipe
 statement error DataFusion error: Error during planning: Window function calls are not allowed in \|> AGGREGATE
