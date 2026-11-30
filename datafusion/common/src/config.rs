@@ -5,7 +5,6 @@
 //! Runtime configuration, via [`ConfigOptions`]
 
 use arrow_ipc::CompressionType;
-use chrono::DateTime;
 
 #[cfg(feature = "parquet_encryption")]
 use crate::encryption::{FileDecryptionProperties, FileEncryptionProperties};
@@ -2223,9 +2222,10 @@ impl FromStr for DateTimeFormat {
             .format_with_items(items.iter())
             .write_to(&mut rendered);
         if result.is_err() {
-            return Err(DataFusionError::Configuration(format!(
+            return Err(DataFusionError::Configuration(
                 "Invalid datafusion.format.datetime_format: format is incompatible with its temporal type"
-            )));
+                    .to_string(),
+            ));
         }
         Ok(DateTimeFormat(s.to_owned()))
     }
