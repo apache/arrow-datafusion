@@ -430,6 +430,23 @@ physical_plan
 01)FilterExec: CAST(column2@1 AS Int64) = 1
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
+# Only a numeric value type is converted, so a dictionary column compared with
+# a literal of a different string type keeps its cast
+query TT
+explain SELECT * from test where column2 = arrow_cast('1', 'Utf8View');
+----
+logical_plan
+01)Filter: CAST(test.column2 AS Utf8View) = Utf8View("1")
+02)--TableScan: test projection=[column1, column2]
+physical_plan
+01)FilterExec: CAST(column2@1 AS Utf8View) = 1
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+SELECT * from test where column2 = arrow_cast('1', 'Utf8View');
+----
+row1 1
+
 # An integer dictionary column against an integer literal: the common type is
 # the value type's own, so the literal unwraps back under the dictionary
 statement ok

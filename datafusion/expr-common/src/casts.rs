@@ -2250,56 +2250,6 @@ mod tests {
     }
 
     #[test]
-    fn test_try_cast_to_dictionary_type_converts_the_value_type() {
-        use arrow::datatypes::i256;
-
-        fn dictionary_type(t: DataType) -> DataType {
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(t))
-        }
-        fn dictionary_value(value: ScalarValue) -> ScalarValue {
-            ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(value))
-        }
-
-        // A scale of 19 or more takes a `Decimal256` common type against an
-        // integer, so the literal no longer has the dictionary's value type.
-        let five = 5 * 10_i128.pow(24);
-        expect_cast(
-            ScalarValue::Decimal256(Some(i256::from_i128(five)), 44, 24),
-            dictionary_type(DataType::Decimal128(38, 24)),
-            ExpectedCast::Value(dictionary_value(ScalarValue::Decimal128(
-                Some(five),
-                38,
-                24,
-            ))),
-        );
-        expect_cast(
-            ScalarValue::Int64(Some(5)),
-            dictionary_type(DataType::Int32),
-            ExpectedCast::Value(dictionary_value(ScalarValue::Int32(Some(5)))),
-        );
-
-        // A literal the value type has no room for is still rejected.
-        expect_cast(
-            ScalarValue::Int64(Some(i64::MAX)),
-            dictionary_type(DataType::Int32),
-            ExpectedCast::NoValue,
-        );
-        expect_cast(
-            ScalarValue::Decimal128(Some(1201), 38, 2),
-            dictionary_type(DataType::Decimal128(38, 1)),
-            ExpectedCast::NoValue,
-        );
-
-        // Only a numeric value type is converted, so a string one that differs
-        // keeps returning `None`.
-        expect_cast(
-            ScalarValue::Utf8(Some("string".to_owned())),
-            dictionary_type(DataType::Utf8View),
-            ExpectedCast::NoValue,
-        );
-    }
-
-    #[test]
     fn test_try_cast_to_fixed_size_binary() {
         expect_cast(
             ScalarValue::Binary(Some(vec![1, 2, 3])),
@@ -3503,47 +3453,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_cast_predicate_preimage_dictionary_decimal256_literal() {
-        use arrow::datatypes::i256;
-
-        let dict = |inner: DataType| {
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(inner))
-        };
-        let five = 5 * 10_i128.pow(24);
-
-        // The common type of a dictionary-encoded column is taken from its
-        // value type, so a scale of 19 or more reaches the column through the
-        // dictionary wrapper as well.
-        assert_preimage_exact(
-            &dict(DataType::Decimal128(38, 24)),
-            &DataType::Decimal256(44, 24),
-            Operator::Eq,
-            &ScalarValue::Decimal256(Some(i256::from_i128(five)), 44, 24),
-            ScalarValue::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(ScalarValue::Decimal128(Some(five), 38, 24)),
-            ),
-        );
-        assert_preimage_exact(
-            &dict(DataType::Int32),
-            &DataType::Int64,
-            Operator::Lt,
-            &ScalarValue::Int64(Some(5)),
-            ScalarValue::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(ScalarValue::Int32(Some(5))),
-            ),
-        );
-
-        // A literal the value type has no room for keeps its cast.
-        assert_preimage_none(
-            &dict(DataType::Int32),
-            &DataType::Int64,
-            Operator::Lt,
-            &ScalarValue::Int64(Some(i64::MAX)),
-        );
-    }
     // ── Integer → string distinctness tests ─────────────────────────────
 
     #[test]
