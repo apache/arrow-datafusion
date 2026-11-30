@@ -1,0 +1,17 @@
+description = "Grouped first_value / last_value and DISTINCT ON with multi-column orderings: timestamps with and without a time zone, (int, int) and (string, int)"
+
+query_pattern = "q{QUERY_ID_PADDED}.benchmark"
+
+[[options]]
+name = "rows"
+env = "FIRST_LAST_ROWS"
+default = "2000000"
+help = "Input rows generated outside the timed query, in groups of two rows."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- first_last_orderings"
+description = "Run all queries: first_value (Q01, Q02) and DISTINCT ON (Q03, Q04) ordered by a timestamp with and without a time zone, first_value ordered by (int, int) (Q05) and last_value ordered by (string, int) (Q06)."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- first_last_orderings --partitions 12"
+description = "Run at 12 target partitions."
