@@ -257,6 +257,58 @@ SELECT * FROM (VALUES (1, [1, 2]), (2, [3]), (3, [1])) AS t(k, xs)
 2 1
 3 1
 
+# Pipe syntax doesn't allow column ordinals in AGGREGATE's GROUP BY, which a
+# SELECT would read an integer literal as, so literals are rejected
+statement error DataFusion error: Error during planning: Literals are not allowed in the GROUP BY of \|> AGGREGATE: 2
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY 2
+
+statement error DataFusion error: Error during planning: Literals are not allowed in the GROUP BY of \|> AGGREGATE: 'x'
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY k, 'x'
+
+# Window functions aren't allowed in AGGREGATE pipe
+statement error DataFusion error: Error during planning: Window function calls are not allowed in \|> AGGREGATE
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE sum(v) AS s, row_number() OVER (ORDER BY k) AS rn GROUP BY k
+
+statement error DataFusion error: Error during planning: Window function calls are not allowed in GROUP BY
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY row_number() OVER (ORDER BY k) AS rn
+
+# Aggregate functions aren't allowed in SELECT, EXTEND and ORDER BY pipes
+statement error DataFusion error: Error during planning: Aggregate function calls are not allowed in \|> SELECT
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> SELECT sum(v) AS s
+
+statement error DataFusion error: Error during planning: Aggregate function calls are not allowed in \|> EXTEND
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> EXTEND sum(v) AS s
+
+statement error DataFusion error: Error during planning: Aggregate function calls are not allowed in \|> ORDER BY
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> ORDER BY sum(v)
+
+# but aggregate functions used as window functions are
+query III
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> EXTEND sum(v) OVER (PARTITION BY k) AS s
+|> ORDER BY v
+----
+1 10 30
+1 20 30
+2 30 30
+
+# ORDER BY pipe keeps the rows that DISTINCT ON picked with its own ORDER BY
+query II
+SELECT DISTINCT ON (k) k, v
+FROM (VALUES (1, 10), (1, 20), (2, 30), (2, 40)) AS t(k, v)
+ORDER BY k, v DESC
+|> ORDER BY k DESC
+----
+2 40
+1 20
+
 # JOIN pipe
 query TII
 (
@@ -274,3 +326,12 @@ query TII
 ----
 apples 2 123
 bananas 5 NULL
+
+# ORDER BY pipe expands * like a SELECT, so a USING join column appears once
+query III
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS l(k, a)
+|> JOIN (SELECT * FROM (VALUES (1, 100), (2, 200)) AS r(k, b)) AS r USING (k)
+|> ORDER BY k DESC
+----
+2 20 200
+1 10 100

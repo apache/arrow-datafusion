@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::select::Disallowed;
 
-use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
+use datafusion_common::{Constraints, DFSchema, Result, not_impl_err, plan_err};
 use datafusion_expr::expr::Sort;
 
 use datafusion_expr::{
@@ -123,6 +124,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 vec![SelectItem::Wildcard(Default::default())],
                 vec![],
                 exprs,
+                Disallowed::Aggregates {
+                    operator: "|> ORDER BY",
+                },
                 planner_context,
             ),
             PipeOperator::Limit { expr, offset } => self.limit(
@@ -137,9 +141,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }),
                 planner_context,
             ),
-            PipeOperator::Select { exprs } => {
-                self.select_parts_to_plan(plan, exprs, vec![], vec![], planner_context)
-            }
+            PipeOperator::Select { exprs } => self.select_parts_to_plan(
+                plan,
+                exprs,
+                vec![],
+                vec![],
+                Disallowed::Aggregates {
+                    operator: "|> SELECT",
+                },
+                planner_context,
+            ),
             PipeOperator::Extend { exprs } => {
                 let projection =
                     std::iter::once(SelectItem::Wildcard(Default::default()))
@@ -150,6 +161,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     projection,
                     vec![],
                     vec![],
+                    Disallowed::Aggregates {
+                        operator: "|> EXTEND",
+                    },
                     planner_context,
                 )
             }
@@ -317,6 +331,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         group_by_expr: Vec<ExprWithAliasAndOrderBy>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        // A SELECT reads an integer literal in GROUP BY as an ordinal, which pipe
+        // syntax doesn't allow. Grouping by it as a constant instead would be
+        // surprising, so reject literals
+        if let Some(literal) = group_by_expr
+            .iter()
+            .map(|item| &item.expr.expr)
+            .find(|expr| matches!(expr, SQLExpr::Value(_)))
+        {
+            return plan_err!(
+                "Literals are not allowed in the GROUP BY of |> AGGREGATE: {literal}"
+            );
+        }
         let group_by = group_by_expr
             .iter()
             .map(|item| item.expr.expr.clone())
@@ -344,7 +370,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 None => SelectItem::UnnamedExpr(expr),
             });
         }
-        self.select_parts_to_plan(plan, projection, group_by, order_by, planner_context)
+        self.select_parts_to_plan(
+            plan,
+            projection,
+            group_by,
+            order_by,
+            Disallowed::WindowFunctions {
+                operator: "|> AGGREGATE",
+                help: "Compute the window function with |> EXTEND before |> AGGREGATE",
+            },
+            planner_context,
+        )
     }
 
     /// Wrap the logical plan in a `SelectInto`

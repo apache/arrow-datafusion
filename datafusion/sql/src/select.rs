@@ -36,7 +36,7 @@ use datafusion_expr::expr_rewriter::{
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
     conjunction, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
-    find_window_exprs, split_conjunction_owned,
+    find_window_exprs, split_conjunction_owned, window_function_not_allowed_err,
 };
 use datafusion_expr::{
     Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -105,6 +105,22 @@ struct SelectBody {
     named_window: Vec<NamedWindowDefinition>,
     distinct: Option<Distinct>,
     distribute_by: Vec<SQLExpr>,
+    disallowed: Disallowed,
+}
+
+/// Function calls that a pipe operator planned as a SELECT rejects, although
+/// a SELECT accepts them
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Disallowed {
+    #[default]
+    Nothing,
+    Aggregates {
+        operator: &'static str,
+    },
+    WindowFunctions {
+        operator: &'static str,
+        help: &'static str,
+    },
 }
 
 fn flatten_expr_groups(expr_groups: Vec<Vec<Expr>>) -> Vec<Expr> {
@@ -149,6 +165,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             named_window: select.named_window,
             distinct: select.distinct,
             distribute_by: select.distribute_by,
+            disallowed: Disallowed::Nothing,
         };
         self.select_body_to_plan(
             plan,
@@ -167,6 +184,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         projection: Vec<SelectItem>,
         group_by: Vec<SQLExpr>,
         order_by: Vec<OrderByExpr>,
+        disallowed: Disallowed,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         let select = SelectBody {
@@ -178,6 +196,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             named_window: vec![],
             distinct: None,
             distribute_by: vec![],
+            disallowed,
         };
         let order_by = (!order_by.is_empty()).then_some(OrderBy {
             kind: OrderByKind::Expressions(order_by),
@@ -474,6 +493,31 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         for extra_aggr in order_by_aggrs.into_iter().chain(on_aggrs) {
             if !aggr_exprs.iter().any(|e| e == &extra_aggr) {
                 aggr_exprs.push(extra_aggr);
+            }
+        }
+
+        match select.disallowed {
+            Disallowed::Nothing => {}
+            Disallowed::Aggregates { operator } => {
+                if let Some(aggr) = aggr_exprs.first() {
+                    return plan_err!(
+                        "Aggregate function calls are not allowed in {operator}: '{aggr}'. Use |> AGGREGATE instead"
+                    );
+                }
+            }
+            Disallowed::WindowFunctions { operator, help } => {
+                let window = find_window_exprs(
+                    select_exprs
+                        .iter()
+                        .chain(order_by_rex.iter().map(|s| &s.expr)),
+                )
+                .into_iter()
+                .next();
+                if let Some(window) = window {
+                    return Err(window_function_not_allowed_err(
+                        &window, operator, None, help,
+                    ));
+                }
             }
         }
 
