@@ -1756,6 +1756,8 @@ fn coerce_union_schema_with_schema(
         .iter()
         .enumerate()
         .map(|(i, field)| {
+            // The stored schema may already contain an inferred common type. Feeding
+            // it back into coercion can change the result, notably for dictionaries.
             let input_fields: Vec<&Field> = inputs
                 .iter()
                 .map(|plan| plan.schema().field(i).as_ref())
