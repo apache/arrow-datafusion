@@ -56,7 +56,14 @@ select array_length(arrow_cast(array_repeat(array_repeat(array_repeat(3, 5), 2),
 query III
 select array_length(make_array()), array_length(make_array(), 1), array_length(make_array(), 2)
 ----
-0 0 NULL
+NULL NULL NULL
+
+# array_length returns NULL for an empty array dimension (PostgreSQL semantics)
+# https://github.com/apache/datafusion/issues/22264
+query I
+SELECT array_length(array[], 1);
+----
+NULL
 
 # array_length scalar function #6 nested array
 query III

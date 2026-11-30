@@ -132,27 +132,47 @@ fn array_length_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
 /// The first dimension counts a row's immediate elements, whatever their
 /// type, so the lengths come straight from the offsets or the fixed width
 /// without slicing out any row.
+fn nullable_dimension_length(len: usize) -> Option<u64> {
+    if len == 0 { None } else { Some(len as u64) }
+}
+
+fn first_dimension_lengths(
+    array: &ArrayRef,
+    element_lengths: impl Iterator<Item = usize>,
+) -> Vec<Option<u64>> {
+    element_lengths
+        .enumerate()
+        .map(|(row, len)| {
+            if array.is_null(row) {
+                None
+            } else {
+                nullable_dimension_length(len)
+            }
+        })
+        .collect()
+}
+
 fn first_dimension_length(array: &ArrayRef) -> Result<ArrayRef> {
-    let lengths: Vec<u64> = match array.data_type() {
-        List(_) => as_list_array(array)?
-            .offsets()
-            .lengths()
-            .map(|len| len as u64)
-            .collect(),
-        LargeList(_) => as_large_list_array(array)?
-            .offsets()
-            .lengths()
-            .map(|len| len as u64)
-            .collect(),
-        FixedSizeList(_, size) => vec![*size as u64; array.len()],
+    let lengths: Vec<Option<u64>> = match array.data_type() {
+        List(_) => {
+            let list = as_list_array(array)?;
+            first_dimension_lengths(array, list.offsets().lengths())
+        }
+        LargeList(_) => {
+            let list = as_large_list_array(array)?;
+            first_dimension_lengths(array, list.offsets().lengths())
+        }
+        FixedSizeList(_, size) => {
+            let length = nullable_dimension_length(*size as usize);
+            (0..array.len())
+                .map(|row| if array.is_null(row) { None } else { length })
+                .collect()
+        }
         array_type => {
             return exec_err!("array_length does not support type '{array_type}'");
         }
     };
-    Ok(Arc::new(UInt64Array::new(
-        lengths.into(),
-        array.nulls().cloned(),
-    )))
+    Ok(Arc::new(UInt64Array::from(lengths)))
 }
 
 /// Returns each row's length along the dimension given for that row.
@@ -202,7 +222,7 @@ fn compute_array_length(
 
     loop {
         if current_dimension == dimension {
-            return Ok(Some(value.len() as u64));
+            return Ok(nullable_dimension_length(value.len()));
         }
 
         match value.data_type() {
@@ -272,11 +292,44 @@ mod tests {
             );
             check_slices(
                 &array,
-                &UInt64Array::from(vec![Some(1), Some(2), Some(0), None]),
+                &UInt64Array::from(vec![Some(1), Some(2), None, None]),
             )
         }
         check::<i32>()?;
         check::<i64>()
+    }
+
+    #[test]
+    fn array_length_empty_list_is_null() -> Result<()> {
+        let values = Arc::new(Int32Array::new_null(0));
+        let array = GenericListArray::<i32>::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            OffsetBuffer::from_lengths([0]),
+            values,
+            None,
+        );
+        let udf = ArrayLength::new();
+        let args = [
+            ColumnarValue::Array(Arc::new(array)),
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(1))),
+        ];
+        let arg_fields = args
+            .iter()
+            .map(|arg| Arc::new(Field::new("arg", arg.data_type(), true)))
+            .collect();
+        let result = udf.invoke_with_args(ScalarFunctionArgs {
+            args: args.to_vec(),
+            arg_fields,
+            number_rows: 1,
+            return_field: Arc::new(Field::new("length", UInt64, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+        let ColumnarValue::Array(result) = result else {
+            panic!("expected an array result");
+        };
+        let result = result.as_any().downcast_ref::<UInt64Array>().unwrap();
+        assert!(result.is_null(0));
+        Ok(())
     }
 
     #[test]
@@ -289,13 +342,14 @@ mod tests {
                 Some(NullBuffer::from(vec![true, true, false, true])),
                 4,
             )?;
+            let length_at_dim = nullable_dimension_length(width as usize);
             check_slices(
                 &array,
                 &UInt64Array::from(vec![
-                    Some(width as u64),
-                    Some(width as u64),
+                    length_at_dim,
+                    length_at_dim,
                     None,
-                    Some(width as u64),
+                    length_at_dim,
                 ]),
             )?;
         }
