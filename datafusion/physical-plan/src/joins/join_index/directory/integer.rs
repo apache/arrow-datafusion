@@ -203,7 +203,7 @@ impl<T: RowId> IntegerDirectory<T> {
         downcast_integer_array!(
             array => {
                 hash_probe_keys(probe.probe_keys, probe.random_state, scratch)?;
-                self.lookup(array, &scratch.probe_hashes, &scratch.reservation)
+                Ok(self.lookup(array, &scratch.probe_hashes))
             }
             _ => internal_err!("Integer join index requires integer keys"),
         )
@@ -213,8 +213,7 @@ impl<T: RowId> IntegerDirectory<T> {
         &self,
         array: &PrimitiveArray<K>,
         hashes: &[u64],
-        reservation: &MemoryReservation,
-    ) -> Result<JoinHashLookup<T>>
+    ) -> JoinHashLookup<T>
     where
         K::Native: AsPrimitive<u64>,
     {
@@ -229,23 +228,24 @@ impl<T: RowId> IntegerDirectory<T> {
                 None => None,
                 Some(MatchHandle::Group(_)) => unreachable!("unique index has no groups"),
             };
-            return UniqueMatches::from_lookup(array.len(), reservation, |row| {
-                if has_nulls && array.is_null(row) {
-                    null
-                } else {
-                    find(row).map(|entry| entry.representative_row)
-                }
-            })
-            .map(JoinHashLookup::Unique);
+            return JoinHashLookup::Unique(UniqueMatches::from_lookup(
+                array.len(),
+                |row| {
+                    if has_nulls && array.is_null(row) {
+                        null
+                    } else {
+                        find(row).map(|entry| entry.representative_row)
+                    }
+                },
+            ));
         }
-        MatchHandleArray::from_lookup(array.len(), reservation, |row| {
+        JoinHashLookup::Groups(MatchHandleArray::from_lookup(array.len(), |row| {
             if has_nulls && array.is_null(row) {
                 self.null
             } else {
                 find(row).map(IntegerKeyEntry::matches)
             }
-        })
-        .map(JoinHashLookup::Groups)
+        }))
     }
 
     pub(super) fn len(&self) -> usize {

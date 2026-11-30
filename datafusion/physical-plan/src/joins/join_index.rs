@@ -10,13 +10,12 @@
 //! pairs, avoiding handle-to-pair conversion during output.
 //!
 //! `directory` owns layouts and construction, `keys` owns hashing and exact
-//! comparison, and `matches` owns grouped row IDs and lookup-result memory.
+//! comparison, and `matches` owns grouped row IDs and lookup results.
 
 mod directory;
 mod keys;
 mod matches;
 
-use std::mem::size_of;
 use std::ops::Deref;
 
 use arrow::array::{ArrayRef, BooleanArray};
@@ -172,20 +171,6 @@ impl JoinIndexMap {
     pub(crate) fn contain_keys(&self, keys: &[ArrayRef]) -> Result<BooleanArray> {
         self.index.contain_keys(keys)
     }
-}
-
-/// Grow reusable probe buffers geometrically, charging memory before allocating.
-fn reserve<T>(
-    buffer: &mut Vec<T>,
-    needed: usize,
-    reservation: &MemoryReservation,
-) -> Result<()> {
-    if needed > buffer.capacity() {
-        let capacity = needed.max(buffer.capacity().saturating_mul(2)).max(8);
-        reservation.try_grow((capacity - buffer.capacity()) * size_of::<T>())?;
-        buffer.reserve_exact(capacity - buffer.len());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -425,7 +410,7 @@ mod tests {
             };
             assert_eq!(matches!(index.index, IndexWidth::U64(_)), force_u64);
             assert_eq!(index.is_dense(), dense_range.is_some());
-            let scratch = LookupScratch::new(&reservation);
+            let scratch = LookupScratch::new();
             Ok(TestJoinIndex {
                 build_keys,
                 index: ReservedJoinIndex::new(index, reservation),

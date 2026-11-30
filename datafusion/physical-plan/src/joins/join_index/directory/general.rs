@@ -16,10 +16,10 @@ use std::sync::Arc;
 use arrow::array::ArrayRef;
 use arrow::buffer::NullBuffer;
 use arrow::compute::SortOptions;
-use datafusion_common::float_semantics::{has_float_leaf, normalize};
+use datafusion_common::float_semantics::normalize;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::memory::estimate_memory_size;
-use datafusion_common::{NullEquality, Result};
+use datafusion_common::{NullEquality, Result, exec_datafusion_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use hashbrown::{HashTable, hash_table::Entry};
 
@@ -29,7 +29,6 @@ use super::super::keys::{
 use super::super::matches::{
     HandleBuilder, JoinHashLookup, MatchHandle, MatchedGroupsBuilder, RowId,
 };
-use super::super::reserve;
 use super::Probe;
 use crate::joins::utils::{JoinKeyComparator, matchable_join_keys};
 
@@ -169,11 +168,11 @@ impl<T: RowId> GeneralDirectory<T> {
         probe: &Probe<'_>,
         scratch: &mut LookupScratch,
     ) -> Result<JoinHashLookup<T>> {
-        // step1: Prepare probe scratch and reserve space for lookup results.
+        // step1: Prepare probe scratch and lookup buffers.
         let len = probe.probe_keys[0].len();
         prepare_probe_scratch(probe, scratch)?;
 
-        let mut handles = HandleBuilder::new(len, &scratch.reservation)?;
+        let mut handles = HandleBuilder::new(len);
         // step2: Find candidates using full hash equality, not actual join keys.
         // Record at most one candidate per eligible probe row in scratch:
         //
@@ -269,8 +268,7 @@ impl<T: RowId> GeneralDirectory<T> {
     }
 }
 
-/// Set up [`LookupScratch`] and update the memory reservation for the current probe
-/// batch.
+/// Set up [`LookupScratch`] for the current probe batch.
 ///
 /// The caller resets scratch first and releases batch state afterward, even on error.
 ///
@@ -291,54 +289,36 @@ impl<T: RowId> GeneralDirectory<T> {
 fn prepare_probe_scratch(probe: &Probe<'_>, scratch: &mut LookupScratch) -> Result<()> {
     let len = probe.probe_keys[0].len();
     scratch.null_equality = probe.null_equality;
-    let normalize_budget: usize = probe
+    scratch
         .probe_keys
-        .iter()
-        .filter(|array| has_float_leaf(array.data_type()))
-        .map(|array| array.get_array_memory_size())
-        .sum();
-    let metadata_budget =
-        probe.probe_keys.len() * 512 + len.div_ceil(8) * (probe.probe_keys.len() + 1);
-    // Reserve an upper bound before normalization allocates; reconcile below.
+        .try_reserve(probe.probe_keys.len())
+        .map_err(|e| exec_datafusion_err!("Failed to reserve join probe keys: {e}"))?;
     scratch
-        .batch_reservation
-        .try_grow(normalize_budget + metadata_budget)?;
-    // These Vec capacities survive release_batch and stay charged to the
-    // reusable scratch, separately from temporary arrays and comparators.
-    reserve(
-        &mut scratch.probe_keys,
-        probe.probe_keys.len(),
-        &scratch.reservation,
-    )?;
-    reserve(
-        &mut scratch.build_keys,
-        probe.build_keys.len(),
-        &scratch.reservation,
-    )?;
-    reserve(
-        &mut scratch.column_comparators,
-        probe.build_keys.len(),
-        &scratch.reservation,
-    )?;
-    let mut normalized_bytes = 0;
+        .build_keys
+        .try_reserve(probe.build_keys.len())
+        .map_err(|e| exec_datafusion_err!("Failed to reserve join build keys: {e}"))?;
+    scratch
+        .column_comparators
+        .try_reserve(probe.build_keys.len())
+        .map_err(|e| exec_datafusion_err!("Failed to reserve join comparators: {e}"))?;
     for key in probe.probe_keys {
-        let normalized = normalize(Arc::clone(key));
-        if !Arc::ptr_eq(key, &normalized) {
-            normalized_bytes += normalized.get_array_memory_size();
-        }
-        scratch.probe_keys.push(normalized);
+        scratch.probe_keys.push(normalize(Arc::clone(key)));
     }
-    scratch
-        .batch_reservation
-        .try_resize(normalized_bytes + metadata_budget)?;
     scratch.build_keys.extend_from_slice(probe.build_keys);
     scratch
         .column_comparators
         .resize_with(probe.build_keys.len(), || None);
     scratch.probe_valid = matchable_join_keys(probe.probe_keys, probe.null_equality);
     hash_probe_keys(probe.probe_keys, probe.random_state, scratch)?;
-    reserve(&mut scratch.probe_candidate_rows, len, &scratch.reservation)?;
-    reserve(&mut scratch.representatives, len, &scratch.reservation)?;
-    reserve(&mut scratch.equal, len, &scratch.reservation)?;
+    scratch
+        .probe_candidate_rows
+        .try_reserve(len)
+        .map_err(|e| exec_datafusion_err!("Failed to reserve join candidates: {e}"))?;
+    scratch.representatives.try_reserve(len).map_err(|e| {
+        exec_datafusion_err!("Failed to reserve join representatives: {e}")
+    })?;
+    scratch.equal.try_reserve(len).map_err(|e| {
+        exec_datafusion_err!("Failed to reserve join equality flags: {e}")
+    })?;
     Ok(())
 }

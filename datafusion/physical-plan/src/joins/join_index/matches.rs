@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Groups of build rows with equal keys, plus lookup results and their memory
-//! reservations.
+//! Groups of build rows with equal keys, plus lookup results.
 //!
 //! Build keys `[A, B, A]` give `A -> Group(0)` and `B -> One(1)`. Only rows with
 //! duplicate keys occupy [`MatchedGroups`]: `offsets = [0, 2]`, `rows = [0, 2]`.
@@ -11,7 +10,7 @@
 //! flags: true means group, false means singleton, and NULL means lookup miss.
 //!
 //! If the entire build is unique, results are already compact row pairs and
-//! need neither flags nor group expansion. Both forms own their memory charge.
+//! need neither flags nor group expansion.
 
 use std::fmt::Debug;
 use std::mem::size_of;
@@ -220,7 +219,6 @@ pub(super) enum JoinHashLookup<T: RowId> {
 pub(crate) struct UniqueMatches {
     pub(crate) build_rows: ScalarBuffer<u64>,
     pub(crate) probe_rows: ScalarBuffer<u32>,
-    pub(super) _reservation: MemoryReservation,
 }
 
 impl UniqueMatches {
@@ -228,13 +226,8 @@ impl UniqueMatches {
     #[inline]
     pub(super) fn from_lookup<T: RowId>(
         len: usize,
-        reservation: &MemoryReservation,
         mut lookup: impl FnMut(usize) -> Option<T>,
-    ) -> Result<Self> {
-        let reservation = reservation.new_empty();
-        reservation.try_grow(len.checked_mul(12).ok_or_else(|| {
-            exec_datafusion_err!("Unique join pair array size overflow")
-        })?)?;
+    ) -> Self {
         let mut build_rows = Vec::with_capacity(len);
         let mut probe_rows = Vec::with_capacity(len);
         for row in 0..len {
@@ -243,11 +236,10 @@ impl UniqueMatches {
                 probe_rows.push(row as u32);
             }
         }
-        Ok(Self {
+        Self {
             build_rows: build_rows.into(),
             probe_rows: probe_rows.into(),
-            _reservation: reservation,
-        })
+        }
     }
 }
 
@@ -284,8 +276,6 @@ pub(crate) struct MatchHandleArray<T: RowId> {
     is_group: BooleanArray,
     /// Cached property for if there is any match group stored.
     has_groups: bool,
-    // Keep the charge with the returned buffers, after the allocations it owns.
-    pub(super) _reservation: MemoryReservation,
 }
 
 impl<T: RowId> MatchHandleArray<T> {
@@ -300,11 +290,8 @@ impl<T: RowId> MatchHandleArray<T> {
     #[inline]
     pub(super) fn from_lookup(
         len: usize,
-        reservation: &MemoryReservation,
         mut lookup: impl FnMut(usize) -> Option<MatchHandle<T>>,
-    ) -> Result<Self> {
-        let reservation = reservation.new_empty();
-        reservation.try_grow(handle_bytes::<T>(len)?)?;
+    ) -> Self {
         let mut ids = Vec::with_capacity(len);
         let mut group_words = Vec::with_capacity(len.div_ceil(64));
         let mut valid_words = Vec::with_capacity(len.div_ceil(64));
@@ -328,25 +315,17 @@ impl<T: RowId> MatchHandleArray<T> {
             group_words.push(groups.to_le());
             valid_words.push(valid.to_le());
         }
-        Ok(Self::from_buffers(
+        Self::from_buffers(
             ids,
             BooleanBuffer::new(group_words.into(), 0, len),
             BooleanBuffer::new(valid_words.into(), 0, len),
-            reservation,
-        ))
+        )
     }
 
-    fn from_buffers(
-        ids: Vec<T>,
-        is_group: BooleanBuffer,
-        valid: BooleanBuffer,
-        reservation: MemoryReservation,
-    ) -> Self {
+    fn from_buffers(ids: Vec<T>, is_group: BooleanBuffer, valid: BooleanBuffer) -> Self {
         let has_groups = is_group.has_true();
         let nulls = NullBuffer::new(valid);
         let nulls = if nulls.null_count() == 0 {
-            drop(nulls);
-            reservation.shrink(bitmap_bytes(ids.len()));
             None
         } else {
             Some(nulls)
@@ -355,7 +334,6 @@ impl<T: RowId> MatchHandleArray<T> {
             ids: ids.into(),
             is_group: BooleanArray::new(is_group, nulls),
             has_groups,
-            _reservation: reservation,
         }
     }
 
@@ -431,34 +409,24 @@ pub(super) fn bitmap_bytes(len: usize) -> usize {
     len.div_ceil(512).saturating_mul(64)
 }
 
-fn handle_bytes<T: RowId>(len: usize) -> Result<usize> {
-    len.checked_mul(size_of::<T>())
-        .and_then(|bytes| bytes.checked_add(bitmap_bytes(len).saturating_mul(2)))
-        .ok_or_else(|| exec_datafusion_err!("Join match handle array size overflow"))
-}
-
 /// See [`JoinHashIndex`](super::directory::JoinHashIndex) for the design overview.
 pub(super) struct HandleBuilder<T: RowId> {
     ids: Vec<T>,
     is_group: BooleanBufferBuilder,
     valid: BooleanBufferBuilder,
-    reservation: MemoryReservation,
 }
 
 impl<T: RowId> HandleBuilder<T> {
-    pub(super) fn new(len: usize, reservation: &MemoryReservation) -> Result<Self> {
-        let reservation = reservation.new_empty();
-        reservation.try_grow(handle_bytes::<T>(len)?)?;
+    pub(super) fn new(len: usize) -> Self {
         let mut is_group = BooleanBufferBuilder::new(len);
         is_group.append_n(len, false);
         let mut valid = BooleanBufferBuilder::new(len);
         valid.append_n(len, false);
-        Ok(Self {
+        Self {
             ids: vec![T::default(); len],
             is_group,
             valid,
-            reservation,
-        })
+        }
     }
 
     pub(super) fn set(&mut self, row: usize, handle: Option<MatchHandle<T>>) {
@@ -482,7 +450,6 @@ impl<T: RowId> HandleBuilder<T> {
             self.ids,
             self.is_group.finish(),
             self.valid.finish(),
-            self.reservation,
         )
     }
 }

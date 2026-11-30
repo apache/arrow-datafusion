@@ -69,8 +69,8 @@ impl IndexWidth {
         };
         let num_rows = first.len();
         let scratch = reservation.new_empty();
-        // Keep validity unions and per-column metadata charged for every layout.
-        scratch.try_grow(num_rows.div_ceil(8) * (keys.len() + 1) + keys.len() * 256)?;
+        // Build validity masks scale with the full build input.
+        scratch.try_grow(num_rows.div_ceil(8) * (keys.len() + 1))?;
         let before = reservation.size();
         let result = if !force_u64 && u32::try_from(num_rows).is_ok() {
             JoinHashIndex::<u32>::build(
@@ -218,7 +218,7 @@ impl<T: RowId> KeyDirectory<T> {
         match self {
             Self::General(index) => index.lookup_batch(probe, scratch),
             Self::Integer(index) => index.lookup_batch(probe, scratch),
-            Self::Dense(index) => index.lookup_batch(probe, scratch),
+            Self::Dense(index) => index.lookup_batch(probe),
         }
     }
 }

@@ -16,7 +16,6 @@ use arrow::array::{UInt32Array, UInt64Array};
 use arrow::buffer::ScalarBuffer;
 use arrow::util::bit_iterator::BitIndexIterator;
 use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
 
 use crate::joins::join_index::{
     GroupRows, JoinIndexMap, MatchHandle, MatchHandleArray, MatchHandles, RowId,
@@ -69,7 +68,7 @@ impl GroupCursor {
         if batch_size == 0 {
             return internal_err!("Join pair batch size must be positive");
         }
-        buffers.clear_for(batch_size)?;
+        buffers.clear_for(batch_size);
         // Dispatch ID width once per chunk, outside the expansion loop.
         let newly_matched_probe_rows = match &self.matches {
             MatchHandles::U32(matches) => {
@@ -184,43 +183,34 @@ impl GroupPosition {
 
 /// Own both reusable vectors and their Arrow views. Retaining the views lets
 /// the next chunk reclaim their allocation after the caller materializes output.
-/// The memory charge stays with this owner throughout that handoff.
 pub(super) struct PairBuffer {
     build_rows: Vec<u64>,
     probe_rows: Vec<u32>,
     retained: Option<(ScalarBuffer<u64>, ScalarBuffer<u32>)>,
-    reservation: MemoryReservation,
 }
 
 impl PairBuffer {
-    pub(super) fn new(reservation: &MemoryReservation) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             build_rows: vec![],
             probe_rows: vec![],
             retained: None,
-            reservation: reservation.new_empty(),
         }
     }
 
-    fn clear_for(&mut self, batch_size: usize) -> Result<()> {
+    fn clear_for(&mut self, batch_size: usize) {
         if let Some((build, probe)) = self.retained.take() {
             self.build_rows = build.into();
             self.probe_rows = probe.into();
         }
         self.build_rows.clear();
         self.probe_rows.clear();
-        let bytes = self.build_rows.capacity().max(batch_size) * size_of::<u64>()
-            + self.probe_rows.capacity().max(batch_size) * size_of::<u32>();
-        if bytes > self.reservation.size() {
-            self.reservation.try_resize(bytes)?;
-        }
         if self.build_rows.capacity() < batch_size {
             self.build_rows.reserve_exact(batch_size);
         }
         if self.probe_rows.capacity() < batch_size {
             self.probe_rows.reserve_exact(batch_size);
         }
-        Ok(())
     }
 
     fn finish(&mut self) -> (UInt64Array, UInt32Array) {

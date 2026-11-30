@@ -5,7 +5,6 @@
 //! Reusable lookup buffers, hashing, and exact key comparison utilities.
 
 use std::fmt::{self, Debug};
-use std::mem::size_of;
 
 use arrow::array::*;
 use arrow::buffer::NullBuffer;
@@ -13,10 +12,8 @@ use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::{NullEquality, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
 
 use super::matches::{MatchHandle, MatchHandleArray, RowId, UniqueMatches};
-use super::reserve;
 use crate::joins::utils::JoinKeyComparator;
 
 /// Probe-side workspace reused by one join processor across input batches.
@@ -82,12 +79,6 @@ pub(crate) struct LookupScratch {
     pub(super) column_comparators: Vec<Option<JoinKeyComparator>>,
     /// Lazy whole-key comparator for retrying rejected hash candidates.
     pub(super) comparator: Option<JoinKeyComparator>,
-
-    // Keep reservations after the allocations they account for.
-    /// Temporary normalized arrays and metadata, released after lookup.
-    pub(super) batch_reservation: MemoryReservation,
-    /// Reusable vector capacity; transferred with buffers moved into results.
-    pub(super) reservation: MemoryReservation,
 }
 
 impl Debug for LookupScratch {
@@ -99,7 +90,7 @@ impl Debug for LookupScratch {
 }
 
 impl LookupScratch {
-    pub(crate) fn new(reservation: &MemoryReservation) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             build_keys: vec![],
             probe_keys: vec![],
@@ -111,8 +102,6 @@ impl LookupScratch {
             equal: vec![],
             column_comparators: vec![],
             comparator: None,
-            batch_reservation: reservation.new_empty(),
-            reservation: reservation.new_empty(),
         }
     }
 
@@ -123,7 +112,6 @@ impl LookupScratch {
         self.column_comparators.clear();
         self.build_keys.clear();
         self.probe_keys.clear();
-        self.batch_reservation.free();
     }
 
     /// Start lookup for a new probe batch by clearing the previous candidate state.
@@ -148,8 +136,8 @@ impl LookupScratch {
     /// result build_rows:    [1, 0]
     /// ```
     ///
-    /// Both buffers and their memory charge leave scratch; hashes and equality
-    /// flags remain available for reuse by the next probe batch.
+    /// Both buffers leave scratch; hashes and equality flags remain available
+    /// for reuse by the next probe batch.
     pub(super) fn take_unique_matches<T: RowId>(
         &mut self,
         handles: &MatchHandleArray<T>,
@@ -172,15 +160,9 @@ impl LookupScratch {
         }
         self.representatives.truncate(matched);
         self.probe_candidate_rows.truncate(matched);
-        // Transfer allocated capacity, including the truncated tail. For example,
-        // capacity 8 in each vector still owns 8 * (8 + 4) = 96 bytes for 2 pairs.
-        let bytes = self.representatives.capacity() * size_of::<u64>()
-            + self.probe_candidate_rows.capacity() * size_of::<u32>();
-        let reservation = self.reservation.split(bytes);
         UniqueMatches {
             build_rows: std::mem::take(&mut self.representatives).into(),
             probe_rows: std::mem::take(&mut self.probe_candidate_rows).into(),
-            _reservation: reservation,
         }
     }
 }
@@ -191,12 +173,9 @@ pub(super) fn hash_probe_keys(
     scratch: &mut LookupScratch,
 ) -> Result<()> {
     let len = probe_keys[0].len();
-    reserve(&mut scratch.probe_hashes, len, &scratch.reservation)?;
     scratch.probe_hashes.resize(len, 0);
     // Hash kernels can leave NULL slots untouched in this reusable buffer.
     scratch.probe_hashes.fill(0);
-    let hash_scratch = scratch.reservation.new_empty();
-    hash_scratch.try_grow(hash_scratch_bytes(probe_keys))?;
     create_hashes(probe_keys, random_state, &mut scratch.probe_hashes)?;
     Ok(())
 }
@@ -324,60 +303,4 @@ pub(super) fn compare_column(scratch: &mut LookupScratch, column: usize) -> Resu
         *equal = *equal && comparator.is_equal(build as usize, probe as usize);
     }
     Ok(())
-}
-
-/// Upper bound for the temporary child hashes allocated inside `create_hashes`.
-/// Arrays are hashed one column at a time. A parent buffer remains live while
-/// hashing its children; dictionaries and nested lists can have many more child
-/// values than parent rows. Union hashing can additionally materialize a taken
-/// child, so its bound includes the child buffers as well.
-pub(super) fn hash_scratch_bytes(keys: &[ArrayRef]) -> usize {
-    fn nested(data: &ArrayData) -> usize {
-        let children = data.child_data();
-        let child_scratch = children.iter().map(nested).max().unwrap_or(0);
-        let child_hashes =
-            |child: &ArrayData| child.len().saturating_mul(size_of::<u64>());
-        let own = match data.data_type() {
-            DataType::Dictionary(..) => children.first().map(child_hashes).unwrap_or(0),
-            DataType::Struct(_) => data.len().saturating_mul(size_of::<u64>()),
-            DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::FixedSizeList(..)
-            | DataType::Map(..) => children.first().map(child_hashes).unwrap_or(0),
-            DataType::RunEndEncoded(..) => children.get(1).map(child_hashes).unwrap_or(0),
-            DataType::Union(..) => {
-                let child_buffers = children.iter().fold(0usize, |total, child| {
-                    total
-                        .saturating_add(child_hashes(child))
-                        .saturating_add(child.get_array_memory_size())
-                });
-                // Sparse unions group row IDs and may keep both full-length
-                // and taken child hashes; dense unions retain all child hashes.
-                child_buffers
-                    .saturating_add(data.len().saturating_mul(24))
-                    .saturating_add(128 * size_of::<Vec<u64>>())
-            }
-            _ => return 0,
-        };
-        own.saturating_add(child_scratch)
-            .saturating_add(children.len().saturating_mul(256))
-    }
-    keys.iter()
-        .map(|key| match key.data_type() {
-            DataType::Dictionary(..)
-            | DataType::Struct(_)
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::FixedSizeList(..)
-            | DataType::Map(..)
-            | DataType::RunEndEncoded(..)
-            | DataType::Union(..) => nested(&key.to_data()),
-            _ => 0,
-        })
-        .max()
-        .unwrap_or(0)
 }

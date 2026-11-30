@@ -186,8 +186,8 @@ impl BatchedJoinProcessor {
         } else {
             Phase::Probing
         };
-        let lookup_scratch = LookupScratch::new(&build.data.reservation);
-        let pair_buffers = PairBuffer::new(&build.data.reservation);
+        let lookup_scratch = LookupScratch::new();
+        let pair_buffers = PairBuffer::new();
         Self {
             build,
             probe: None,
@@ -369,7 +369,7 @@ impl BatchedJoinProcessor {
             return Ok(Some(batch));
         }
 
-        // Keep the lookup result (and its reservation) alive until output has
+        // Keep the lookup result alive until output has
         // been materialized. Retain it only while the probe batch has more chunks.
         let (input, chunk, exhausted, last_on_match) = match probe {
             ProbeBatch::Unique { input, pairs } => (
@@ -473,8 +473,8 @@ impl BatchedJoinProcessor {
     /// See [`BatchedJoinProcessor`] for the processing lifecycle.
     fn release_probe(&mut self) {
         self.probe = None;
-        self.lookup_scratch = LookupScratch::new(&self.build.data.reservation);
-        self.pair_buffers = PairBuffer::new(&self.build.data.reservation);
+        self.lookup_scratch = LookupScratch::new();
+        self.pair_buffers = PairBuffer::new();
     }
 }
 
