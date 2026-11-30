@@ -218,12 +218,7 @@ mod tests {
         let pool = Arc::new(PeakRecordingPool::new(inner));
         let context = Arc::new(
             TaskContext::default()
-                .with_session_config(
-                    SessionConfig::new().with_batch_size(1024).set_bool(
-                        "datafusion.execution.enable_migration_aggregate",
-                        true,
-                    ),
-                )
+                .with_session_config(SessionConfig::new().with_batch_size(1024))
                 .with_runtime(
                     RuntimeEnvBuilder::new()
                         .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)

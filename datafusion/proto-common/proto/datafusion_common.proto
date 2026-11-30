@@ -493,6 +493,8 @@ message CsvOptions {
   bytes ignore_leading_whitespace = 21;
   // Whether to ignore trailing whitespace in string values
   bytes ignore_trailing_whitespace = 22;
+  // Whether to map file columns to the table schema by header name
+  bytes match_columns_by_header = 23;
 }
 
 // Options controlling CSV format
@@ -618,6 +620,8 @@ message ParquetOptions {
   // "start_offset" or "midpoint". Empty means "start_offset".
   string row_group_range_assignment = 39;
   bool enable_rle_to_dictionary = 40;
+
+  optional uint64 dictionary_read_max_distinct_values = 43;
 
   string created_by = 16;
 

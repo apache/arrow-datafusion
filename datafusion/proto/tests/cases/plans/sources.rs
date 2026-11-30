@@ -39,14 +39,16 @@ use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::stats::Precision;
-use datafusion_common::{DataFusionError, Result, internal_datafusion_err, internal_err};
+use datafusion_common::{
+    DataFusionError, Result, assert_contains, internal_datafusion_err, internal_err,
+};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::{TableSchema, TableSchemaBuilder};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
 use datafusion_proto::bytes::{
-    physical_plan_from_bytes_with_proto_converter,
+    physical_plan_from_bytes, physical_plan_from_bytes_with_proto_converter,
     physical_plan_to_bytes_with_proto_converter,
 };
 use datafusion_proto::physical_plan::{
@@ -432,7 +434,9 @@ fn roundtrip_json_scan_preserves_format_options() -> Result<()> {
     let file_schema =
         Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, false)]));
     let file_source = Arc::new(
-        JsonSource::new(TableSchema::from(&file_schema)).with_newline_delimited(false),
+        JsonSource::new(TableSchema::from(&file_schema))
+            .with_newline_delimited(false)
+            .with_coerce_primitive(true),
     );
     let scan_config =
         FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
@@ -461,14 +465,16 @@ fn roundtrip_json_scan_preserves_format_options() -> Result<()> {
         .downcast_ref::<JsonSource>()
         .ok_or_else(|| internal_datafusion_err!("Expected JsonSource"))?;
     assert!(!json_source.is_newline_delimited());
+    assert!(json_source.coerce_primitive());
     assert_eq!(file_scan.file_compression_type, FileCompressionType::GZIP);
 
     // Payloads written before these fields existed must keep their historical
-    // defaults: newline-delimited JSON without compression.
+    // defaults: newline-delimited JSON without compression or primitive coercion.
     let mut node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
     match node.physical_plan_type.as_mut() {
         Some(protobuf::physical_plan_node::PhysicalPlanType::JsonScan(scan)) => {
             scan.newline_delimited = None;
+            scan.coerce_primitive = None;
             scan.base_conf
                 .as_mut()
                 .expect("JSON scan has a base config")
@@ -486,6 +492,7 @@ fn roundtrip_json_scan_preserves_format_options() -> Result<()> {
         .downcast_ref::<JsonSource>()
         .ok_or_else(|| internal_datafusion_err!("Expected JsonSource"))?;
     assert!(json_source.is_newline_delimited());
+    assert!(!json_source.coerce_primitive());
     assert_eq!(
         file_scan.file_compression_type,
         FileCompressionType::UNCOMPRESSED
@@ -651,6 +658,44 @@ fn roundtrip_csv_scan_preserves_format_options() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn roundtrip_csv_scan_preserves_match_columns_by_header() -> Result<()> {
+    use datafusion::common::config::CsvOptions;
+
+    let file_schema =
+        Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, true)]));
+    let file_source = Arc::new(
+        CsvSource::new(TableSchema::from(&file_schema)).with_csv_options(
+            CsvOptions::default()
+                .with_has_header(true)
+                .with_match_columns_by_header(true),
+        ),
+    );
+    let scan_config =
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "/path/to/file.csv".to_string(),
+                1024,
+            )])])
+            .build();
+
+    let ctx = SessionContext::new();
+    let roundtripped = roundtrip_test_and_return(
+        DataSourceExec::from_data_source(scan_config),
+        &ctx,
+        &DefaultPhysicalExtensionCodec {},
+        &DefaultPhysicalProtoConverter {},
+    )?;
+    let csv_source = roundtripped
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+        .and_then(|scan| scan.file_source().downcast_ref::<CsvSource>())
+        .ok_or_else(|| internal_datafusion_err!("Expected CsvSource"))?;
+
+    assert!(csv_source.match_columns_by_header());
     Ok(())
 }
 
@@ -1256,4 +1301,25 @@ fn roundtrip_parquet_exec_range_output_partitioning_utf8view_split_points() -> R
     );
 
     Ok(())
+}
+
+/// Decoding an `AvroScan` node returns an error rather than panicking, with or
+/// without the `avro` feature.
+#[test]
+fn avro_scan_decode_returns_error() {
+    let node = PhysicalPlanNode {
+        physical_plan_type: Some(
+            protobuf::physical_plan_node::PhysicalPlanType::AvroScan(
+                protobuf::AvroScanExecNode::default(),
+            ),
+        ),
+    };
+    let ctx = SessionContext::new();
+    let err =
+        physical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx()).unwrap_err();
+
+    #[cfg(feature = "avro")]
+    assert_contains!(err.to_string(), "missing required field 'base_conf'");
+    #[cfg(not(feature = "avro"))]
+    assert_contains!(err.to_string(), "`avro` feature is not enabled");
 }
