@@ -22,6 +22,7 @@ pub struct FileStreamBuilder<'a> {
     metrics: Option<&'a ExecutionPlanMetricsSet>,
     on_error: OnError,
     shared_work_source: Option<SharedWorkSource>,
+    cpu_time: bool,
 }
 
 impl<'a> FileStreamBuilder<'a> {
@@ -34,6 +35,7 @@ impl<'a> FileStreamBuilder<'a> {
             metrics: None,
             on_error: OnError::Fail,
             shared_work_source: None,
+            cpu_time: false,
         }
     }
 
@@ -65,6 +67,13 @@ impl<'a> FileStreamBuilder<'a> {
         self
     }
 
+    /// Configure whether the stream's `elapsed_compute` records thread CPU time,
+    /// see [`BaselineMetrics::with_cpu_time`]
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.cpu_time = cpu_time;
+        self
+    }
+
     /// Configure the behavior when opening or scanning a file fails.
     pub fn with_on_error(mut self, on_error: OnError) -> Self {
         self.on_error = on_error;
@@ -89,6 +98,7 @@ impl<'a> FileStreamBuilder<'a> {
             metrics,
             on_error,
             shared_work_source,
+            cpu_time,
         } = self;
 
         let Some(partition) = partition else {
@@ -123,7 +133,8 @@ impl<'a> FileStreamBuilder<'a> {
         Ok(FileStream {
             projected_schema,
             state: FileStreamState::Scan { scan_state },
-            baseline_metrics: BaselineMetrics::new(metrics, partition),
+            baseline_metrics: BaselineMetrics::new(metrics, partition)
+                .with_cpu_time(cpu_time),
         })
     }
 }

@@ -364,7 +364,8 @@ impl ExecutionPlan for CrossJoinExec {
 
         let stream = self.right.execute(partition, Arc::clone(&context))?;
 
-        let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics);
+        let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
 
         // Initialization of operator-level reservation
         let reservation =

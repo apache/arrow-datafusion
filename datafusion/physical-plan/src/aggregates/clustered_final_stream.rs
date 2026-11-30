@@ -101,7 +101,8 @@ impl ClusteredFinalAggregateStream {
         input: SendableRecordBatchStream,
         group_clustering_mode: &GroupClusteringMode,
     ) -> Result<Self> {
-        let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let metrics = ClusteredAggregateTableMetrics::new(agg, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
         let reservation =

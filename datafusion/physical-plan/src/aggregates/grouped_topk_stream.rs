@@ -57,7 +57,8 @@ impl GroupedTopKAggregateStream {
         let group_by = Arc::clone(aggr.group_by());
         let input = aggr.input.execute(partition, Arc::clone(context))?;
         let batch_size = context.session_config().batch_size();
-        let baseline_metrics = BaselineMetrics::new(&aggr.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&aggr.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let group_by_metrics = GroupByMetrics::new_topk(&aggr.metrics, partition);
         let aggregate_argument_metrics = AggregateArgumentMetrics::new(
             &aggr.metrics,

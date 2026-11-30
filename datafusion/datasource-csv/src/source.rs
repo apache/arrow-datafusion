@@ -89,6 +89,9 @@ pub struct CsvSource {
     table_schema: TableSchema,
     projection: SplitProjection,
     metrics: ExecutionPlanMetricsSet,
+    /// Whether the scan's `elapsed_compute` records thread CPU time, set by
+    /// [`FileSource::with_cpu_time_metrics`] when the scan is opened.
+    cpu_time_metrics: bool,
 }
 
 impl CsvSource {
@@ -101,6 +104,7 @@ impl CsvSource {
             table_schema,
             batch_size: None,
             metrics: ExecutionPlanMetricsSet::new(),
+            cpu_time_metrics: false,
         }
     }
 
@@ -633,6 +637,12 @@ impl FileSource for CsvSource {
         Arc::new(conf)
     }
 
+    fn with_cpu_time_metrics(&self) -> Option<Arc<dyn FileSource>> {
+        let mut conf = self.clone();
+        conf.cpu_time_metrics = true;
+        Some(Arc::new(conf))
+    }
+
     fn try_pushdown_projection(
         &self,
         projection: &ProjectionExprs,
@@ -785,7 +795,8 @@ impl FileOpener for CsvOpener {
         let line_end = self.config.terminator().unwrap_or(b'\n');
 
         let baseline_metrics =
-            BaselineMetrics::new(&self.config.metrics, self.partition_index);
+            BaselineMetrics::new(&self.config.metrics, self.partition_index)
+                .with_cpu_time(self.config.cpu_time_metrics);
 
         Ok(Box::pin(async move {
             // Current partition contains bytes [start_byte, end_byte) (might contain incomplete lines at boundaries)

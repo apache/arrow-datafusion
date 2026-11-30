@@ -1135,6 +1135,7 @@ pub(crate) fn sort_merge_join_stream(
             batch_size,
             partition,
             metrics,
+            context.session_config().cpu_time_metrics(),
             reservation,
             spill_manager,
             context.runtime_env(),
@@ -1151,7 +1152,8 @@ pub(crate) fn sort_merge_join_stream(
             filter,
             join_type,
             batch_size,
-            SortMergeJoinMetrics::new(partition, metrics),
+            SortMergeJoinMetrics::new(partition, metrics)
+                .with_cpu_time(context.session_config().cpu_time_metrics()),
             reservation,
             spill_manager,
             context.runtime_env(),

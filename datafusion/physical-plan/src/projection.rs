@@ -449,6 +449,7 @@ impl ExecutionPlan for ProjectionExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         trace!(
             "Start ProjectionExec::execute for partition {} of context session_id {} and task_id {:?}",
             partition,
@@ -460,7 +461,7 @@ impl ExecutionPlan for ProjectionExec {
         Ok(Box::pin(ProjectionStream::new(
             projector,
             self.input.execute(partition, context)?,
-            BaselineMetrics::new(&self.metrics, partition),
+            BaselineMetrics::new(&self.metrics, partition).with_cpu_time(cpu_time),
         )?))
     }
 

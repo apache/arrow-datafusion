@@ -696,6 +696,13 @@ pub struct StreamJoinMetrics {
 }
 
 impl StreamJoinMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline_metrics = self.baseline_metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     pub fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
         let input_batches = MetricBuilder::new(metrics)
             .with_category(MetricCategory::Rows)

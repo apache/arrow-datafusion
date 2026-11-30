@@ -287,7 +287,8 @@ impl AggregateStream {
         let agg_schema = Arc::clone(&agg.schema);
         let agg_filter_expr = agg.clone_filter_exprs();
 
-        let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let input = agg.input.execute(partition, Arc::clone(context))?;
         let input_schema = input.schema();
 

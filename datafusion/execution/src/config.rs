@@ -456,6 +456,21 @@ impl SessionConfig {
         self.options.execution.batch_size.get()
     }
 
+    /// Get [`cpu_time_metrics`]
+    ///
+    /// [`cpu_time_metrics`]: datafusion_common::config::ExecutionOptions::cpu_time_metrics
+    pub fn cpu_time_metrics(&self) -> bool {
+        self.options.execution.cpu_time_metrics
+    }
+
+    /// Set [`cpu_time_metrics`]
+    ///
+    /// [`cpu_time_metrics`]: datafusion_common::config::ExecutionOptions::cpu_time_metrics
+    pub fn with_cpu_time_metrics(mut self, enabled: bool) -> Self {
+        self.options_mut().execution.cpu_time_metrics = enabled;
+        self
+    }
+
     /// Set [`coalesce_batches`]
     ///
     /// [`coalesce_batches`]: datafusion_common::config::ExecutionOptions::coalesce_batches

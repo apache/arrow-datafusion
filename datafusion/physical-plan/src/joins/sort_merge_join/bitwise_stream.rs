@@ -342,6 +342,7 @@ impl BitwiseSortMergeJoinStream {
         batch_size: usize,
         partition: usize,
         metrics: &ExecutionPlanMetricsSet,
+        cpu_time: bool,
         reservation: MemoryReservation,
         spill_manager: SpillManager,
         runtime_env: Arc<datafusion_execution::runtime_env::RuntimeEnv>,
@@ -367,7 +368,8 @@ impl BitwiseSortMergeJoinStream {
         let input_batches =
             MetricBuilder::new(metrics).counter("input_batches", partition);
         let input_rows = MetricBuilder::new(metrics).counter("input_rows", partition);
-        let baseline_metrics = BaselineMetrics::new(metrics, partition);
+        let baseline_metrics =
+            BaselineMetrics::new(metrics, partition).with_cpu_time(cpu_time);
         let peak_mem_used =
             MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition);
 

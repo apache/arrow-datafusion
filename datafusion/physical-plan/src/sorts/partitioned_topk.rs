@@ -524,6 +524,7 @@ impl ExecutionPlan for PartitionedTopKExec {
         let batch_size = context.session_config().batch_size();
         let runtime = Arc::clone(&context.runtime_env());
         let metrics_set = self.metrics_set.clone();
+        let cpu_time = context.session_config().cpu_time_metrics();
         let output_schema = self.schema();
         let ranked_schema = self
             .ranking_field
@@ -543,6 +544,7 @@ impl ExecutionPlan for PartitionedTopKExec {
                 batch_size,
                 runtime,
                 metrics_set,
+                cpu_time,
                 ranked_schema,
             )
             .await
@@ -601,6 +603,7 @@ async fn do_partitioned_topk(
     batch_size: usize,
     runtime: Arc<RuntimeEnv>,
     metrics_set: ExecutionPlanMetricsSet,
+    cpu_time: bool,
     ranked_schema: Option<SchemaRef>,
 ) -> Result<SendableRecordBatchStream> {
     match fn_kind {
@@ -616,7 +619,8 @@ async fn do_partitioned_topk(
                 &runtime,
                 &metrics_set,
                 ranked_schema,
-            )?;
+            )?
+            .with_cpu_time(cpu_time);
             while let Some(batch) = input.next().await {
                 state.insert_batch(&batch?)?;
             }
@@ -635,7 +639,8 @@ async fn do_partitioned_topk(
                 &runtime,
                 &metrics_set,
                 ranked_schema,
-            )?;
+            )?
+            .with_cpu_time(cpu_time);
             while let Some(batch) = input.next().await {
                 state.insert_batch(&batch?)?;
             }
@@ -654,7 +659,8 @@ async fn do_partitioned_topk(
                 &runtime,
                 &metrics_set,
                 ranked_schema,
-            )?;
+            )?
+            .with_cpu_time(cpu_time);
             while let Some(batch) = input.next().await {
                 state.insert_batch(&batch?)?;
             }

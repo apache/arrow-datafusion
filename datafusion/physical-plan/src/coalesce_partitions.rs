@@ -189,6 +189,7 @@ impl ExecutionPlan for CoalescePartitionsExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         // CoalescePartitionsExec produces a single partition
         assert_eq_or_internal_err!(
             partition,
@@ -206,7 +207,8 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 // (wrap with ObservedStream only if fetch is present so we don't add overhead otherwise)
                 let child_stream = self.input.execute(0, context)?;
                 if self.fetch.is_some() {
-                    let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+                    let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+                        .with_cpu_time(cpu_time);
                     return Ok(Box::pin(ObservedStream::new(
                         child_stream,
                         baseline_metrics,
@@ -216,7 +218,8 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 Ok(child_stream)
             }
             _ => {
-                let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+                let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+                    .with_cpu_time(cpu_time);
 
                 // wasm has no tokio reactor, so avoid `JoinSet::spawn`; poll
                 // input partitions cooperatively via `select_all` instead.

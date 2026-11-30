@@ -766,7 +766,8 @@ impl ExecutionPlan for FilterExec {
             context.session_id(),
             context.task_id()
         );
-        let metrics = FilterExecMetrics::new(&self.metrics, partition);
+        let metrics = FilterExecMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         Ok(Box::pin(FilterExecStream {
             schema: self.schema(),
             predicate: Arc::clone(&self.predicate),
@@ -1949,6 +1950,13 @@ struct FilterExecMetrics {
 }
 
 impl FilterExecMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline_metrics = self.baseline_metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             baseline_metrics: BaselineMetrics::new(metrics, partition),

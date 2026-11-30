@@ -1155,6 +1155,16 @@ config_namespace! {
         ///
         /// Disabled by default, set to a number greater than 0 for enabling it.
         pub hash_join_buffering_capacity: usize, default = 0
+
+        /// When set to true, the `elapsed_compute` metric of operators records the CPU
+        /// time of the thread running them instead of wall-clock time, so it leaves
+        /// out the time a thread waits to be scheduled. This makes it a more accurate
+        /// measure of work on hosts with more busy threads than cores.
+        ///
+        /// Reading a thread's CPU clock is a system call, which costs more than
+        /// reading the monotonic clock, so this is disabled by default. Only supported
+        /// on Unix; other platforms keep recording wall-clock time.
+        pub cpu_time_metrics: bool, default = false
     }
 }
 

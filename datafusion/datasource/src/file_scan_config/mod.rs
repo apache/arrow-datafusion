@@ -763,6 +763,12 @@ impl DataSource for FileScanConfig {
         let source = source
             .with_memory_pool(context.memory_pool())
             .unwrap_or(source);
+        let cpu_time = context.session_config().cpu_time_metrics();
+        let source = if cpu_time {
+            source.with_cpu_time_metrics().unwrap_or(source)
+        } else {
+            source
+        };
 
         let morselizer = source.create_morselizer(object_store, self, partition)?;
 
@@ -779,6 +785,7 @@ impl DataSource for FileScanConfig {
             .with_shared_work_source(shared_work_source)
             .with_morselizer(morselizer)
             .with_metrics(source.metrics())
+            .with_cpu_time(cpu_time)
             .build()?;
         Ok(Box::pin(cooperative(stream)))
     }

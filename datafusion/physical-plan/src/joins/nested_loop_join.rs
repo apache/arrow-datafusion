@@ -676,7 +676,8 @@ impl ExecutionPlan for NestedLoopJoinExec {
                  consider using CoalescePartitionsExec or the EnforceDistribution rule"
         );
 
-        let metrics = NestedLoopJoinMetrics::new(&self.metrics, partition);
+        let metrics = NestedLoopJoinMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let batch_size = context.session_config().batch_size();
 
         // update column indices to reflect the projection
@@ -2213,6 +2214,15 @@ pub(crate) struct NestedLoopJoinMetrics {
 }
 
 impl NestedLoopJoinMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    ///
+    /// [`BaselineMetrics::with_cpu_time`]: crate::metrics::BaselineMetrics::with_cpu_time
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.join_metrics = self.join_metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             join_metrics: BuildProbeJoinMetrics::new(partition, metrics),

@@ -214,7 +214,8 @@ impl ExecutionPlan for AsyncFuncExec {
 
         // TODO: Track `elapsed_compute` in `BaselineMetrics`
         // Issue: <https://github.com/apache/datafusion/issues/19658>
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
 
         // now, for each record batch, evaluate the async expressions and add the columns to the result
         let async_exprs_captured = Arc::new(self.async_exprs.clone());

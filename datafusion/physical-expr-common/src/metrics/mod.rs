@@ -701,6 +701,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_baseline_metrics_with_cpu_time() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let baseline = BaselineMetrics::new(&metrics, 0);
+        assert!(!baseline.elapsed_compute().cpu_time());
+        let baseline = baseline.with_cpu_time(true);
+        assert!(baseline.elapsed_compute().cpu_time());
+        assert!(baseline.intermediate().elapsed_compute().cpu_time());
+        // The registered metric still reports the recorded time.
+        baseline
+            .elapsed_compute()
+            .add_duration(Duration::from_nanos(7));
+        assert_eq!(metrics.clone_inner().elapsed_compute(), Some(7));
+    }
+
+    #[test]
     fn test_display_no_labels_no_partition() {
         let count = Count::new();
         count.add(33);

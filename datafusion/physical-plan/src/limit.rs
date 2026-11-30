@@ -244,7 +244,8 @@ impl ExecutionPlan for GlobalLimitExec {
             "GlobalLimitExec requires a single input partition"
         );
 
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let stream = self.input.execute(0, context)?;
         Ok(Box::pin(LimitStream::new(
             stream,
@@ -524,7 +525,8 @@ impl ExecutionPlan for LocalLimitExec {
             context.session_id(),
             context.task_id()
         );
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let stream = self.input.execute(partition, context)?;
         Ok(Box::pin(LimitStream::new(
             stream,

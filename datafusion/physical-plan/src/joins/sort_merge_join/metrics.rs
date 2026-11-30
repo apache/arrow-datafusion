@@ -25,6 +25,13 @@ pub(super) struct SortMergeJoinMetrics {
 }
 
 impl SortMergeJoinMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline_metrics = self.baseline_metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     pub fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
         let join_time = MetricBuilder::new(metrics).subset_time("join_time", partition);
         let input_batches = MetricBuilder::new(metrics)

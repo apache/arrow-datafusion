@@ -478,7 +478,8 @@ impl ExecutionPlan for AsOfJoinExec {
             "AsOfJoinExec requires one right partition, found {right_partitions}"
         );
         let left_stream = self.left.execute(partition, Arc::clone(&context))?;
-        let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
+        let metrics = AsOfJoinMetrics::new(partition, &self.metrics)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let build_metrics = metrics.clone();
         let right_fut = self.right_fut.try_once(|| {
             let right_stream = self.right.execute(0, Arc::clone(&context))?;
@@ -944,6 +945,13 @@ struct AsOfJoinMetrics {
 }
 
 impl AsOfJoinMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline = self.baseline.with_cpu_time(cpu_time);
+        self
+    }
+
     fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
             baseline: BaselineMetrics::new(metrics, partition),

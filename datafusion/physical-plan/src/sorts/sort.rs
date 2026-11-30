@@ -85,6 +85,13 @@ struct ExternalSorterMetrics {
 }
 
 impl ExternalSorterMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline = self.baseline.with_cpu_time(cpu_time);
+        self
+    }
+
     fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             baseline: BaselineMetrics::new(metrics, partition),
@@ -338,8 +345,11 @@ impl ExternalSorter {
         spill_compression: SpillCompression,
         metrics: &ExecutionPlanMetricsSet,
         runtime: Arc<RuntimeEnv>,
+        // Configured via `datafusion.execution.cpu_time_metrics`.
+        cpu_time: bool,
     ) -> Result<Self> {
-        let metrics = ExternalSorterMetrics::new(metrics, partition_id);
+        let metrics =
+            ExternalSorterMetrics::new(metrics, partition_id).with_cpu_time(cpu_time);
         let reservation = MemoryConsumer::new(format!("ExternalSorter[{partition_id}]"))
             .with_can_spill(true)
             .register(&runtime.memory_pool);
@@ -1940,7 +1950,8 @@ impl ExecutionPlan for SortExec {
                 input,
                 0,
                 Some(*fetch),
-                BaselineMetrics::new(&self.metrics_set, partition),
+                BaselineMetrics::new(&self.metrics_set, partition)
+                    .with_cpu_time(context.session_config().cpu_time_metrics()),
             ))),
             (true, None) => Ok(input),
             // `TopK` requires `k > 0`. `LIMIT 0` is normally removed by the
@@ -1960,7 +1971,8 @@ impl ExecutionPlan for SortExec {
                     context.runtime_env(),
                     &self.metrics_set,
                     Arc::clone(&unwrap_or_internal_err!(filter)),
-                )?;
+                )?
+                .with_cpu_time(context.session_config().cpu_time_metrics());
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::once(async move {
@@ -1988,6 +2000,7 @@ impl ExecutionPlan for SortExec {
                     context.session_config().spill_compression(),
                     &self.metrics_set,
                     context.runtime_env(),
+                    context.session_config().cpu_time_metrics(),
                 )?
                 .with_partitions_reading_input(Arc::clone(
                     self.partitions_reading_input.get_or_init(|| {
@@ -2762,6 +2775,7 @@ mod tests {
             SpillCompression::Uncompressed,
             &ExecutionPlanMetricsSet::new(),
             Arc::new(RuntimeEnv::default()),
+            false,
         )?;
         let elapsed_compute = sorter.metrics.baseline.elapsed_compute();
         for spawned in [false, true] {
@@ -4689,6 +4703,7 @@ mod tests {
             SpillCompression::Uncompressed,
             &metrics,
             runtime,
+            false,
         )?;
         let batch = RecordBatch::try_new(
             schema,
@@ -4780,6 +4795,7 @@ mod tests {
             SpillCompression::Uncompressed,
             &metrics_set,
             Arc::clone(&runtime),
+            false,
         )?;
 
         // Insert enough data to force spilling.

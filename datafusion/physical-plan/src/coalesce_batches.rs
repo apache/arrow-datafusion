@@ -210,6 +210,7 @@ impl ExecutionPlan for CoalesceBatchesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         Ok(Box::pin(CoalesceBatchesStream {
             input: self.input.execute(partition, context)?,
             coalescer: LimitedBatchCoalescer::new(
@@ -217,7 +218,8 @@ impl ExecutionPlan for CoalesceBatchesExec {
                 self.target_batch_size,
                 self.fetch,
             ),
-            baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
+            baseline_metrics: BaselineMetrics::new(&self.metrics, partition)
+                .with_cpu_time(cpu_time),
             completed: false,
         }))
     }
