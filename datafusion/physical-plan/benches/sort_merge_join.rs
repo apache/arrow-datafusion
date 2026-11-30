@@ -42,7 +42,7 @@ fn build_sorted_batches(
 /// `SortMergeJoinExec` takes arbitrary children, so the buffered side is not
 /// guaranteed to arrive in `batch_size`-sized batches. Small `batch_size`
 /// values make a single key group span many buffered batches, which is what
-/// drives `materialize_right_columns` onto its multi-source `interleave` path.
+/// drives `buffered_rows` onto its multi-source `interleave` path.
 fn build_sorted_batches_with_size(
     num_rows: usize,
     key_mod: usize,
@@ -402,7 +402,7 @@ fn bench_smj(c: &mut Criterion) {
     // small buffered batches.
     //
     // Every other case here keeps a key group inside a single buffered batch,
-    // so `materialize_right_columns` takes its single-source `take` fast path
+    // so `buffered_rows` takes its single-source `take` fast path
     // and never reaches `interleave`. Shrinking the buffered batch size makes
     // a group span `group_rows / rows_per_batch` batches, which is what the
     // source-index mapping is actually paid for. Four streamed rows share each

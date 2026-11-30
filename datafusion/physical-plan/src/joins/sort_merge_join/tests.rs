@@ -5241,7 +5241,7 @@ async fn consume_stream_until_finish_barrier_reached(
     Ok((output_batched, after_finish_barrier_reached))
 }
 
-/// Exercises the multi-source interleave path in `materialize_right_columns`.
+/// Exercises the multi-source interleave path in `buffered_rows`.
 ///
 /// When the right (buffered) side is split into many small batches with unique
 /// keys, a single `freeze_streamed()` call references multiple `BufferedBatch`es.
@@ -5397,7 +5397,7 @@ async fn join_filtered_with_multiple_buffered_batches() -> Result<()> {
 /// pairs have accumulated -- which happens mid-scan when `batch_size` is not a
 /// multiple of the group size. So one `freeze_streamed()` can see chunks whose
 /// `buffered_batch_idx` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
-/// rather than a single ascending run. `materialize_right_columns` maps those
+/// rather than a single ascending run. `buffered_rows` maps those
 /// indices to `interleave` source slots, so it must not assume either.
 ///
 /// 6 one-row buffered batches x 2 streamed rows at `batch_size` 5 produces
@@ -5539,7 +5539,7 @@ async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
 
 /// A wrapped multi-source freeze that also carries a null buffered index.
 ///
-/// `materialize_right_columns` has two independent offsets in play on the
+/// `buffered_rows` has two independent offsets in play on the
 /// interleave path: `batch_idx - min_batch_idx` addresses the source table,
 /// and `+ source_offset` shifts past the null sentinel that occupies
 /// `interleave` slot 0. Only their combination is interesting, and the two
@@ -6250,6 +6250,8 @@ fn materializing_join_time_test_join(
         test_stream_resources(buffered.schema(), &metrics);
     let stream = MaterializingSortMergeJoinStream::try_new(
         out_schema,
+        (0..streamed.schema().fields().len()).collect(),
+        (0..buffered.schema().fields().len()).collect(),
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
         streamed,
@@ -7660,7 +7662,7 @@ async fn spill_read_back_memory_accounting() -> Result<()> {
 /// Verifies spill read-back memory tracking for the single-source path.
 ///
 /// When only ONE buffered batch exists for a key group and it's spilled,
-/// `fetch_right_columns_by_idxs` reads it back. A scoped `MemoryReservation`
+/// `buffered_rows` reads it back. A scoped `MemoryReservation`
 /// (via `new_empty()`) tracks the transient memory and releases it on drop.
 #[tokio::test]
 async fn spill_read_back_single_source() -> Result<()> {
@@ -8469,6 +8471,59 @@ fn early_filtering_inputs()
     (left, right)
 }
 
+/// A join with an embedded projection materializes only the columns that the
+/// projection keeps. It must return the same rows, in the same order, as the
+/// join without it followed by the projection, for every join type that
+/// materializes pairs, with and without a filter, and for projections that
+/// reorder the columns, repeat one, drop the filter's columns, or keep none.
+#[tokio::test]
+async fn join_with_projection_matches_projected_join() -> Result<()> {
+    let ((left_batches, left_schema), (right_batches, right_schema)) =
+        early_filtering_inputs();
+    let on = early_filtering_on(&left_schema, &right_schema)?;
+    let filters = [
+        None,
+        Some(interleaved_early_filter(&left_schema, &right_schema)),
+    ];
+    // Columns of the join schema `a1, b1, c1, a2, b2, c2`
+    let projections: [&[usize]; 4] = [&[5, 1], &[2, 2, 4], &[0, 3], &[]];
+    for join_type in [Inner, Left, Right, Full] {
+        for filter in &filters {
+            let join = SortMergeJoinExec::try_new(
+                build_table_from_batches(left_batches.clone()),
+                build_table_from_batches(right_batches.clone()),
+                on.clone(),
+                filter.clone(),
+                join_type,
+                vec![SortOptions::default()],
+                NullEquality::NullEqualsNothing,
+            )?;
+            for batch_size in [7, 8192] {
+                let task_ctx = Arc::new(TaskContext::default().with_session_config(
+                    SessionConfig::new().with_batch_size(batch_size),
+                ));
+                let unprojected =
+                    common::collect(join.execute(0, Arc::clone(&task_ctx))?).await?;
+                let unprojected =
+                    arrow::compute::concat_batches(&join.schema(), &unprojected)?;
+                for projection in projections {
+                    let projected = join.with_projection(Some(projection.to_vec()))?;
+                    let output =
+                        common::collect(projected.execute(0, Arc::clone(&task_ctx))?)
+                            .await?;
+                    assert_eq!(
+                        arrow::compute::concat_batches(&projected.schema(), &output)?,
+                        unprojected.project(projection)?,
+                        "{join_type} join, filter {filter:?}, projection {projection:?}, \
+                         batch_size {batch_size}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A filter whose intermediate columns are the named columns of the two inputs,
 /// in order. Each name belongs to one of the schemas.
 fn early_filter(
@@ -8528,7 +8583,7 @@ fn interleaved_early_filter(left_schema: &Schema, right_schema: &Schema) -> Join
 /// in the order `b2, b1, c2, c1, a2, a1`. The join keys are always equal, so it
 /// rejects only the few pairs with a NULL or equal `c` and keeps most pairs. It
 /// reads all six output columns, so the join materializes whole batches and
-/// filters them (see `filter_first_pays`).
+/// filters them (see `filter_first`).
 fn high_pass_early_filter(left_schema: &Schema, right_schema: &Schema) -> JoinFilter {
     let expression = Arc::new(BinaryExpr::new(
         Arc::new(BinaryExpr::new(
