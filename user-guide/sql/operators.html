@@ -914,6 +914,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <li><p><a class="reference internal" href="#op-str-cat">|| (string concatenation)</a></p></li>
 <li><p><a class="reference internal" href="#op-arr-contains">&#64;&gt; (array contains)</a></p></li>
 <li><p><a class="reference internal" href="#op-arr-contained-by">&lt;&#64; (array is contained by)</a></p></li>
+<li><p><a class="reference internal" href="#op-arr-overlap">&amp;&amp; (array overlap)</a></p></li>
 <li><p><a class="reference internal" href="#op-at-time-zone">AT TIME ZONE</a></p></li>
 <li><p><a class="reference internal" href="#op-like-any">LIKE ANY (like any of a list of patterns)</a></p></li>
 <li><p><a class="reference internal" href="#op-ilike-any">ILIKE ANY (case-insensitive like any of a list of patterns)</a></p></li>
@@ -951,6 +952,19 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <span class="o">+</span><span class="c1">-------------------------------------------------------------------------+</span>
 <span class="o">|</span><span class="w"> </span><span class="k">true</span><span class="w">                                                                    </span><span class="o">|</span>
 <span class="o">+</span><span class="c1">-------------------------------------------------------------------------+</span>
+</pre></div>
+</div>
+</section>
+<section id="op-arr-overlap">
+<span id="id29"></span><h3><code class="docutils literal notranslate"><span class="pre">&amp;&amp;</span></code><a class="headerlink" href="#op-arr-overlap" title="Link to this heading">#</a></h3>
+<p>Array Overlap: true if the arrays have at least one element in common. Equivalent to
+<a class="reference internal" href="scalar_functions.html#array-has-any"><span class="std std-ref"><code class="docutils literal notranslate"><span class="pre">array_has_any</span></code></span></a>.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="o">&gt;</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="mi">2</span><span class="p">]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="p">[</span><span class="mi">2</span><span class="p">,</span><span class="mi">3</span><span class="p">];</span>
+<span class="o">+</span><span class="c1">----------------------------------------------------------------------------+</span>
+<span class="o">|</span><span class="w"> </span><span class="n">array_has_any</span><span class="p">(</span><span class="n">make_array</span><span class="p">(</span><span class="n">Int64</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span><span class="n">Int64</span><span class="p">(</span><span class="mi">2</span><span class="p">)),</span><span class="n">make_array</span><span class="p">(</span><span class="n">Int64</span><span class="p">(</span><span class="mi">2</span><span class="p">),</span><span class="n">Int64</span><span class="p">(</span><span class="mi">3</span><span class="p">)))</span><span class="w"> </span><span class="o">|</span>
+<span class="o">+</span><span class="c1">----------------------------------------------------------------------------+</span>
+<span class="o">|</span><span class="w"> </span><span class="k">true</span><span class="w">                                                                       </span><span class="o">|</span>
+<span class="o">+</span><span class="c1">----------------------------------------------------------------------------+</span>
 </pre></div>
 </div>
 </section>
@@ -1239,6 +1253,7 @@ bar
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-str-cat"><code class="docutils literal notranslate"><span class="pre">||</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-arr-contains"><code class="docutils literal notranslate"><span class="pre">@&gt;</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-arr-contained-by"><code class="docutils literal notranslate"><span class="pre">&lt;@</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-arr-overlap"><code class="docutils literal notranslate"><span class="pre">&amp;&amp;</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-at-time-zone"><code class="docutils literal notranslate"><span class="pre">AT</span> <span class="pre">TIME</span> <span class="pre">ZONE</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-like-any"><code class="docutils literal notranslate"><span class="pre">LIKE</span> <span class="pre">ANY</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-ilike-any"><code class="docutils literal notranslate"><span class="pre">ILIKE</span> <span class="pre">ANY</span></code></a></li>
