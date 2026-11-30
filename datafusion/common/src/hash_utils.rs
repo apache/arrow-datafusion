@@ -669,9 +669,10 @@ fn dispatch_dictionary_scatter<K: ArrowDictionaryKeyType>(
     hashes_buffer: &mut [u64],
     multi_col: bool,
 ) {
-    assert!(
-        hashes_buffer.len() <= array.len(),
-        "dictionary scatter requires at least one key per hash slot"
+    assert_eq!(
+        hashes_buffer.len(),
+        array.len(),
+        "hashes_buffer and array should be of equal length"
     );
     let (has_null_keys, has_null_values) = dictionary_nulls(array);
 
@@ -734,9 +735,9 @@ pub fn scatter_dictionary_hashes<K: ArrowDictionaryKeyType>(
     hashes_buffer: &mut [u64],
     multi_col: bool,
 ) -> Result<()> {
-    if hashes_buffer.len() > array.len() {
+    if hashes_buffer.len() != array.len() {
         return _internal_err!(
-            "Expected at most {} output hashes, got {}",
+            "Expected {} output hashes, got {}",
             array.len(),
             hashes_buffer.len()
         );
@@ -2040,16 +2041,6 @@ mod tests {
                         .unwrap();
                     assert_eq!(actual, expected, "single, offset {offset}, len {len}");
 
-                    // A shorter buffer hashes only its prefix
-                    let mut short = vec![0; len / 2];
-                    create_hashes([&dict as &dyn Array], &random_state, &mut short)
-                        .unwrap();
-                    assert_eq!(
-                        short,
-                        expected[..len / 2],
-                        "short, offset {offset}, len {len}"
-                    );
-
                     let mut expected = vec![0; len];
                     create_hashes(
                         [&prefix as &dyn Array, &strings],
@@ -2088,56 +2079,6 @@ mod tests {
         create_hashes([&prefix as &dyn Array, &dict], &random_state, &mut actual)
             .unwrap();
         assert_eq!(actual, expected);
-    }
-
-    #[test]
-    // Tests actual values of hashes, which are different if forcing collisions
-    #[cfg(not(feature = "force_hash_collisions"))]
-    fn create_hashes_for_dict_short_buffer_before_all_valid_word() {
-        // The validity word at row 64 is all valid and starts past the end of
-        // the shorter buffers, and the last row is null
-        let rows = 200;
-        let keys = Int32Array::from_iter((0..rows).map(|row| (row != 199).then_some(0)));
-        let dict = DictionaryArray::try_new(
-            keys,
-            Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
-        )
-        .unwrap();
-        let strings = (0..rows)
-            .map(|row| (row != 199).then_some("alpha"))
-            .collect::<StringArray>();
-        let prefix = Int32Array::from_iter_values(0..rows);
-        let random_state = RandomState::with_seed(0);
-
-        // The equivalent `StringArray` only hashes into a full-length buffer
-        let mut expected_single = vec![0; rows as usize];
-        create_hashes(
-            [&strings as &dyn Array],
-            &random_state,
-            &mut expected_single,
-        )
-        .unwrap();
-        let mut expected_multiple = vec![0; rows as usize];
-        create_hashes(
-            [&prefix as &dyn Array, &strings],
-            &random_state,
-            &mut expected_multiple,
-        )
-        .unwrap();
-
-        // A shorter buffer hashes only its prefix. Only a single column can have
-        // one: any other column must be as long as the buffer
-        for len in [0, 1, 10, 63, 64, 65, 100, 128, 129, 199, 200] {
-            let mut actual = vec![0; len];
-            create_hashes([&dict as &dyn Array], &random_state, &mut actual).unwrap();
-            assert_eq!(actual, expected_single[..len], "buffer len {len}");
-        }
-
-        // The same dictionary as a later column of a full-length buffer
-        let mut actual = vec![0; rows as usize];
-        create_hashes([&prefix as &dyn Array, &dict], &random_state, &mut actual)
-            .unwrap();
-        assert_eq!(actual, expected_multiple);
     }
 
     #[test]
@@ -2724,19 +2665,22 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "force_hash_collisions"))]
-    fn scatter_dictionary_hashes_rejects_oversized_buffer() {
+    fn scatter_dictionary_hashes_rejects_mismatched_buffer() {
         let dictionary = DictionaryArray::<Int32Type>::try_new(
             Int32Array::from(vec![0, 1]),
             Arc::new(StringArray::from(vec!["a", "b"])),
         )
         .unwrap();
-        let error = scatter_dictionary_hashes(&dictionary, &[1, 2], &mut [0; 3], false)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Expected at most 2 output hashes, got 3")
-        );
+        for len in [1, 3] {
+            let error =
+                scatter_dictionary_hashes(&dictionary, &[1, 2], &mut vec![0; len], false)
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Expected 2 output hashes, got {len}"))
+            );
+        }
     }
 
     #[cfg(not(feature = "force_hash_collisions"))]
@@ -2766,10 +2710,6 @@ mod tests {
         let mut actual = vec![0; LEN];
         create_hashes([&dictionary], &random_state, &mut actual).unwrap();
         assert_eq!(actual, expected);
-
-        let mut short = vec![0; LEN - 1];
-        create_hashes([&dictionary], &random_state, &mut short).unwrap();
-        assert_eq!(short, expected[..LEN - 1]);
 
         with_hashes([&dictionary], &random_state, |hashes| {
             assert_eq!(hashes, expected);
