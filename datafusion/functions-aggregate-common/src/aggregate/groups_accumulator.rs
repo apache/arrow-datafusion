@@ -20,6 +20,7 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
+use datafusion_common::utils::{compact_view_buffers, has_view_types};
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
@@ -561,7 +562,7 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
             })
             .collect::<Result<_>>()?;
 
-        let result = ScalarValue::iter_to_array(results);
+        let result = scalars_to_array(results);
 
         self.adjust_allocation(vec_size_pre, self.states.allocated_size());
         self.free_scratch_if_empty();
@@ -590,7 +591,7 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
             self.adjust_allocation(size_pre, size_post);
             results.push(result);
         }
-        ScalarValue::iter_to_array(results)
+        scalars_to_array(results)
     }
 
     fn supports_evaluate_preserving(&self) -> bool {
@@ -620,7 +621,7 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
         // create an array for each intermediate column
         let arrays = results
             .into_iter()
-            .map(ScalarValue::iter_to_array)
+            .map(scalars_to_array)
             .collect::<Result<Vec<_>>>()?;
 
         // double check each array has the same length (aka the
@@ -742,10 +743,28 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
 
         let arrays = results
             .into_iter()
-            .map(ScalarValue::iter_to_array)
+            .map(scalars_to_array)
             .collect::<Result<Vec<_>>>()?;
 
         Ok(arrays)
+    }
+}
+
+/// Builds an array from one scalar per group.
+///
+/// [`ScalarValue::iter_to_array`] concatenates nested values, and the result
+/// keeps the data buffers of every value. For a nested type that contains a
+/// view type, that is at least one data buffer per group, and every row or
+/// slice taken from the array carries all of them. A later stage that handles
+/// the array one group at a time then does work quadratic in the number of
+/// groups. Compacting the array leaves one set of data buffers.
+fn scalars_to_array(scalars: Vec<ScalarValue>) -> Result<ArrayRef> {
+    let array = ScalarValue::iter_to_array(scalars)?;
+    let data_type = array.data_type();
+    if data_type.is_nested() && has_view_types(data_type) {
+        Ok(compact_view_buffers(array))
+    } else {
+        Ok(array)
     }
 }
 
@@ -814,8 +833,8 @@ mod tests {
 
     use super::*;
     use crate::min_max::MaxAccumulator;
-    use arrow::array::{AsArray, BooleanArray, Int64Array};
-    use arrow::datatypes::{DataType, Int64Type};
+    use arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, StructArray};
+    use arrow::datatypes::{DataType, Field, Fields, Int64Type};
 
     #[derive(Debug)]
     struct CountingMetric(Arc<AtomicUsize>);
@@ -1372,6 +1391,98 @@ mod tests {
         );
         assert!(accumulator.supports_evaluate_preserving());
         assert!(!accumulator.supports_state_preserving());
+        Ok(())
+    }
+
+    /// Keeps the last row it sees, as `first_value` and `nth_value` do.
+    #[derive(Debug)]
+    struct LastRowAccumulator {
+        value: ScalarValue,
+    }
+
+    impl Accumulator for LastRowAccumulator {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            if let Some(last) = values[0].len().checked_sub(1) {
+                self.value = ScalarValue::try_from_array(&values[0], last)?;
+                self.value.compact();
+            }
+            Ok(())
+        }
+
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            Ok(self.value.clone())
+        }
+
+        fn size(&self) -> usize {
+            size_of_val(self)
+        }
+
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            Ok(vec![self.value.clone()])
+        }
+
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            self.update_batch(states)
+        }
+    }
+
+    /// Returns the number of data buffers of the `Utf8View` column of a
+    /// one-column struct array.
+    fn view_data_buffers(array: &ArrayRef) -> usize {
+        array
+            .as_struct()
+            .column(0)
+            .as_string_view()
+            .data_buffers()
+            .len()
+    }
+
+    #[test]
+    fn adapter_compacts_nested_view_buffers() -> Result<()> {
+        const NUM_GROUPS: usize = 50;
+        // Longer than 12 bytes, so each value is stored in a data buffer.
+        let strings = (0..NUM_GROUPS)
+            .map(|i| format!("a string over 12 bytes {i}"))
+            .collect::<Vec<_>>();
+        let field = Arc::new(Field::new("c0", DataType::Utf8View, true));
+        let values: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![Arc::clone(&field)]),
+            vec![Arc::new(StringViewArray::from_iter_values(&strings))],
+            None,
+        ));
+        let data_type = values.data_type().clone();
+        let group_indices = (0..NUM_GROUPS).collect::<Vec<_>>();
+
+        let new_adapter = || -> Result<GroupsAccumulatorAdapter> {
+            let data_type = data_type.clone();
+            let mut adapter = GroupsAccumulatorAdapter::new(move || {
+                Ok(Box::new(LastRowAccumulator {
+                    value: ScalarValue::try_from(&data_type)?,
+                }) as Box<dyn Accumulator>)
+            });
+            adapter.update_batch(
+                std::slice::from_ref(&values),
+                &group_indices,
+                None,
+                NUM_GROUPS,
+            )?;
+            Ok(adapter)
+        };
+
+        let state = new_adapter()?.state(EmitTo::All)?.swap_remove(0);
+        let evaluated = new_adapter()?.evaluate(EmitTo::All)?;
+        let preserved =
+            new_adapter()?.evaluate_preserving(GroupSelection::all(NUM_GROUPS))?;
+        let converted = new_adapter()?
+            .convert_to_state(std::slice::from_ref(&values), None)?
+            .swap_remove(0);
+
+        for array in [state, evaluated, preserved, converted] {
+            assert_eq!(&array, &values);
+            // Each group's value owns its data buffer. Without compaction
+            // the array would keep all `NUM_GROUPS` of them.
+            assert_eq!(view_data_buffers(&array), 1);
+        }
         Ok(())
     }
 }
