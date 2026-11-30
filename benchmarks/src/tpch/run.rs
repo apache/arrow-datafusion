@@ -126,13 +126,14 @@ impl RunOpt {
         scale_factor: f64,
         ctx: &SessionContext,
     ) -> Result<Vec<QueryResult>> {
+        // Before the setup, so that a setup error reports `failed` in lockstep mode.
+        let mut sampler = self.common.sampler();
         let mut millis = vec![];
         // run benchmark
         let mut query_results = vec![];
 
         let sql = &get_query_sql_for_scale_factor(query_id, scale_factor)?;
 
-        let mut sampler = self.common.sampler();
         while let Some(i) = sampler.next_iteration() {
             let start = Instant::now();
 

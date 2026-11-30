@@ -156,7 +156,9 @@ impl Drop for Sampler {
             && !self.stopped
             && let Ok(mut lockstep) = lockstep.lock()
         {
-            lockstep.send("failed");
+            // A panic in `drop` while unwinding aborts the process, so ignore
+            // an orchestrator that already exited.
+            let _ = lockstep.try_send("failed");
         }
     }
 }
@@ -173,9 +175,10 @@ impl Drop for Sampler {
 /// | process → orchestrator | `failed`       | The query failed. The process moved on. |
 ///
 /// A process sends `failed` in place of `elapsed` or `ready` when the query
-/// returns an error. After `stop` or `failed`, the next `ready` belongs to the next query. Both processes
-/// must run the same queries in the same order. The process blocks while it
-/// waits for `run`, so the other process has the machine to itself.
+/// returns an error. A query can fail before its first `ready`. After `stop` or
+/// `failed`, the next line belongs to the next query. Both processes must run
+/// the same queries in the same order. The process blocks while it waits for
+/// `run`, so the other process has the machine to itself.
 #[derive(Debug)]
 pub struct Lockstep {
     from_orchestrator: BufReader<File>,
@@ -219,9 +222,13 @@ impl Lockstep {
     }
 
     fn send(&mut self, line: &str) {
-        writeln!(self.to_orchestrator, "{line}")
-            .and_then(|()| self.to_orchestrator.flush())
+        self.try_send(line)
             .expect("failed to write to orchestrator");
+    }
+
+    fn try_send(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self.to_orchestrator, "{line}")?;
+        self.to_orchestrator.flush()
     }
 }
 

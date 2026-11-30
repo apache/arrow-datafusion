@@ -38,6 +38,7 @@ Example:
 """
 
 import argparse
+import contextlib
 import errno
 import math
 import os
@@ -95,40 +96,48 @@ class Side:
         self.reader = None
 
     def open(self):
-        # A blocking open of a FIFO waits for the other end forever, even
-        # when the process exits first (for example a `dfbench` that rejects
-        # `--lockstep-in`). So poll a non-blocking open, and give up once the
-        # process has exited. The process opens its output right after its
-        # input, so the blocking open of the reader afterwards returns.
+        # A blocking open of a FIFO waits forever if the process exits
+        # first (for example a `dfbench` that rejects `--lockstep-in`). So
+        # open both without blocking, and poll for the first byte.
+        reader = os.open(self.from_proc_path, os.O_RDONLY | os.O_NONBLOCK)
+        self.reader = os.fdopen(reader, "r")
         while True:
+            # Read the exit status before the FIFOs: a process can write
+            # its last line between the two checks.
+            exit_code = self.proc.poll()
+            if self.writer is None:
+                try:
+                    fd = os.open(self.to_proc_path, os.O_WRONLY | os.O_NONBLOCK)
+                    os.set_blocking(fd, True)
+                    self.writer = os.fdopen(fd, "w", buffering=1)
+                except OSError as e:
+                    if e.errno != errno.ENXIO:
+                        raise
             try:
-                fd = os.open(self.to_proc_path, os.O_WRONLY | os.O_NONBLOCK)
+                self.first = os.read(reader, 1).decode()
+            except BlockingIOError:
+                self.first = ""
+            if self.first and self.writer:
                 break
-            except OSError as e:
-                if e.errno != errno.ENXIO:
-                    raise
-            if self.proc.poll() is not None:
+            if exit_code is not None:
                 raise RuntimeError(
-                    f"{self.name}: exited with code {self.proc.returncode} "
-                    "before it opened the lockstep FIFOs"
+                    f"{self.name}: exited with code {exit_code} "
+                    "before it started a query"
                 )
-            time.sleep(0.05)
-        os.set_blocking(fd, True)
-        self.writer = os.fdopen(fd, "w", buffering=1)
-        self.reader = open(self.from_proc_path, "r")
+            time.sleep(0.01)
+        os.set_blocking(reader, True)
 
     def read_line(self):
-        line = self.reader.readline()
+        line = self.first + self.reader.readline()
+        self.first = ""
         return line.strip() if line else None
 
-    def wait_ready(self):
-        """Returns True at `ready`, False when the process has finished."""
+    def start_query(self):
+        """Returns `ready`, `failed`, or None when the process has finished."""
         line = self.read_line()
-        if line is None:
-            return False
-        if line != "ready":
+        if line not in ("ready", "failed", None):
             raise RuntimeError(f"{self.name}: expected 'ready', got {line!r}")
-        return True
+        return line
 
     def run_one(self):
         """Returns the elapsed seconds, or None when the query failed."""
@@ -161,29 +170,40 @@ def should_stop(args, pairs, spent, ratios):
     return width is not None and width <= args.target_precision
 
 
-def run_query(args, a, b, query):
+def run_query(args, a, b, query, states):
     times = {a.name: [], b.name: []}
     ratios = []
     spent = 0.0
     pairs = 0
-    failed = None
-    while failed is None and not should_stop(args, pairs, spent, ratios):
+    active = [side for side in (a, b) if states[side.name] == "ready"]
+    while len(active) == 2 and not should_stop(args, pairs, spent, ratios):
         order = (a, b) if pairs % 2 == 0 else (b, a)
         for side in order:
             elapsed = side.run_one()
             if elapsed is None:
-                failed = side
+                active.remove(side)
                 break
             times[side.name].append(elapsed)
             spent += elapsed
         else:
             ratios.append(times[b.name][-1] / times[a.name][-1])
             pairs += 1
-    for side in (a, b):
-        if side is not failed:
-            side.stop()
-    if failed is not None:
-        print(f"[interleave] query {query}: failed on {failed.name}", file=sys.stderr)
+    if len(active) < 2:
+        # A query with zero iterations looks like a success in the results
+        # file, so the remaining side runs at least one.
+        for side in list(active):
+            if not times[side.name]:
+                elapsed = side.run_one()
+                if elapsed is None:
+                    active.remove(side)
+    for side in active:
+        side.stop()
+    if len(active) < 2:
+        failed = [side.name for side in (a, b) if side not in active]
+        print(
+            f"[interleave] query {query}: failed on {' and '.join(failed)}",
+            file=sys.stderr,
+        )
         return
     width = median_ci_rel_half_width(ratios)
     width_text = "n/a" if width is None else f"±{width * 100:.1f}%"
@@ -220,15 +240,15 @@ def main():
             b.open()
             query = 0
             while True:
-                a_ready, b_ready = a.wait_ready(), b.wait_ready()
-                if not a_ready and not b_ready:
+                states = {side.name: side.start_query() for side in (a, b)}
+                if states[a.name] is None and states[b.name] is None:
                     break
-                if a_ready != b_ready:
+                if None in states.values():
                     raise RuntimeError(
                         "the two commands ran a different number of queries"
                     )
                 query += 1
-                run_query(args, a, b, query)
+                run_query(args, a, b, query, states)
         except BaseException:
             for side in (a, b):
                 side.proc.kill()
@@ -236,7 +256,8 @@ def main():
         finally:
             for side in (a, b):
                 if side.writer:
-                    side.writer.close()
+                    with contextlib.suppress(BrokenPipeError):
+                        side.writer.close()
             codes = [a.proc.wait(), b.proc.wait()]
     if any(codes):
         sys.exit(f"benchmark exit codes: baseline={codes[0]} branch={codes[1]}")
