@@ -1308,12 +1308,17 @@ async fn roundtrip_left_join_with_same_side_equality() -> Result<()> {
                ORDER BY l.a";
 
     let plans = [
-        ctx.sql(sql).await?.into_unoptimized_plan(),
-        ctx.sql(sql).await?.into_optimized_plan()?,
+        ("unoptimized", ctx.sql(sql).await?.into_unoptimized_plan()),
+        ("optimized", ctx.sql(sql).await?.into_optimized_plan()?),
     ];
-    for plan in plans {
-        let roundtripped = substrait_roundtrip(&plan, &ctx).await?;
-        let results = DataFrame::new(ctx.state(), roundtripped).collect().await?;
+    for (label, plan) in plans {
+        let roundtripped = substrait_roundtrip(&plan, &ctx)
+            .await
+            .map_err(|e| e.context(format!("Round-tripping the {label} plan")))?;
+        let results = DataFrame::new(ctx.state(), roundtripped)
+            .collect()
+            .await
+            .map_err(|e| e.context(format!("Collecting results for the {label} plan")))?;
 
         datafusion::assert_batches_sorted_eq!(
             [

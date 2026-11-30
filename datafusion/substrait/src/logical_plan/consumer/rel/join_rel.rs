@@ -303,6 +303,16 @@ mod tests {
     }
 
     #[test]
+    fn split_same_side_equality_preserves_indistinct_key() {
+        let expr = col("a").eq(col("a_l")).and(indistinct(col("a"), col("b")));
+        let (keys, null_eq, filter) = split(expr);
+
+        assert_eq!(fmt_keys(&keys), "a = b");
+        assert_eq!(null_eq, NullEquality::NullEqualsNull);
+        assert_eq!(filter.unwrap().to_string(), "a = a_l");
+    }
+
+    #[test]
     fn split_reversed_cross_input_equality_to_key() {
         let expr = col("b").eq(col("a"));
         let (keys, null_eq, filter) = split(expr);
