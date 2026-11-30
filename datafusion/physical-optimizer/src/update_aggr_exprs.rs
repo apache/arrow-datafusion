@@ -181,8 +181,6 @@ fn try_convert_aggregate_if_better(
                         .collect::<Vec<_>>(),
                 ))? {
 
-                
-
                     // Use reversed ordering only if the aggregate supports reversal.
                     // Otherwise, fall back to sorting within the aggregate.
                     match aggr_expr.reverse_expr() {
