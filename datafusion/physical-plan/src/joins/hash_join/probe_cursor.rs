@@ -98,7 +98,7 @@ impl GroupCursor {
             });
         }
 
-        // Case 1: All probe rows have unique mathch
+        // Case 1: All probe rows have unique match
         let singletons = match &self.matches {
             LookupResult::U32(matches) if !matches.has_groups() => {
                 buffers.clear_for(matches.len());
