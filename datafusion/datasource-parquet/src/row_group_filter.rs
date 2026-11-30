@@ -9,7 +9,9 @@ use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_order};
 use crate::pruning::build_inverted_predicate;
-use crate::struct_field_statistics::struct_field_leaf;
+use crate::statistics_resolver::{
+    ExprStatisticsKind, ParquetLeafStatistics, bound_statistics,
+};
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
 use arrow::datatypes::{Field, Schema};
@@ -599,8 +601,7 @@ impl<'a> RowGroupPruningStatistics<'a> {
     }
 }
 
-/// Statistics of one Parquet leaf column, for each container.
-impl RowGroupPruningStatistics<'_> {
+impl ParquetLeafStatistics for RowGroupPruningStatistics<'_> {
     fn leaf_mins(&self, leaf: usize, field: &Field) -> Option<ArrayRef> {
         if has_untrusted_min_max_order(self.parquet_schema, self.column_orders, leaf) {
             return None;
@@ -633,22 +634,23 @@ impl RowGroupPruningStatistics<'_> {
                 .ok()?;
         Some(Arc::new(counts))
     }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        PruningStatistics::row_counts(self)
+    }
 }
 
 impl PruningStatistics for RowGroupPruningStatistics<'_> {
     fn min_values_for_expr(&self, expr: &StatsExpr) -> Option<ArrayRef> {
-        let bound = struct_field_leaf(expr)?;
-        self.leaf_mins(bound.leaf, &bound.field)
+        bound_statistics(expr)?.statistics(ExprStatisticsKind::Min, self)
     }
 
     fn max_values_for_expr(&self, expr: &StatsExpr) -> Option<ArrayRef> {
-        let bound = struct_field_leaf(expr)?;
-        self.leaf_maxes(bound.leaf, &bound.field)
+        bound_statistics(expr)?.statistics(ExprStatisticsKind::Max, self)
     }
 
     fn null_counts_for_expr(&self, expr: &StatsExpr) -> Option<ArrayRef> {
-        let bound = struct_field_leaf(expr)?;
-        self.leaf_null_counts(bound.leaf, &bound.field)
+        bound_statistics(expr)?.statistics(ExprStatisticsKind::NullCount, self)
     }
 
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {

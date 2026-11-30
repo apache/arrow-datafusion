@@ -4,7 +4,9 @@
 
 //! Contains code to filter entire pages
 
-use crate::struct_field_statistics::{StructFieldMatcher, struct_field_leaf};
+use crate::statistics_resolver::{
+    ExprStatisticsKind, FileStatisticsResolvers, ParquetLeafStatistics, bound_statistics,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -150,16 +152,16 @@ impl PagePruningAccessPlanFilter {
         schema: &SchemaRef,
         max_in_list_size: usize,
     ) -> Self {
-        Self::new_with_stats_matcher(expr, schema, max_in_list_size, None)
+        Self::new_with_statistics_resolvers(expr, schema, max_in_list_size, None)
     }
 
     /// Create a page filter that also prunes on the expressions that
-    /// `stats_matcher` binds to struct field leaves.
-    pub(crate) fn new_with_stats_matcher(
+    /// `statistics_resolvers` provide statistics for.
+    pub(crate) fn new_with_statistics_resolvers(
         expr: &Arc<dyn PhysicalExpr>,
         schema: &SchemaRef,
         max_in_list_size: usize,
-        stats_matcher: Option<&Arc<StructFieldMatcher>>,
+        statistics_resolvers: Option<&Arc<FileStatisticsResolvers>>,
     ) -> Self {
         let mut predicates = vec![];
         let mut all_predicates_supported = true;
@@ -170,7 +172,9 @@ impl PagePruningAccessPlanFilter {
             let builder = PruningPredicateBuilder::new()
                 .with_file_schema(Arc::clone(schema))
                 .with_max_in_list_size(max_in_list_size)
-                .with_statistics_expr_matcher(stats_matcher.cloned().map(|r| r as _));
+                .with_statistics_expr_matcher(
+                    statistics_resolvers.cloned().map(|r| r as _),
+                );
             let pp = match builder.try_build(Arc::clone(predicate)) {
                 Ok(pp) => pp,
                 Err(e) => {
@@ -501,7 +505,7 @@ impl PagePruningAccessPlanFilter {
                     parquet_column(parquet_schema, arrow_schema, column.name())
                         .map(|(leaf, _)| leaf)
                 }
-                (_, Some(expr)) => struct_field_leaf(expr).map(|bound| bound.leaf),
+                (_, Some(expr)) => bound_statistics(expr)?.page_index_leaf(),
             }
         })
     }
@@ -638,7 +642,7 @@ fn prune_pages_for_predicate(
     let converter = match stats_expr {
         None => StatisticsConverter::try_new(column.name(), arrow_schema, parquet_schema),
         Some(expr) => {
-            let leaf = struct_field_leaf(expr)?.leaf;
+            let leaf = bound_statistics(expr)?.page_index_leaf()?;
             expr_field = Field::new(
                 expr.to_string(),
                 expr.expr().data_type(arrow_schema).ok()?,
@@ -821,7 +825,7 @@ impl<'a> PagesPruningStatistics<'a> {
 
 /// Page statistics are only known for the leaf whose pages are pruned,
 /// because the pages of other leaves do not line up with them.
-impl PagesPruningStatistics<'_> {
+impl ParquetLeafStatistics for PagesPruningStatistics<'_> {
     fn leaf_mins(&self, leaf: usize, field: &Field) -> Option<ArrayRef> {
         if leaf != self.leaf || !self.trusted_min_max {
             return None;
@@ -853,22 +857,23 @@ impl PagesPruningStatistics<'_> {
                 .ok()?;
         Some(Arc::new(counts))
     }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        PruningStatistics::row_counts(self)
+    }
 }
 
 impl PruningStatistics for PagesPruningStatistics<'_> {
     fn min_values_for_expr(&self, expr: &StatsExpr) -> Option<ArrayRef> {
-        let bound = struct_field_leaf(expr)?;
-        self.leaf_mins(bound.leaf, &bound.field)
+        bound_statistics(expr)?.statistics(ExprStatisticsKind::Min, self)
     }
 
     fn max_values_for_expr(&self, expr: &StatsExpr) -> Option<ArrayRef> {
-        let bound = struct_field_leaf(expr)?;
-        self.leaf_maxes(bound.leaf, &bound.field)
+        bound_statistics(expr)?.statistics(ExprStatisticsKind::Max, self)
     }
 
     fn null_counts_for_expr(&self, expr: &StatsExpr) -> Option<ArrayRef> {
-        let bound = struct_field_leaf(expr)?;
-        self.leaf_null_counts(bound.leaf, &bound.field)
+        bound_statistics(expr)?.statistics(ExprStatisticsKind::NullCount, self)
     }
 
     fn min_values(&self, _column: &datafusion_common::Column) -> Option<ArrayRef> {

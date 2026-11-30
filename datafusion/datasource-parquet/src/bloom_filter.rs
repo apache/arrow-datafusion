@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::struct_field_statistics::struct_field_leaf;
+use crate::statistics_resolver::bound_statistics;
 use arrow::array::{ArrayRef, BooleanArray};
 use datafusion_common::{Column, ScalarValue};
 use datafusion_physical_expr_common::pruning::{PruningStatistics, StatsExpr};
@@ -268,7 +268,7 @@ impl PruningStatistics for BloomFilterStatistics {
         expr: &StatsExpr,
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
-        let leaf = struct_field_leaf(expr)?.leaf;
+        let leaf = bound_statistics(expr)?.bloom_filter_leaf()?;
         let (_, filter) = self.expr_sbbf.iter().find(|(l, _)| *l == leaf)?;
         Some(Self::contains(filter, values))
     }

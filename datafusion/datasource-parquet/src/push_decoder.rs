@@ -22,7 +22,7 @@
 //! The opener constructs both halves and hands the state off to
 //! [`PushDecoderStreamState::into_stream`] for consumption.
 
-use crate::struct_field_statistics::StructFieldMatcher;
+use crate::statistics_resolver::FileStatisticsResolvers;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -177,7 +177,7 @@ pub(crate) struct RowGroupPruner {
     /// `datafusion.execution.parquet.max_in_list_size`.
     max_in_list_size: usize,
     /// Statistics for expressions such as struct field accesses.
-    stats_matcher: Option<Arc<StructFieldMatcher>>,
+    statistics_resolvers: Option<Arc<FileStatisticsResolvers>>,
 }
 
 impl RowGroupPruner {
@@ -200,17 +200,17 @@ impl RowGroupPruner {
             predicate_creation_errors,
             predicate_evaluation_errors,
             max_in_list_size,
-            stats_matcher: None,
+            statistics_resolvers: None,
         }
     }
 
-    /// Use `stats_matcher` for the statistics of expressions such as
+    /// Use `statistics_resolvers` for the statistics of expressions such as
     /// struct field accesses, as the scan's row group pruning does.
-    pub(crate) fn with_stats_matcher(
+    pub(crate) fn with_statistics_resolvers(
         mut self,
-        stats_matcher: Arc<StructFieldMatcher>,
+        statistics_resolvers: Arc<FileStatisticsResolvers>,
     ) -> Self {
-        self.stats_matcher = Some(stats_matcher);
+        self.statistics_resolvers = Some(statistics_resolvers);
         self
     }
 
@@ -239,7 +239,9 @@ impl RowGroupPruner {
                 .with_file_schema(Arc::clone(&self.arrow_schema))
                 .with_error_counter(&self.predicate_creation_errors)
                 .with_max_in_list_size(self.max_in_list_size)
-                .with_statistics_expr_matcher(self.stats_matcher.clone().map(|r| r as _));
+                .with_statistics_expr_matcher(
+                    self.statistics_resolvers.clone().map(|r| r as _),
+                );
             self.pruning_predicate = builder.build(Arc::clone(&self.predicate));
             self.needs_initial_build = false;
         }
