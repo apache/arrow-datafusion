@@ -100,6 +100,7 @@ use parking_lot::Mutex;
 
 use super::partitioned_hash_eval::SeededRandomState;
 
+mod optimizations;
 mod prepared;
 pub use prepared::PreparedHashJoinBuild;
 
@@ -1246,6 +1247,20 @@ impl HashJoinExec {
         self.null_equality
     }
 
+    fn partitioned_input_distribution_requirements(
+        &self,
+    ) -> InputDistributionRequirements {
+        let (left_expr, right_expr) = self
+            .on
+            .iter()
+            .map(|(l, r)| (Arc::clone(l), Arc::clone(r)))
+            .unzip();
+        InputDistributionRequirements::co_partitioned(vec![
+            Distribution::KeyPartitioned(left_expr),
+            Distribution::KeyPartitioned(right_expr),
+        ])
+    }
+
     /// Returns the dynamic filter expression produced by this hash join, if set.
     #[deprecated(
         since = "55.0.0",
@@ -1416,8 +1431,7 @@ impl HashJoinExec {
     }
 
     /// Returns a new `ExecutionPlan` that computes the same join as this one,
-    /// with the left and right inputs swapped using the  specified
-    /// `partition_mode`.
+    /// with the left and right inputs swapped, preserving the partition mode.
     ///
     /// # Notes:
     ///
@@ -1451,10 +1465,7 @@ impl HashJoinExec {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    pub fn swap_inputs(
-        &self,
-        partition_mode: PartitionMode,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+    pub fn swap_inputs(&self) -> Result<Arc<dyn ExecutionPlan>> {
         assert_or_internal_err!(
             self.dynamic_filter.is_none(),
             "Cannot swap HashJoinExec inputs after dynamic filters have been constructed. \
@@ -1480,7 +1491,6 @@ impl HashJoinExec {
                 self.projection.as_deref(),
                 self.join_type(),
             ))
-            .with_partition_mode(partition_mode)
             .build()?;
         // Semi / anti / mark joins output columns from one side only, so
         // swapping does not reorder them; an embedded projection already fixes
@@ -1626,15 +1636,7 @@ impl ExecutionPlan for HashJoinExec {
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
         match self.mode {
             PartitionMode::Partitioned => {
-                let (left_expr, right_expr) = self
-                    .on
-                    .iter()
-                    .map(|(l, r)| (Arc::clone(l), Arc::clone(r)))
-                    .unzip();
-                InputDistributionRequirements::co_partitioned(vec![
-                    Distribution::KeyPartitioned(left_expr),
-                    Distribution::KeyPartitioned(right_expr),
-                ])
+                self.partitioned_input_distribution_requirements()
             }
             PartitionMode::CollectLeft => InputDistributionRequirements::new(vec![
                 Distribution::SinglePartition,
@@ -12040,7 +12042,7 @@ mod tests {
     fn swap_for_separate_execution(
         left_anti: &HashJoinExec,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let swapped = left_anti.swap_inputs(PartitionMode::CollectLeft)?;
+        let swapped = left_anti.swap_inputs()?;
         let swapped = swapped.downcast_ref::<HashJoinExec>().unwrap();
         Ok(Arc::new(swapped.builder().reset_state().build()?))
     }
@@ -12302,7 +12304,7 @@ mod tests {
         )?
         .set_dynamic_filter(dynamic_filter)?;
 
-        let err = join.swap_inputs(PartitionMode::CollectLeft).unwrap_err();
+        let err = join.swap_inputs().unwrap_err();
         assert_contains!(
             err.to_string(),
             "Cannot swap HashJoinExec inputs after dynamic filters have been constructed"
@@ -12663,6 +12665,145 @@ mod tests {
             .await
             .unwrap_err();
         assert_contains!(error.to_string(), "Resources exhausted");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::small_left(Some(1), Some(1), 1000, true)]
+    #[case::large_left(Some(1000), Some(1), 1, false)]
+    #[case::byte_threshold(Some(100), Some(1), 1, false)]
+    #[case::row_fallback(None, Some(1), 1000, true)]
+    #[case::row_threshold(None, Some(10), 1, false)]
+    #[case::unknown(None, None, 1, false)]
+    #[case::zero(Some(0), Some(0), 1000, true)]
+    fn choose_partition_mode_keeps_build_side(
+        #[case] left_bytes: Option<usize>,
+        #[case] left_rows: Option<usize>,
+        #[case] right_bytes: usize,
+        #[case] collect_left: bool,
+    ) -> Result<()> {
+        let (left_schema, right_schema, on) = build_schema_and_on()?;
+        let mut left_stats = Statistics::new_unknown(&left_schema);
+        left_stats.total_byte_size = left_bytes
+            .map(Precision::Exact)
+            .unwrap_or(Precision::Absent);
+        left_stats.num_rows =
+            left_rows.map(Precision::Exact).unwrap_or(Precision::Absent);
+        let mut right_stats = Statistics::new_unknown(&right_schema);
+        right_stats.total_byte_size = Precision::Exact(right_bytes);
+        let left: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            left_stats,
+            left_schema.as_ref().clone(),
+        ));
+        let right: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            right_stats,
+            right_schema.as_ref().clone(),
+        ));
+        let join = HashJoinExecBuilder::new(
+            Arc::clone(&left),
+            Arc::clone(&right),
+            on,
+            JoinType::Inner,
+        )
+        .with_partition_mode(PartitionMode::Auto)
+        .build()?;
+        let mut config = ConfigOptions::new();
+        config.execution.target_partitions = 4;
+        config.optimizer.hash_join_single_partition_threshold = 100;
+        config.optimizer.hash_join_single_partition_threshold_rows = 10;
+
+        let selected = join
+            .choose_partition_mode(&config, &StatisticsContext::new())?
+            .expect("Auto must resolve to a concrete mode");
+
+        let children = selected.children();
+        assert!(Arc::ptr_eq(children[0], &left));
+        assert!(Arc::ptr_eq(children[1], &right));
+        let expected_mode = if collect_left {
+            PartitionMode::CollectLeft
+        } else {
+            PartitionMode::Partitioned
+        };
+        assert_eq!(*selected.partition_mode(), expected_mode);
+        assert!(
+            selected
+                .choose_partition_mode(&config, &StatisticsContext::new())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::one_partition(true, 1, false)]
+    #[case::repartition_disabled(false, 4, false)]
+    #[case::null_aware(true, 4, true)]
+    fn choose_partition_mode_respects_collect_constraints(
+        #[case] repartition_joins: bool,
+        #[case] target_partitions: usize,
+        #[case] null_aware: bool,
+    ) -> Result<()> {
+        let (left_schema, right_schema, on) = build_schema_and_on()?;
+        let left: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&left_schema),
+            left_schema.as_ref().clone(),
+        ));
+        let right: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&right_schema),
+            right_schema.as_ref().clone(),
+        ));
+        let join = HashJoinExecBuilder::new(
+            Arc::clone(&left),
+            Arc::clone(&right),
+            on,
+            JoinType::LeftAnti,
+        )
+        .with_partition_mode(PartitionMode::Auto)
+        .with_null_aware(null_aware)
+        .build()?;
+        let mut config = ConfigOptions::new();
+        config.execution.target_partitions = target_partitions;
+        config.optimizer.repartition_joins = repartition_joins;
+        config.optimizer.hash_join_single_partition_threshold = 0;
+        config.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+        let selected = join
+            .choose_partition_mode(&config, &StatisticsContext::new())?
+            .expect("Auto must resolve to a concrete mode");
+
+        let children = selected.children();
+        assert!(Arc::ptr_eq(children[0], &left));
+        assert!(Arc::ptr_eq(children[1], &right));
+        assert_eq!(*selected.partition_mode(), PartitionMode::CollectLeft);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(PartitionMode::CollectLeft)]
+    #[case(PartitionMode::Partitioned)]
+    fn choose_partition_mode_preserves_explicit_mode(
+        #[case] mode: PartitionMode,
+    ) -> Result<()> {
+        let (left_schema, right_schema, on) = build_schema_and_on()?;
+        let left = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&left_schema),
+            left_schema.as_ref().clone(),
+        ));
+        let right = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&right_schema),
+            right_schema.as_ref().clone(),
+        ));
+        let join = HashJoinExecBuilder::new(left, right, on, JoinType::Inner)
+            .with_partition_mode(mode)
+            .build()?;
+        let mut config = ConfigOptions::new();
+        config.execution.target_partitions = 1;
+        config.optimizer.hash_join_single_partition_threshold = 0;
+        config.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+        assert!(
+            join.choose_partition_mode(&config, &StatisticsContext::new())?
+                .is_none()
+        );
         Ok(())
     }
 }

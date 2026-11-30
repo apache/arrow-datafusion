@@ -1925,6 +1925,10 @@ DROP TABLE dynamic_filter_recursive;
 # recursive iterations (#26641). Each iteration looks up a different key; the
 # EXPLAIN ANALYZE below checks that the filter is reset and republished, so the
 # probe scan prunes rows on every iteration.
+# Keep the work table on the build side so the parquet scan receives the filter.
+statement ok
+SET datafusion.optimizer.join_reordering = false;
+
 statement ok
 SET datafusion.execution.target_partitions = 1;
 
@@ -1985,6 +1989,9 @@ Plan with Metrics
 
 statement ok
 DROP TABLE hash_join_dynamic_filter;
+
+statement ok
+RESET datafusion.optimizer.join_reordering;
 
 statement ok
 RESET datafusion.explain.analyze_categories;
