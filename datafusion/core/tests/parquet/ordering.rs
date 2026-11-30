@@ -5,9 +5,11 @@
 //! Tests for ordering in Parquet sorting_columns metadata
 
 use std::fs::File;
+use std::sync::Arc;
 
-use arrow::array::{RecordBatch, record_batch};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StructArray, record_batch};
 use arrow::compute::SortOptions;
+use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::Result;
@@ -387,6 +389,68 @@ async fn test_row_groups_ordered_by_first_column_only_are_sorted() -> Result<()>
     | 1 | 8 |
     | 1 | 9 |
     +---+---+
+    ");
+    Ok(())
+}
+
+/// The file declares that it is sorted by `s.x`, whose leaf name is also the
+/// name of the top-level column `x`. The statistics of `x` must not be used to
+/// decide the order of `s.x`.
+#[tokio::test]
+async fn test_nested_sorting_column_does_not_use_top_level_statistics() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new_struct("s", vec![Field::new("x", DataType::Int64, true)], true),
+    ]));
+    let row_group = |x: [i64; 2], s_x: [i64; 2]| {
+        let s = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Int64, true)),
+            Arc::new(Int64Array::from(s_x.to_vec())) as ArrayRef,
+        )]);
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(x.to_vec())), Arc::new(s)],
+        )
+    };
+    let tmp_dir = tempdir()?;
+    let path = tmp_dir.path().join("data.parquet");
+    let properties = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![SortingColumn {
+            column_idx: 1,
+            descending: false,
+            nulls_first: false,
+        }]))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(&path)?,
+        Arc::clone(&schema),
+        Some(properties),
+    )?;
+    // `x` is not sorted within a row group, but its row-group bounds are ordered
+    for batch in [row_group([3, 1], [1, 2])?, row_group([5, 4], [3, 4])?] {
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+
+    let ctx = SessionContext::new();
+    ctx.register_parquet("t", path.to_str().unwrap(), ParquetReadOptions::default())
+        .await?;
+    let results = ctx
+        .sql("SELECT x FROM t ORDER BY x")
+        .await?
+        .collect()
+        .await?;
+
+    assert_snapshot!(batches_to_string(&results), @r"
+    +---+
+    | x |
+    +---+
+    | 1 |
+    | 3 |
+    | 4 |
+    | 5 |
+    +---+
     ");
     Ok(())
 }

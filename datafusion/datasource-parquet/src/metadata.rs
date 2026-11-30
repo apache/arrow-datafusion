@@ -1318,6 +1318,10 @@ fn sorting_columns_to_physical_exprs(
 /// A column whose order cannot be proved, for example because it has no
 /// usable statistics, counts as not ordered. Ordering is optional information,
 /// so this never fails the query.
+///
+/// NaN values are not covered. The statistics exclude NaN, so a float column
+/// with NaN values can be reported as ordered when it is not, see
+/// <https://github.com/apache/datafusion/issues/15812>.
 fn num_columns_ordered_across_row_groups(
     metadata: &ParquetMetaData,
     sorting_columns: &[SortingColumn],
@@ -1675,6 +1679,15 @@ mod tests {
                     false,
                 ))
             };
+            let stats_without_null_count = |min, max| {
+                Some(ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    None,
+                    false,
+                ))
+            };
             let row_group = |stats, sorting_columns: &Option<Vec<SortingColumn>>| {
                 create_row_group_with_stats(&descriptor, vec![stats], 2)
                     .into_builder()
@@ -1685,7 +1698,7 @@ mod tests {
             let cases = [
                 (
                     "ordered",
-                    [
+                    vec![
                         row_group(stats(1, 2), &sorted),
                         row_group(stats(3, 4), &sorted),
                     ],
@@ -1693,7 +1706,7 @@ mod tests {
                 ),
                 (
                     "not ordered",
-                    [
+                    vec![
                         row_group(stats(1, 4), &sorted),
                         row_group(stats(2, 3), &sorted),
                     ],
@@ -1701,7 +1714,7 @@ mod tests {
                 ),
                 (
                     "sorting columns differ",
-                    [
+                    vec![
                         row_group(stats(1, 2), &sorted),
                         row_group(stats(3, 4), &None),
                     ],
@@ -1709,14 +1722,27 @@ mod tests {
                 ),
                 (
                     "statistics missing",
-                    [row_group(None, &sorted), row_group(None, &sorted)],
+                    vec![row_group(None, &sorted), row_group(None, &sorted)],
                     false,
+                ),
+                (
+                    "null counts missing",
+                    vec![
+                        row_group(stats_without_null_count(1, 2), &sorted),
+                        row_group(stats_without_null_count(3, 4), &sorted),
+                    ],
+                    false,
+                ),
+                (
+                    "one row group without statistics",
+                    vec![row_group(None, &sorted)],
+                    true,
                 ),
             ];
 
             for (name, row_groups, expected) in cases {
                 let metadata =
-                    create_parquet_metadata(Arc::clone(&descriptor), row_groups.to_vec());
+                    create_parquet_metadata(Arc::clone(&descriptor), row_groups);
 
                 let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
 
