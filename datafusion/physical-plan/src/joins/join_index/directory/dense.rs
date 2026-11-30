@@ -14,8 +14,7 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use num_traits::AsPrimitive;
 
 use super::super::matches::{
-    JoinHashLookup, MatchHandle, MatchHandleArray, MatchedGroups, RowId, UniqueMatches,
-    bitmap_bytes,
+    LookupResult, MatchHandle, MatchHandles, MatchedGroups, RowId, bitmap_bytes,
 };
 use super::Probe;
 use crate::joins::array_map::ArrayMap;
@@ -203,13 +202,17 @@ impl<T: RowId> DenseIntegerDirectory<T> {
         Ok((dense, MatchedGroups { offsets, rows }))
     }
 
-    pub(super) fn lookup_batch(&self, probe: &Probe<'_>) -> Result<JoinHashLookup<T>> {
+    pub(super) fn lookup_batch(
+        &self,
+        probe: &Probe<'_>,
+        groups: &MatchedGroups<T>,
+    ) -> Result<LookupResult> {
         let [array] = probe.probe_keys else {
             return internal_err!("Integer join index requires one integer key");
         };
         downcast_integer_array!(
             array => {
-                Ok(self.lookup(array))
+                Ok(self.lookup(array, groups))
             }
             _ => internal_err!("Integer join index requires integer keys"),
         )
@@ -244,13 +247,14 @@ impl<T: RowId> DenseIntegerDirectory<T> {
     fn lookup<K: ArrowPrimitiveType>(
         &self,
         array: &PrimitiveArray<K>,
-    ) -> JoinHashLookup<T>
+        groups: &MatchedGroups<T>,
+    ) -> LookupResult
     where
         K::Native: AsPrimitive<u64>,
     {
         let has_nulls = array.null_count() > 0;
         if self.build_unique {
-            return JoinHashLookup::Unique(UniqueMatches::from_lookup(
+            return LookupResult::U64(MatchHandles::<u64>::from_singleton_lookup(
                 array.len(),
                 |row| {
                     if has_nulls && array.is_null(row) {
@@ -262,18 +266,47 @@ impl<T: RowId> DenseIntegerDirectory<T> {
                             return None;
                         }
                         let slot = self.slots[position as usize].as_index();
-                        (slot != 0).then(|| T::from_index(slot - 1))
+                        (slot != 0).then(|| (slot - 1) as u64)
                     }
                 },
             ));
         }
-        JoinHashLookup::Groups(MatchHandleArray::from_lookup(array.len(), |row| {
+        let group_flags = self
+            .is_group
+            .as_ref()
+            .expect("non-unique dense directory has group flags");
+        let mut row_or_start = Vec::with_capacity(array.len());
+        let mut probe_indices = Vec::with_capacity(array.len());
+        let mut ends: Option<Vec<T>> = None;
+        for (row, &value) in array.values().iter().enumerate() {
             if has_nulls && array.is_null(row) {
-                None
-            } else {
-                self.get(array.value(row).as_())
+                continue;
             }
-        }))
+            let key: u64 = value.as_();
+            let position = key.wrapping_sub(self.offset);
+            if position >= self.slots.len() as u64 {
+                continue;
+            }
+            let position = position as usize;
+            let slot = self.slots[position].as_index();
+            if slot == 0 {
+                continue;
+            }
+            let id = slot - 1;
+            if group_flags.value(position) {
+                // Zero ends mark singletons; only group hits need positive ends.
+                let ends = ends.get_or_insert_with(|| vec![T::default(); array.len()]);
+                ends[row_or_start.len()] = T::from_index(groups.offsets[id + 1]);
+                row_or_start.push(T::from_index(groups.offsets[id]));
+            } else {
+                row_or_start.push(T::from_index(id));
+            }
+            probe_indices.push(row as u32);
+        }
+        if let Some(ends) = &mut ends {
+            ends.truncate(row_or_start.len());
+        }
+        T::into_lookup_result(MatchHandles::from_parts(row_or_start, probe_indices, ends))
     }
 
     /// Dynamic filters need membership only. Read the typed keys directly, so

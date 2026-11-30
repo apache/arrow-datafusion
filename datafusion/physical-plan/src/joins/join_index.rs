@@ -6,8 +6,8 @@
 //!
 //! Lookup resolves exact keys; the join operator handles output batching and
 //! residual predicates. For build keys `[A, B, A]`, the directory maps `A` to
-//! group `[0, 2]` and `B` to row `1`. An all-unique build returns verified row
-//! pairs, avoiding handle-to-pair conversion during output.
+//! group `[0, 2]` and `B` to row `1`. Lookup records only successful probe
+//! positions and their row IDs/group ranges; see [`MatchHandles`] for an example.
 //!
 //! `directory` owns layouts and construction, `keys` owns hashing and exact
 //! comparison, and `matches` owns grouped row IDs and lookup results.
@@ -25,13 +25,10 @@ use datafusion_execution::memory_pool::MemoryReservation;
 
 use directory::IndexWidth;
 pub(crate) use keys::LookupScratch;
-pub(crate) use matches::{
-    GroupRows, LookupResult, MatchHandle, MatchHandleArray, MatchHandles, RowId,
-    UniqueMatches,
-};
+pub(crate) use matches::{GroupRows, LookupResult, MatchHandles, RowId};
 
 /// Maps exact join keys (one or more columns) to matching build-row IDs.
-/// Lookup returns row pairs or group handles for the join processor to consume.
+/// Lookup returns compact [`MatchHandles`] for the join processor to consume.
 /// See [`directory::JoinHashIndex`] for the storage design and a small example.
 #[derive(Debug)]
 pub(crate) struct JoinIndexMap {
@@ -119,10 +116,7 @@ impl JoinIndexMap {
         })
     }
 
-    /// Resolve a probe batch to verified row pairs or row/group handles.
-    ///
-    /// See comments on [`JoinIndexMap`] for the explanations for 'group handles' and
-    /// more details.
+    /// Resolve a probe batch to verified row IDs/group ranges in [`MatchHandles`].
     pub(crate) fn lookup_batch(
         &self,
         build_keys: &[ArrayRef],
@@ -138,10 +132,10 @@ impl JoinIndexMap {
         )
     }
 
-    /// Borrow a duplicate group's row IDs in their original build order.
+    /// Borrow all grouped row IDs, preserving build order within each group.
     #[inline]
-    pub(crate) fn group_rows(&self, group: u64) -> GroupRows<'_> {
-        self.index.group_rows(group)
+    pub(crate) fn group_rows(&self) -> GroupRows<'_> {
+        self.index.group_rows()
     }
 
     pub(crate) fn is_dense(&self) -> bool {
@@ -443,42 +437,46 @@ mod tests {
                 self.index
                     .lookup_batch(&self.build_keys, &probe, &mut self.scratch)?;
             Ok(match result {
-                LookupResult::Unique(matches) => {
-                    assert_eq!(matches.build_rows.len(), matches.probe_rows.len());
-                    let mut rows = vec![vec![]; probe_keys.len()];
-                    for (&build_row, &probe_row) in
-                        matches.build_rows.iter().zip(matches.probe_rows.iter())
-                    {
-                        rows[probe_row as usize].push(build_row);
-                    }
-                    rows
+                LookupResult::U32(handles) => {
+                    lookup_rows(&self.index, &handles, probe_keys.len())
                 }
-                LookupResult::Groups(MatchHandles::U32(handles)) => {
-                    group_lookup_rows(&self.index, &handles)
-                }
-                LookupResult::Groups(MatchHandles::U64(handles)) => {
-                    group_lookup_rows(&self.index, &handles)
+                LookupResult::U64(handles) => {
+                    lookup_rows(&self.index, &handles, probe_keys.len())
                 }
             })
         }
     }
 
-    fn group_lookup_rows<T: RowId>(
+    fn lookup_rows<T: RowId>(
         index: &JoinIndexMap,
-        handles: &MatchHandleArray<T>,
+        handles: &MatchHandles<T>,
+        num_probe_rows: usize,
     ) -> Vec<Vec<u64>> {
-        (0..handles.len())
-            .map(|row| match handles.get(row) {
-                None => vec![],
-                Some(MatchHandle::One(row)) => vec![row.as_u64()],
-                Some(MatchHandle::Group(group)) => match index.group_rows(group.as_u64())
-                {
-                    GroupRows::U32(rows) => {
-                        rows.iter().map(|&row| u64::from(row)).collect()
+        assert_eq!(handles.probe_indices().len(), handles.len());
+        assert!(
+            handles
+                .probe_indices()
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        let mut rows = vec![vec![]; num_probe_rows];
+        let ends = handles.group_ends();
+        let group_rows = index.group_rows();
+        for (position, &probe_row) in handles.probe_indices().iter().enumerate() {
+            rows[probe_row as usize] = match ends {
+                Some(ends) if ends[position].as_index() != 0 => {
+                    let start = handles.row_or_start()[position].as_index();
+                    let end = ends[position].as_index();
+                    match &group_rows {
+                        GroupRows::U32(rows) => {
+                            rows[start..end].iter().map(|&row| u64::from(row)).collect()
+                        }
+                        GroupRows::U64(rows) => rows[start..end].to_vec(),
                     }
-                    GroupRows::U64(rows) => rows.to_vec(),
-                },
-            })
-            .collect()
+                }
+                _ => vec![handles.row_or_start()[position].as_u64()],
+            };
+        }
+        rows
     }
 }
