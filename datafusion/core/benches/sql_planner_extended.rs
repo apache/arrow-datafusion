@@ -555,6 +555,25 @@ fn criterion_benchmark(c: &mut Criterion) {
         });
     }
 
+    // Controls without any unnest: the select list needs no unnest rewrite.
+    for num_columns in [200usize, 1000] {
+        let cols = (0..num_columns)
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut query = format!("SELECT {cols} FROM t_list{num_columns}");
+        c.bench_function(&format!("logical_no_unnest_{num_columns}_columns"), |b| {
+            b.iter(|| logical_plan(&unnest_ctx, &rt, &query))
+        });
+        for level in 0..4 {
+            query = format!("SELECT {cols} FROM ({query}) s{level}");
+        }
+        c.bench_function(
+            &format!("logical_no_unnest_{num_columns}_columns_4_levels"),
+            |b| b.iter(|| logical_plan(&unnest_ctx, &rt, &query)),
+        );
+    }
+
     // Columns inside expressions that contain an unnest: exercises both the
     // column path and the repeated unnest placeholder alias path.
     {
