@@ -91,7 +91,7 @@ use futures::stream::{StreamExt, TryStreamExt};
 ///
 /// # Concurrent execution and plan reuse
 ///
-/// You can execute w different output partitions concurrently for the same
+/// You can execute different output partitions concurrently for the same
 /// `ExecutionPlan`. Some `ExecutionPlan`s share state across partitions or
 /// other `ExecutionPlan`s, such as a hash join's hash table, or [dynamic
 /// filters].
