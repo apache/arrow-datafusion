@@ -62,6 +62,38 @@ FROM (
 ----
 00010203040506070809000102030506 arrow.uuid
 
+# A type-only CAST or TRY_CAST to the same type also strips extension parameters that
+# come without an extension name, both when the cast is constant folded and when it
+# runs over a column
+query TT
+SELECT
+    arrow_metadata(
+        CAST(with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}') AS INT),
+        'ARROW:extension:metadata'
+    ) AS cast_metadata,
+    arrow_metadata(
+        TRY_CAST(with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}') AS INT),
+        'ARROW:extension:metadata'
+    ) AS try_cast_metadata;
+----
+NULL NULL
+
+statement ok
+CREATE TABLE orphan_extension_metadata AS
+SELECT with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}') AS v;
+
+query TTT
+SELECT
+    arrow_metadata(v, 'ARROW:extension:metadata') AS source_metadata,
+    arrow_metadata(CAST(v AS INT), 'ARROW:extension:metadata') AS cast_metadata,
+    arrow_metadata(TRY_CAST(v AS INT), 'ARROW:extension:metadata') AS try_cast_metadata
+FROM orphan_extension_metadata;
+----
+{"stale": 1} NULL NULL
+
+statement ok
+DROP TABLE orphan_extension_metadata;
+
 # arrow_cast from UUID to same underlying type (FixedSizeBinary(16)) strips
 # extension metadata (type-only cast semantics)
 query ?T
