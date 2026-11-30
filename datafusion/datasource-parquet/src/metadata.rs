@@ -189,12 +189,10 @@ pub struct DFParquetMetadata<'a> {
     /// Modular Encryption, mirroring
     /// [`ParquetMetaDataReader::with_decryption_properties`].
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
-    /// Optional cache of previously fetched [`ParquetMetaData`], keyed by
-    /// object store and file location.
-    file_metadata_cache: Option<Arc<FileMetadataCache>>,
-    /// URL of the object store `store`, which is part of the cache key. The
-    /// cache is only used when this is known.
-    object_store_url: Option<ObjectStoreUrl>,
+    /// Optional cache of previously fetched [`ParquetMetaData`], together
+    /// with the URL of the object store `store`, which is part of the cache
+    /// key.
+    file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     /// Policy controlling whether the Parquet page index (column and offset
     /// indexes) is fetched, mirroring
     /// [`ParquetMetaDataReader::with_page_index_policy`].
@@ -224,7 +222,6 @@ impl<'a> DFParquetMetadata<'a> {
             metadata_size_hint: None,
             decryption_properties: None,
             file_metadata_cache: None,
-            object_store_url: None,
             page_index_policy: None,
             coerce_int96: None,
             coerce_int96_tz: None,
@@ -274,39 +271,26 @@ impl<'a> DFParquetMetadata<'a> {
     }
 
     /// Set an optional [`FileMetadataCache`] used to avoid re-fetching
-    /// [`ParquetMetaData`] for files that have already been read.
+    /// [`ParquetMetaData`] for files that have already been read, together
+    /// with the [`ObjectStoreUrl`] of the store this file is read from.
     ///
-    /// The cache is shared by all object stores, so it is only used when the
-    /// URL of the store is also set with [`Self::with_object_store_url`].
+    /// The cache is shared by all object stores, so the URL and the file's
+    /// location together form the [`FileMetadataCacheKey`]. This way files
+    /// with the same path in different object stores do not share a cache
+    /// entry.
     pub fn with_file_metadata_cache(
         mut self,
-        file_metadata_cache: Option<Arc<FileMetadataCache>>,
+        file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     ) -> Self {
         self.file_metadata_cache = file_metadata_cache;
         self
     }
 
-    /// Set the [`ObjectStoreUrl`] of the store this file is read from.
-    ///
-    /// Together with the file's location it forms the
-    /// [`FileMetadataCacheKey`], so that files with the same path in
-    /// different object stores do not share a cache entry. Without it the
-    /// [`FileMetadataCache`] is not used.
-    pub fn with_object_store_url(
-        mut self,
-        object_store_url: Option<ObjectStoreUrl>,
-    ) -> Self {
-        self.object_store_url = object_store_url;
-        self
-    }
-
-    /// The configured [`FileMetadataCache`] and this file's key in it, if
-    /// both a cache and the object store URL are known.
+    /// The configured [`FileMetadataCache`] and this file's key in it.
     fn metadata_cache(&self) -> Option<(&FileMetadataCache, FileMetadataCacheKey)> {
-        let cache = self.file_metadata_cache.as_deref()?;
-        let url = self.object_store_url.as_ref()?;
+        let (cache, url) = self.file_metadata_cache.as_ref()?;
         Some((
-            cache,
+            cache.as_ref(),
             FileMetadataCacheKey::new(url, self.object_meta.location.clone()),
         ))
     }
@@ -411,10 +395,7 @@ impl<'a> DFParquetMetadata<'a> {
         self.page_index_policy.unwrap_or_else(|| {
             // fetching the page index often requires a second IO (after the
             // main metadata), so it is not free.
-            if cache_metadata
-                && self.file_metadata_cache.is_some()
-                && self.object_store_url.is_some()
-            {
+            if cache_metadata && self.file_metadata_cache.is_some() {
                 // When there is a cache available, retrieve the page index
                 // heuristically on the assumption it will be used multiple
                 // times
@@ -438,9 +419,8 @@ impl<'a> DFParquetMetadata<'a> {
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
     /// the object store URL and the file's location.
     ///
-    /// This is a no-op unless a cache and the object store URL have been
-    /// configured via [`Self::with_file_metadata_cache`] and
-    /// [`Self::with_object_store_url`].
+    /// This is a no-op unless a cache has been configured via
+    /// [`Self::with_file_metadata_cache`].
     fn cache_metadata(&self, metadata: Arc<ParquetMetaData>) -> Result<()> {
         if let Some((file_metadata_cache, key)) = self.metadata_cache() {
             file_metadata_cache.put(
@@ -2237,8 +2217,7 @@ mod tests {
             let object_meta = object_meta.clone();
             async move {
                 DFParquetMetadata::new(store.as_ref(), &object_meta)
-                    .with_file_metadata_cache(Some(cache))
-                    .with_object_store_url(Some(url))
+                    .with_file_metadata_cache(Some((cache, url)))
                     .fetch_metadata()
                     .await
             }
@@ -2273,24 +2252,6 @@ mod tests {
                 "memory://bucket-b/t/x.parquet"
             ]
         );
-        Ok(())
-    }
-
-    /// Without the object store URL the shared cache cannot be keyed, so it
-    /// is not used.
-    #[tokio::test]
-    async fn test_file_metadata_cache_requires_object_store_url() -> Result<()> {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("x.parquet");
-        put_single_value_file(store.as_ref(), &path, 1).await;
-        let object_meta = store.head(&path).await?;
-
-        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
-        DFParquetMetadata::new(store.as_ref(), &object_meta)
-            .with_file_metadata_cache(Some(Arc::clone(&cache)))
-            .fetch_metadata()
-            .await?;
-        assert!(cache.is_empty());
         Ok(())
     }
 }

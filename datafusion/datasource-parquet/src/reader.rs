@@ -187,8 +187,10 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             partitioned_file,
         )
         .with_metadata_hint(metadata_size_hint)
-        .with_object_store_url(Some(self.object_store_url.clone()))
-        .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
+        .with_metadata_cache(Some((
+            Arc::clone(&self.metadata_cache),
+            self.object_store_url.clone(),
+        )));
 
         Ok(Box::new(reader))
     }
@@ -212,8 +214,7 @@ pub struct ParquetFileReader {
     file_metrics: ParquetFileMetrics,
     store: Arc<dyn ObjectStore>,
     partitioned_file: PartitionedFile,
-    metadata_cache: Option<Arc<FileMetadataCache>>,
-    object_store_url: Option<ObjectStoreUrl>,
+    metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     metadata_size_hint: Option<usize>,
 }
 
@@ -236,7 +237,6 @@ impl ParquetFileReader {
             store,
             partitioned_file,
             metadata_cache: None,
-            object_store_url: None,
             metadata_size_hint: None,
         }
     }
@@ -251,26 +251,15 @@ impl ParquetFileReader {
         &self.partitioned_file
     }
 
-    /// Set the [`FileMetadataCache`] for this reader
+    /// Set the [`FileMetadataCache`] for this reader, together with the
+    /// [`ObjectStoreUrl`] of the store this file is read from.
     ///
-    /// The cache is only used when the URL of the object store is also set
-    /// with [`Self::with_object_store_url`].
+    /// See [`DFParquetMetadata::with_file_metadata_cache`] for more details.
     pub fn with_metadata_cache(
         mut self,
-        metadata_cache: Option<Arc<FileMetadataCache>>,
+        metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     ) -> Self {
         self.metadata_cache = metadata_cache;
-        self
-    }
-
-    /// Set the [`ObjectStoreUrl`] of the store this file is read from.
-    ///
-    /// See [`DFParquetMetadata::with_object_store_url`] for more details.
-    pub fn with_object_store_url(
-        mut self,
-        object_store_url: Option<ObjectStoreUrl>,
-    ) -> Self {
-        self.object_store_url = object_store_url;
         self
     }
 
@@ -320,7 +309,6 @@ impl AsyncFileReader for ParquetFileReader {
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
         let object_meta = self.partitioned_file.object_meta.clone();
         let metadata_cache = self.metadata_cache.clone();
-        let object_store_url = self.object_store_url.clone();
 
         async move {
             #[cfg(feature = "parquet_encryption")]
@@ -336,7 +324,6 @@ impl AsyncFileReader for ParquetFileReader {
             DFParquetMetadata::new(&self.store, &object_meta)
                 .with_decryption_properties(file_decryption_properties)
                 .with_file_metadata_cache(metadata_cache)
-                .with_object_store_url(object_store_url)
                 .with_metadata_size_hint(self.metadata_size_hint)
                 .with_page_index_policy(page_index_policy)
                 .fetch_metadata()

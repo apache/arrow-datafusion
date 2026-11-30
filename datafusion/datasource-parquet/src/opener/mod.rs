@@ -4225,8 +4225,10 @@ mod test {
         .await;
         let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
         let original = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
-            .with_file_metadata_cache(Some(Arc::clone(&cache)))
-            .with_object_store_url(Some(ObjectStoreUrl::local_filesystem()))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .with_page_index_policy(Some(PageIndexPolicy::Optional))
             .fetch_metadata()
             .await
