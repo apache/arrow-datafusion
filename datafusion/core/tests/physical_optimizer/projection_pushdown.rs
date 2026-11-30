@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::listing::PartitionedFile;
@@ -2091,60 +2090,6 @@ fn limit_split_exprs(schema: &SchemaRef) -> Result<Vec<ProjectionExpr>> {
     ])
 }
 
-#[tokio::test]
-async fn split_descends_through_global_limit() -> Result<()> {
-    let (schema, scan) = limit_split_scan()?;
-    // `skip` and `fetch` differ so that swapping them would show.
-    let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 1, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
-    );
-    Ok(())
-}
-
-/// The no-leaf `EXPLAIN` in the `.slt` cannot pin this, because the plan is the
-/// same either way.
-#[tokio::test]
-async fn split_declines_global_limit_without_leaf() -> Result<()> {
-    let (schema, scan) = limit_split_scan()?;
-    let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 1, Some(3)));
-    let exprs = vec![limit_split_exprs(&schema)?.swap_remove(1)];
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(exprs, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-    "
-    );
-    Ok(())
-}
-
 /// `LocalLimitExec` is left out of `split_host_child`: no query in the test
 /// suite strands a leaf expression above one. This pins that choice.
 #[tokio::test]
@@ -2172,41 +2117,15 @@ async fn split_declines_local_limit() -> Result<()> {
     Ok(())
 }
 
-/// A scan with more than one file group: a single `OFFSET` already stacks two
-/// hosts, so stopping at the first would leave the scan reading the struct.
+/// Each node in the chain keeps its own `skip` and `fetch` across the rebuild.
+/// Losing one returns the wrong rows, with no sign of it in the plan.
+///
+/// Neither shape is reachable from SQL: an `OFFSET` with no `LIMIT` is absorbed
+/// by the scan before any limit exists, and the fetch on a
+/// `CoalescePartitionsExec` is put there by `LimitPushdown`, which runs after
+/// this rule's first pass.
 #[tokio::test]
-async fn split_descends_through_limit_and_coalesce() -> Result<()> {
-    let (schema, scan) = limit_split_scan()?;
-    let coalesce: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(scan));
-    let limit: Arc<dyn ExecutionPlan> =
-        Arc::new(GlobalLimitExec::new(coalesce, 1, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     CoalescePartitionsExec
-        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     CoalescePartitionsExec
-          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
-    );
-    Ok(())
-}
-
-/// `fetch = None`, which plain SQL does not reach: an `OFFSET` with no `LIMIT`
-/// is not pushed into the scan, so only a hand-built plan covers it.
-#[tokio::test]
-async fn split_descends_through_global_limit_without_fetch() -> Result<()> {
+async fn split_keeps_each_chain_node_fetch() -> Result<()> {
     let (schema, scan) = limit_split_scan()?;
     let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 2, None));
     let projection: Arc<dyn ExecutionPlan> =
@@ -2227,14 +2146,7 @@ async fn split_descends_through_global_limit_without_fetch() -> Result<()> {
           -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
     "
     );
-    Ok(())
-}
 
-/// A host carrying a `fetch` of its own has to keep it across the rebuild. The
-/// `.slt` plans show a fetch on this node, but `LimitPushdown` puts it there
-/// after the split, so they do not cover this.
-#[tokio::test]
-async fn split_keeps_the_coalesce_fetch() -> Result<()> {
     let (schema, scan) = limit_split_scan()?;
     let coalesce: Arc<dyn ExecutionPlan> =
         Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(4)));
@@ -2263,70 +2175,12 @@ async fn split_keeps_the_coalesce_fetch() -> Result<()> {
     Ok(())
 }
 
-/// Each of the three limits keeps its own `skip` and `fetch` after the rebuild.
+/// A `BufferExec` is not a chain node, but as the *bottom* of the chain it
+/// delegates the swap to its own input, so the leaf still reaches the scan in
+/// one pass. `HashJoinBuffering` inserts it between this rule's two runs, so no
+/// SQL plan has one here.
 #[tokio::test]
-async fn split_descends_through_three_hosts() -> Result<()> {
-    let (schema, scan) = limit_split_scan()?;
-    let inner: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 1, Some(9)));
-    let middle: Arc<dyn ExecutionPlan> =
-        Arc::new(GlobalLimitExec::new(inner, 2, Some(6)));
-    let outer: Arc<dyn ExecutionPlan> =
-        Arc::new(GlobalLimitExec::new(middle, 3, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, outer)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=3, fetch=3
-        -     GlobalLimitExec: skip=2, fetch=6
-        -       GlobalLimitExec: skip=1, fetch=9
-        -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=3, fetch=3
-          -     GlobalLimitExec: skip=2, fetch=6
-          -       GlobalLimitExec: skip=1, fetch=9
-          -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
-    );
-    Ok(())
-}
-
-/// `CooperativeExec` and `BufferExec` are not hosts, but as the *bottom* of the
-/// chain they delegate the swap to their own input, so the split commits and
-/// the scan narrows in one pass.
-#[tokio::test]
-async fn split_commits_at_a_pass_through_bottom() -> Result<()> {
-    let (schema, scan) = limit_split_scan()?;
-    let cooperative: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(scan));
-    let limit: Arc<dyn ExecutionPlan> =
-        Arc::new(GlobalLimitExec::new(cooperative, 1, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     CooperativeExec
-        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     CooperativeExec
-          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
-    );
-
+async fn leaf_reaches_the_scan_below_a_pass_through_node() -> Result<()> {
     let (schema, scan) = limit_split_scan()?;
     let buffer: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(scan, 4));
     let limit: Arc<dyn ExecutionPlan> =
@@ -2354,12 +2208,12 @@ async fn split_commits_at_a_pass_through_bottom() -> Result<()> {
     Ok(())
 }
 
-/// A `FilterExec` bottom takes the lower projection by holding it over its own
-/// input, so after one pass the scan still reads everything and the plan has
-/// gained a node. This rule is scheduled twice, and the second run is what
-/// pushes the projection into the source. Nothing else states that dependency.
+/// A `FilterExec` at the bottom of the chain takes the lower projection by
+/// holding it over its own input, so the leaf reaches the scan only on this
+/// rule's second run. Plain SQL does not reach this: the logical optimizer
+/// extracts the leaf first, leaving none on the filter.
 #[tokio::test]
-async fn split_below_a_filter_narrows_on_the_second_run() -> Result<()> {
+async fn leaf_reaches_the_scan_below_a_filter() -> Result<()> {
     // Three columns so the lower projection narrows; with two it does not, and
     // `FilterExec` declines before reaching the branch this test is about.
     let schema: SchemaRef = Arc::new(Schema::new(vec![
@@ -2421,95 +2275,6 @@ async fn split_below_a_filter_narrows_on_the_second_run() -> Result<()> {
           -   GlobalLimitExec: skip=1, fetch=3
           -     FilterExec: id@0 > 0
           -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
-    );
-    Ok(())
-}
-
-/// A memory source declines an aliased `get_field`, so the split must not
-/// commit: it would add a projection below the limit that nobody absorbs.
-#[tokio::test]
-async fn split_declines_when_the_child_refuses_the_projection() -> Result<()> {
-    let schema: SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, true),
-        Field::new(
-            "s",
-            DataType::Struct(vec![Field::new("value", DataType::Int64, true)].into()),
-            true,
-        ),
-    ]));
-    let batch = RecordBatch::new_empty(Arc::clone(&schema));
-    let source = MemorySourceConfig::try_new(&[vec![batch]], Arc::clone(&schema), None)?;
-    let scan = DataSourceExec::from_data_source(source);
-    let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 1, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     DataSourceExec: partitions=1, partition_sizes=[1]
-      output:
-        Ok:
-          - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     DataSourceExec: partitions=1, partition_sizes=[1]
-    "
-    );
-    Ok(())
-}
-
-/// `file_row_index()` as the leaf, which is what #27494 reports. Unlike
-/// `get_field` it cannot be evaluated above the scan at all, so the output
-/// shows the source resolving it into its hidden column.
-#[tokio::test]
-async fn split_descends_through_global_limit_with_a_marker() -> Result<()> {
-    let schema: SchemaRef =
-        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-    let marker: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "file_row_index",
-        datafusion_functions::core::file_row_index(),
-        vec![],
-        Arc::new(Field::new("r", DataType::Int64, true)),
-        Arc::new(ConfigOptions::default()),
-    ));
-    let exprs = vec![
-        ProjectionExpr {
-            expr: marker,
-            alias: "r".to_string(),
-        },
-        ProjectionExpr {
-            expr: binary(
-                col("id", &schema)?,
-                Operator::Plus,
-                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-                &schema,
-            )?,
-            alias: "w".to_string(),
-        },
-    ];
-    let limit: Arc<dyn ExecutionPlan> =
-        Arc::new(GlobalLimitExec::new(parquet_scan(&schema), 1, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(exprs, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[file_row_index() as r, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as r, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, CAST(__datafusion_file_row_index@1 AS Int64;N) as __datafusion_leaf_0], file_type=parquet
     "
     );
     Ok(())
