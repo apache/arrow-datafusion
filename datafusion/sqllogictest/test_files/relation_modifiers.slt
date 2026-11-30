@@ -13,6 +13,10 @@ SELECT t.value FROM sample_input AS t;
 statement error This feature is not implemented: TABLESAMPLE on tables is not supported
 SELECT * FROM sample_input TABLESAMPLE SYSTEM (10 PERCENT);
 
+statement error This feature is not implemented: TABLESAMPLE on tables is not supported
+WITH sample_input AS (SELECT 7 AS value)
+SELECT * FROM sample_input TABLESAMPLE SYSTEM (10 PERCENT);
+
 statement error This feature is not implemented: TABLESAMPLE on derived tables is not supported
 SELECT * FROM (SELECT * FROM sample_input) AS t TABLESAMPLE SYSTEM (10 PERCENT);
 
@@ -27,6 +31,12 @@ SELECT * FROM generate_series(1, 2) WITH ORDINALITY;
 
 statement error This feature is not implemented: WITH ORDINALITY on lateral table functions is not supported
 SELECT * FROM sample_input, LATERAL generate_series(1, 2) WITH ORDINALITY;
+
+statement error This feature is not implemented: UNNEST table factor with offset is not supported yet
+SELECT * FROM UNNEST([1]) WITH OFFSET AS position;
+
+statement error This feature is not implemented: UNNEST with ordinality is not supported yet
+SELECT * FROM UNNEST([1]) WITH ORDINALITY;
 
 statement ok
 SET datafusion.sql_parser.dialect = 'Databricks';
