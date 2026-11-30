@@ -206,16 +206,27 @@ SELECT arrow_metadata(id, 'ARROW:extension:name') FROM t;
 ----
 arrow.uuid
 
-# UNION and UNION ALL between UUID and a bare Binary literal return a planning error
-statement error UNION types cannot be unified for column 'id'
-SELECT id FROM t
-UNION
-SELECT X'00010203040506070809000102030507';
+# UUID with a bare Binary literal is Binary, as in 56.0.0, until #27383 can
+# coerce the literal to UUID; UNION no longer fails with an internal error
+query ?TT
+SELECT id, arrow_typeof(id), arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION
+  SELECT X'00010203040506070809000102030507'
+) ORDER BY id;
+----
+00010203040506070809000102030506 Binary NULL
+00010203040506070809000102030507 Binary NULL
 
-statement error UNION types cannot be unified for column 'id'
-SELECT id FROM t
-UNION ALL
-SELECT X'00010203040506070809000102030507';
+query ?TT
+SELECT id, arrow_typeof(id), arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION ALL
+  SELECT X'00010203040506070809000102030507'
+) ORDER BY id;
+----
+00010203040506070809000102030506 Binary NULL
+00010203040506070809000102030507 Binary NULL
 
 # A plain FixedSizeBinary(16) keeps the UUID type, as in 56.0.0
 query ?T
