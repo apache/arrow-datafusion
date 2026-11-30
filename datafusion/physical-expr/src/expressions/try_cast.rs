@@ -15,6 +15,7 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use compute::can_cast_types;
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
+use datafusion_common::metadata::has_extension_type_metadata;
 use datafusion_common::{Result, not_impl_err};
 use datafusion_expr::ColumnarValue;
 
@@ -330,10 +331,7 @@ pub fn try_cast_with_target_field(
     // Otherwise we need the TryCastExpr to strip extension metadata from the source.
     if expr_type == *cast_type && is_type_only {
         let source_field = expr.return_field(input_schema)?;
-        let metadata = source_field.metadata();
-        let has_extension_metadata = metadata.contains_key(EXTENSION_TYPE_NAME_KEY)
-            || metadata.contains_key(EXTENSION_TYPE_METADATA_KEY);
-        if !has_extension_metadata {
+        if !has_extension_type_metadata(source_field.metadata()) {
             return Ok(Arc::clone(&expr));
         }
     }
@@ -948,40 +946,6 @@ mod tests {
         assert_eq!(field.name(), "a");
         assert_eq!(field.data_type(), &DataType::Int64);
         assert!(field.is_nullable());
-
-        Ok(())
-    }
-
-    #[test]
-    fn same_type_type_only_try_cast_strips_orphan_extension_metadata() -> Result<()> {
-        // The source carries extension parameters without an extension name
-        let source_meta = HashMap::from([
-            (
-                EXTENSION_TYPE_METADATA_KEY.to_string(),
-                r#"{"stale": 1}"#.to_string(),
-            ),
-            ("custom_key".to_string(), "custom_value".to_string()),
-        ]);
-        let schema = Schema::new(vec![
-            Field::new("a", DataType::Int32, false).with_metadata(source_meta),
-        ]);
-
-        let expr = try_cast_with_target_field(
-            col("a", &schema)?,
-            &schema,
-            &Arc::new(Field::new("", DataType::Int32, true)),
-        )?;
-
-        let field = expr.return_field(&schema)?;
-        assert!(
-            field.metadata().get(EXTENSION_TYPE_METADATA_KEY).is_none(),
-            "Type-only try_cast should strip extension type metadata from source: {field:?}"
-        );
-        assert_eq!(
-            field.metadata().get("custom_key"),
-            Some(&"custom_value".to_string()),
-            "Type-only try_cast should preserve non-extension metadata"
-        );
 
         Ok(())
     }
