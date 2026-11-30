@@ -5308,3 +5308,212 @@ DROP TABLE t27691_i;
 
 statement ok
 DROP TABLE t27691_u;
+
+# Nested filters on a correlated count must survive derived-table aliases.
+# https://github.com/apache/datafusion/issues/27830
+
+statement ok
+CREATE TABLE outer_items(id INT) AS VALUES (1), (2), (4);
+
+statement ok
+CREATE TABLE inner_items(id INT) AS VALUES (1), (2), (2), (3);
+
+# A pulled-up filter crosses a derived-table alias before its column is needed.
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w
+        WHERE n >= 0
+    ) e
+) ORDER BY o.id;
+----
+1
+2
+4
+
+# Repeated aliases and distinct aliases must give the same result.
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w
+            WHERE n >= 0
+        ) w WHERE n >= 0
+    ) e
+) ORDER BY o.id;
+----
+1
+2
+4
+
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n >= 0
+    ) e
+) ORDER BY o.id;
+----
+1
+2
+4
+
+# Both filters accept the empty-input count, but the second rejects a match.
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n < 2
+    ) e
+) ORDER BY o.id;
+----
+1
+4
+
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n = 0
+        ) w2 WHERE n < 2
+    ) e
+) ORDER BY o.id;
+----
+4
+
+# An empty-input count accepted below is rejected by the next filter.
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n > 0
+    ) e
+) ORDER BY o.id;
+----
+1
+2
+
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n < 0
+    ) e
+) ORDER BY o.id;
+----
+
+# Filters that reject empty input stay below the join.
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n > 0
+        ) w2 WHERE n < 2
+    ) e
+) ORDER BY o.id;
+----
+1
+
+query I
+SELECT o.id FROM outer_items o WHERE NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n < 2
+    ) e
+) ORDER BY o.id;
+----
+2
+
+query IB
+SELECT o.id, EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n < 2
+    ) e
+) FROM outer_items o ORDER BY o.id;
+----
+1 true
+2 false
+4 true
+
+# A renamed output must not hide the column used by a pulled-up filter.
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n AS m FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n < 2
+    ) e
+) ORDER BY o.id;
+----
+1
+4
+
+statement ok
+CREATE TABLE outer_duplicates(id INT) AS VALUES (1), (1), (2), (4), (NULL);
+
+query I
+SELECT o.id FROM outer_duplicates o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n >= 0
+    ) e
+) ORDER BY o.id NULLS FIRST;
+----
+NULL
+1
+1
+2
+4
+
+# The outer column named n is not the aggregate's count.
+statement ok
+CREATE TABLE outer_counts(id INT, n INT) AS VALUES (1, -1), (2, -2), (4, -4);
+
+query I
+SELECT o.id FROM outer_counts o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n < 2
+    ) e
+) ORDER BY o.id;
+----
+1
+4
+
+# Without a matching inner row the groupless aggregate still produces zero.
+statement ok
+DELETE FROM inner_items;
+
+query I
+SELECT o.id FROM outer_items o WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT n FROM (
+            SELECT n FROM (SELECT count(*) AS n FROM inner_items i WHERE i.id = o.id) w1
+            WHERE n >= 0
+        ) w2 WHERE n = 0
+    ) e
+) ORDER BY o.id;
+----
+1
+2
+4
