@@ -2,14 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Physical query plans and the properties that describe their execution.
+//! Physical query plans and the execution properties
 //!
-//! | Type | Purpose |
-//! | --- | --- |
-//! | [`ExecutionPlan`] | Implements a physical operator that produces a stream of record batches for each output partition. |
-//! | [`PlanProperties`] | Caches properties such as output partitioning, ordering, and boundedness. [`ExecutionPlanProperties`] provides access to them. |
-//! | [`ReplaceChildrenOptions`] | Controls whether to recompute plan properties when replacing an operator's inputs. |
-//! | [`WindowLookahead`] | Describes how many input rows a window operator needs to produce its first few output rows when pushing down a limit. |
+//! - [`ExecutionPlan`] core physical operator trait.
+//! - [`PlanProperties`] / [`ExecutionPlanProperties`] caches properties such as output partitioning, ordering,
+//!   and boundedness.
 
 pub use crate::display::{DefaultDisplay, DisplayAs, DisplayFormatType, VerboseDisplay};
 use crate::distribution_requirements::InputDistributionRequirements;
@@ -483,9 +480,11 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         self.with_new_children(children)
     }
 
-    /// Reset this node's internal state for sequential reuse. To reset an
-    /// entire plan after execution, call [`reset_plan_states`]. See
-    /// [Concurrent execution and plan reuse](ExecutionPlan#concurrent-execution-and-plan-reuse).
+    /// Reset this node's internal state for sequential reuse.
+    ///
+    /// To reset an entire plan after execution, you must use [`reset_plan_states`]. See
+    /// [Concurrent execution and plan
+    /// reuse](ExecutionPlan#concurrent-execution-and-plan-reuse) for more details
     ///
     /// This method is called when an [`ExecutionPlan`] needs to be re-executed,
     /// such as in recursive queries. Unlike [`ExecutionPlan::replace_children`], this method
@@ -2048,13 +2047,22 @@ pub fn check_not_null_constraints(
     Ok(batch)
 }
 
-/// Prepare a plan for its next execution by calling [`ExecutionPlan::reset_state`]
-/// on each node. Call this after the previous execution finishes and use the
+/// Prepare a plan for its next execution.
+///
+/// Call this after the previous execution completely finishes and use the
 /// returned plan for the next run.
 ///
-/// An example is `CrossJoinExec`, which loads the left table into memory and stores it in the plan.
-/// However, if the data of the left table is derived from the work table, it will become outdated
-/// as the work table changes. When the next iteration executes this plan again, we must clear the left table.
+/// Even though this function may return a new `Arc`, the returned plan may
+/// share state with the original plan. Thus, the returned plan may not be used
+/// concurrently with the original plan or other plans derived from it. See
+/// [Concurrent execution and plan
+/// reuse](ExecutionPlan#concurrent-execution-and-plan-reuse) for more details.
+///
+/// For example, `CrossJoinExec`, loads the left table into memory and stores it
+/// in the plan. The left table must be cleared before the plan can run with new
+/// data, otherwise the left table will be outdated as the work table changes.
+///
+/// See [`ExecutionPlan::reset_state`] for more details.
 ///
 /// # Limitations
 ///
@@ -2062,12 +2070,6 @@ pub fn check_not_null_constraints(
 /// recursive term between iterations is a supported use of this function.
 /// [#19905](https://github.com/apache/datafusion/issues/19905) tracks known
 /// issues with recursive work tables and dynamic filters during plan reuse.
-///
-/// A reset can modify state shared with the original plan or other reset
-/// copies. For example, a hash join can clear a dynamic filter in place while
-/// a scan still holds a reference to it. See
-/// [Concurrent execution and plan reuse](ExecutionPlan#concurrent-execution-and-plan-reuse).
-///
 pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|plan| {
         let new_plan = Arc::clone(&plan).reset_state()?;
