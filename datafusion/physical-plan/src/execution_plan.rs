@@ -2,6 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+//! Physical query plans and the properties that describe their execution.
+//!
+//! | Type | Purpose |
+//! | --- | --- |
+//! | [`ExecutionPlan`] | Implements a physical operator that produces a stream of record batches for each output partition. |
+//! | [`PlanProperties`] | Caches properties such as output partitioning, ordering, and boundedness. [`ExecutionPlanProperties`] provides access to them. |
+//! | [`ReplaceChildrenOptions`] | Controls whether to recompute plan properties when replacing an operator's inputs. |
+//! | [`WindowLookahead`] | Describes how many input rows a window operator needs to produce its first few output rows when pushing down a limit. |
+
 pub use crate::display::{DefaultDisplay, DisplayAs, DisplayFormatType, VerboseDisplay};
 use crate::distribution_requirements::InputDistributionRequirements;
 use crate::filter_pushdown::{
@@ -70,8 +79,6 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// details on partitioning and the [execution overview] for how polling these
 /// streams drives the plan.
 ///
-/// [execution overview]: https://docs.rs/datafusion/latest/datafusion/#execution
-///
 /// # Properties
 ///
 /// Methods such as [`Self::schema`] and [`Self::properties`] communicate
@@ -85,26 +92,25 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// return value from [`displayable`] in addition to the (normally
 /// quite verbose) `Debug` output.
 ///
-/// [`execute`]: ExecutionPlan::execute
-/// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
-/// [`required_input_ordering`]: ExecutionPlan::required_input_ordering
+/// # Concurrent execution and plan reuse
 ///
-/// # Plan reuse
+/// You can execute w different output partitions concurrently for the same
+/// `ExecutionPlan`. Some `ExecutionPlan`s share state across partitions or
+/// other `ExecutionPlan`s, such as a hash join's hash table, or [dynamic
+/// filters].
 ///
-/// Within one execution, different output partitions can run concurrently.
-/// Operators can share state across those partitions, such as a hash join's
-/// build side.
+/// Concurrent execution of the same output partition is NOT SUPPORTED. To reuse
+/// an `ExecutionPlan`:
 ///
-/// For **sequential reuse**, wait for the current execution to finish, call
-/// [`reset_plan_states`], and execute the returned plan. See its
-/// [limitations](reset_plan_states#limitations) for dynamic filters and recursive queries.
+/// 1. wait for the current execution to finish (all partition
+///    streams have returned `None` to signal end of stream).
+/// 2. call [`reset_plan_states`] to prepare the plan for a new execution
 ///
-/// **Independent executions** of the same physical plan are currently unsupported.
-/// Cloning its [`Arc`] shares the same operators, and plans returned by
-/// [`reset_plan_states`] can still share mutable state with the original.
-/// For independent concurrent executions, create a physical plan for each run.
-/// See [#19351](https://github.com/apache/datafusion/issues/19351) for the
-/// proposal to reuse a cached plan across independent executions.
+/// Concurrent executions of the same physical plan is not supported. This is
+/// due `ExecutionPlan`s potentially sharing mutable state, so concurrent
+/// executions of the same plan can  result in data races such as a hash join's
+/// hash table being built by one execution while being probed by another. See
+/// [#19351] for more details and current status.
 ///
 /// # Examples
 ///
@@ -112,6 +118,13 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// [`memory_pool_execution_plan.rs`] which shows how to implement a custom
 /// `ExecutionPlan` with memory tracking and spilling support.
 ///
+/// [execution overview]: https://docs.rs/datafusion/latest/datafusion/#execution
+/// [`execute`]: ExecutionPlan::execute
+/// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
+/// [`required_input_ordering`]: ExecutionPlan::required_input_ordering
+/// [dynamic filters]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/
+/// [limitations]: reset_plan_states#limitations
+/// [#19351]: https://github.com/apache/datafusion/issues/19351
 /// [`datafusion-examples`]: https://github.com/apache/datafusion/tree/main/datafusion-examples
 /// [`memory_pool_execution_plan.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/execution_monitoring/memory_pool_execution_plan.rs
 pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
@@ -471,7 +484,8 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     }
 
     /// Reset this node's internal state for sequential reuse. To reset an
-    /// entire plan after execution, call [`reset_plan_states`].
+    /// entire plan after execution, call [`reset_plan_states`]. See
+    /// [Concurrent execution and plan reuse](ExecutionPlan#concurrent-execution-and-plan-reuse).
     ///
     /// This method is called when an [`ExecutionPlan`] needs to be re-executed,
     /// such as in recursive queries. Unlike [`ExecutionPlan::replace_children`], this method
@@ -526,7 +540,7 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
 
     /// Begin execution of `partition`, returning a [`Stream`] of
     /// [`RecordBatch`]es.
-    /// See [plan reuse](ExecutionPlan#plan-reuse) before starting another
+    /// See [plan reuse](ExecutionPlan#concurrent-execution-and-plan-reuse) before starting another
     /// execution of the same plan.
     ///
     /// # Notes
@@ -2051,7 +2065,8 @@ pub fn check_not_null_constraints(
 ///
 /// A reset can modify state shared with the original plan or other reset
 /// copies. For example, a hash join can clear a dynamic filter in place while
-/// a scan still holds a reference to it. See [plan reuse](ExecutionPlan#plan-reuse).
+/// a scan still holds a reference to it. See
+/// [Concurrent execution and plan reuse](ExecutionPlan#concurrent-execution-and-plan-reuse).
 ///
 pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|plan| {
