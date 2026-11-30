@@ -552,7 +552,7 @@ Array Overlap: true if the arrays have at least one element in common. Equivalen
 [`array_has_any`](scalar_functions.md#array_has_any).
 
 ```sql
-> SELECT make_array(1,2) && make_array(2,3);
+> SELECT [1,2] && [2,3];
 +----------------------------------------------------------------------------+
 | array_has_any(make_array(Int64(1),Int64(2)),make_array(Int64(2),Int64(3))) |
 +----------------------------------------------------------------------------+

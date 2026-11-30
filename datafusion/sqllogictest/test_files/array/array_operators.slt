@@ -118,10 +118,10 @@ physical_plan
 
 # array overlap operator on List, LargeList and FixedSizeList
 query BBBB
-select make_array(1,2) && make_array(2,3),
-       make_array(1,2) && make_array(3,4),
-       arrow_cast(make_array(1,2), 'LargeList(Int64)') && arrow_cast(make_array(2,3), 'LargeList(Int64)'),
-       arrow_cast(make_array(1,2), 'FixedSizeList(2, Int64)') && make_array(3,4);
+select [1,2] && [2,3],
+       [1,2] && [3,4],
+       arrow_cast([1,2], 'LargeList(Int64)') && arrow_cast([2,3], 'LargeList(Int64)'),
+       arrow_cast([1,2], 'FixedSizeList(2, Int64)') && [3,4];
 ----
 true false true false
 
