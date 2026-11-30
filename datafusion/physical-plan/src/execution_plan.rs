@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Physical query plans and the execution properties
+//! Physical query plans and execution properties.
 //!
 //! - [`ExecutionPlan`] core physical operator trait.
 //! - [`PlanProperties`] / [`ExecutionPlanProperties`] caches properties such as output partitioning, ordering,
@@ -67,14 +67,14 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// Represent nodes in the DataFusion Physical Plan.
 ///
 /// # Execution
-/// See the [execution overview] for a high level description of how the
-/// physical plan is executed using streams.
+///
+/// See the [execution overview] for a high-level description of
+/// physical plan execution.
 ///
 /// Calling [`execute`] produces an `async` [`SendableRecordBatchStream`] of
 /// [`RecordBatch`] that incrementally computes a partition of the
 /// `ExecutionPlan`'s output from its input. See [`Partitioning`] for more
-/// details on partitioning and the [execution overview] for how polling these
-/// streams drives the plan.
+/// details on partitioning.
 ///
 /// # Properties
 ///
@@ -96,18 +96,18 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// other `ExecutionPlan`s, such as a hash join's hash table, or [dynamic
 /// filters].
 ///
-/// Concurrent execution of the same output partition is NOT SUPPORTED. To reuse
-/// an `ExecutionPlan`:
+/// Concurrent execution of the same output partition is unsupported. To reuse
+/// an `ExecutionPlan` sequentially:
 ///
-/// 1. wait for the current execution to finish (all partition
-///    streams have returned `None` to signal end of stream).
-/// 2. call [`reset_plan_states`] to prepare the plan for a new execution
+/// 1. Wait for the current execution to finish. When consuming the full output,
+///    this means polling each partition stream until it returns `None`.
+/// 2. Call [`reset_plan_states`] and execute the returned plan. See its
+///    [limitations] for dynamic filters and recursive queries.
 ///
-/// Concurrent executions of the same physical plan is not supported. This is
-/// due `ExecutionPlan`s potentially sharing mutable state, so concurrent
-/// executions of the same plan can  result in data races such as a hash join's
-/// hash table being built by one execution while being probed by another. See
-/// [#19351] for more details and current status.
+/// Independent concurrent executions of the same physical plan are currently
+/// unsupported. Cloning the plan's [`Arc`] shares its mutable state. For
+/// example, a scan could discard matching rows if another execution updates
+/// its dynamic filter. [#19351] tracks support for independent execution.
 ///
 /// # Examples
 ///
@@ -482,7 +482,7 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
 
     /// Reset this node's internal state for sequential reuse.
     ///
-    /// To reset an entire plan after execution, you must use [`reset_plan_states`]. See
+    /// To reset an entire plan after execution, call [`reset_plan_states`]. See
     /// [Concurrent execution and plan reuse] for more details.
     ///
     /// This method is called when an [`ExecutionPlan`] needs to be re-executed,
@@ -495,11 +495,9 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// necessarily resetting any internal state. Implementations that require resetting of some
     /// internal state should override this method to provide the necessary logic.
     ///
-    /// This method should *not* reset state recursively for children, as it is
-    /// expected that it will be called from within a walk of the execution plan
-    /// tree as is done by [`reset_plan_states`]. Implementations should only
-    /// reset their own state, and not assume that this method or was already
-    /// called on each child.
+    /// Reset only this node's state. [`reset_plan_states`] visits each child
+    /// separately. Implementations should work regardless of whether a child
+    /// has already been reset.
     ///
     /// Note to implementers: unlike [`ExecutionPlan::replace_children`] this method does not accept new children as an argument,
     /// thus it is expected that any cached plan properties will remain valid after the reset.
@@ -2051,7 +2049,7 @@ pub fn check_not_null_constraints(
 
 /// Prepare a plan for its next execution.
 ///
-/// Call this after the previous execution completely finishes and use the
+/// Call this after the previous execution finishes and use the
 /// returned plan for the next run.
 ///
 /// Even though this function may return a new `Arc`, the returned plan may
@@ -2059,9 +2057,9 @@ pub fn check_not_null_constraints(
 /// concurrently with the original plan or other plans derived from it. See
 /// [Concurrent execution and plan reuse] for more details.
 ///
-/// For example, `CrossJoinExec`, loads the left table into memory and stores it
-/// in the plan. The left table must be cleared before the plan can run with new
-/// data, otherwise the left table will be outdated as the work table changes.
+/// For example, `CrossJoinExec` caches its left input. If that input comes
+/// from a recursive query's work table, resetting the join lets the next
+/// iteration read the updated rows.
 ///
 /// See [`ExecutionPlan::reset_state`] for more details.
 ///

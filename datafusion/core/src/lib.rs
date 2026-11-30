@@ -423,7 +423,7 @@
 //! [`ArrayRef`]: arrow::array::ArrayRef
 //! [`Stream`]: futures::stream::Stream
 //!
-//! See [`ExecutionPlan`] documentation for more details and the [implementors
+//! See [`ExecutionPlan`] for details on plan execution and reuse, and the [implementors
 //! of `ExecutionPlan`] for a list of physical operators available in DataFusion.
 //!
 //! [`RepartitionExec`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/repartition/struct.RepartitionExec.html
