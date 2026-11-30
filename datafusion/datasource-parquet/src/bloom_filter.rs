@@ -8,9 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::struct_field_statistics::struct_field_leaf;
 use arrow::array::{ArrayRef, BooleanArray};
 use datafusion_common::{Column, ScalarValue};
-use datafusion_physical_expr_common::pruning::PruningStatistics;
+use datafusion_physical_expr_common::pruning::{PruningStatistics, StatsExpr};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::data_type::Decimal;
@@ -23,6 +24,9 @@ use parquet::data_type::Decimal;
 pub struct BloomFilterStatistics {
     /// Per-column Bloom filters keyed by predicate column name.
     column_sbbf: HashMap<String, ColumnBloomFilter>,
+    /// Bloom filters for expressions with their own statistics (such as
+    /// struct fields), by the leaf that the expression is bound to.
+    expr_sbbf: Vec<(usize, ColumnBloomFilter)>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,12 +49,57 @@ impl BloomFilterStatistics {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             column_sbbf: HashMap::with_capacity(capacity),
+            expr_sbbf: vec![],
         }
     }
 
     /// Returns true if no per-column Bloom filters have been loaded.
     pub fn is_empty(&self) -> bool {
-        self.column_sbbf.is_empty()
+        self.column_sbbf.is_empty() && self.expr_sbbf.is_empty()
+    }
+
+    /// Add the Bloom filter of the Parquet leaf `leaf`, for the expressions
+    /// whose binding names it as their bloom filter leaf.
+    pub(crate) fn insert_for_leaf(
+        &mut self,
+        leaf: usize,
+        sbbf: Sbbf,
+        ty: Type,
+        type_length: i32,
+    ) {
+        self.expr_sbbf.push((
+            leaf,
+            ColumnBloomFilter {
+                sbbf,
+                physical_type: ty,
+                type_length,
+            },
+        ));
+    }
+
+    /// `Some(false)` if `filter` proves that none of `values` is present,
+    /// otherwise `None` (unknown). Never `Some(true)`: a bloom filter cannot
+    /// prove that a value is present.
+    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
+    fn contains(
+        filter: &ColumnBloomFilter,
+        values: &HashSet<ScalarValue>,
+    ) -> BooleanArray {
+        // Bloom filters are probabilistic data structures that can return false
+        // positives (i.e. it might return true even if the value is not
+        // present) however, the bloom filter will return `false` if the value is
+        // definitely not present.
+        let known_not_present = Self::is_known_not_present(
+            &filter.sbbf,
+            values,
+            &filter.physical_type,
+            filter.type_length,
+        );
+        // Given the bloom filter is probabilistic, we can't be sure that
+        // the row group actually contains the values. Return `None` to
+        // indicate this uncertainty
+        let contains = if known_not_present { Some(false) } else { None };
+        BooleanArray::from(vec![contains])
     }
 
     /// Add a Bloom filter for the specified column, along with the column's
@@ -210,28 +259,18 @@ impl PruningStatistics for BloomFilterStatistics {
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
         let column_bloom_filter = self.column_sbbf.get(column.name.as_str())?;
+        Some(Self::contains(column_bloom_filter, values))
+    }
 
-        // Bloom filters are probabilistic data structures that can return false
-        // positives (i.e. it might return true even if the value is not
-        // present) however, the bloom filter will return `false` if the value is
-        // definitely not present.
-        let known_not_present = Self::is_known_not_present(
-            &column_bloom_filter.sbbf,
-            values,
-            &column_bloom_filter.physical_type,
-            column_bloom_filter.type_length,
-        );
-
-        let contains = if known_not_present {
-            Some(false)
-        } else {
-            // Given the bloom filter is probabilistic, we can't be sure that
-            // the row group actually contains the values. Return `None` to
-            // indicate this uncertainty
-            None
-        };
-
-        Some(BooleanArray::from(vec![contains]))
+    /// Like [`Self::contained`], for an expression with its own bloom filter.
+    fn contained_for_expr(
+        &self,
+        expr: &StatsExpr,
+        values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        let leaf = struct_field_leaf(expr)?.leaf;
+        let (_, filter) = self.expr_sbbf.iter().find(|(l, _)| *l == leaf)?;
+        Some(Self::contains(filter, values))
     }
 }
 
@@ -250,6 +289,7 @@ mod tests {
     use bytes::{BufMut, BytesMut};
     use datafusion_common::Result;
     use datafusion_expr::{Expr, col, lit};
+    use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::planner::logical2physical;
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
@@ -259,7 +299,7 @@ mod tests {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     fn build_test_pruning_predicate(
-        expr: Arc<dyn datafusion_physical_plan::PhysicalExpr>,
+        expr: Arc<dyn PhysicalExpr>,
         schema: Schema,
     ) -> PruningPredicate {
         PruningPredicateBuilder::new()

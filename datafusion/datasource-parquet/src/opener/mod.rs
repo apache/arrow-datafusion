@@ -21,7 +21,7 @@ use crate::push_decoder::{
     RowFilterContext, RowGroupPruner, RowGroupReverser,
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
-use crate::struct_field_statistics::StructFieldMatcher;
+use crate::struct_field_statistics::{StructFieldMatcher, struct_field_leaf};
 use crate::{
     Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
     ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
@@ -1536,21 +1536,32 @@ impl RowGroupsPrunedParquetOpen {
                 reader_metadata,
             );
 
-            let parquet_columns = predicate
-                .literal_columns()
+            // Bloom filters of columns, and of struct fields from the leaf
+            // that their statistics key is bound to.
+            let parquet_schema = builder.parquet_schema();
+            let columns = predicate.literal_columns().into_iter().filter_map(|name| {
+                let (leaf, _) = parquet_column(
+                    parquet_schema,
+                    &prepared.physical_file_schema,
+                    &name,
+                )?;
+                Some((BloomFilterKey::Column(name), leaf))
+            });
+            let exprs = predicate.literal_exprs().into_iter().filter_map(|expr| {
+                let leaf = struct_field_leaf(&expr)?.leaf;
+                Some((BloomFilterKey::Leaf(leaf), leaf))
+            });
+            let mut bloom_filter_leaves = columns.chain(exprs).collect::<Vec<_>>();
+            // Expressions that read the same leaf share its bloom filter.
+            let mut seen_leaves = HashSet::new();
+            bloom_filter_leaves.retain(|(key, leaf)| {
+                !matches!(key, BloomFilterKey::Leaf(_)) || seen_leaves.insert(*leaf)
+            });
+            let bloom_filter_leaves = bloom_filter_leaves
                 .into_iter()
-                .filter_map(|column_name| {
-                    let (column_idx, _) = parquet_column(
-                        builder.parquet_schema(),
-                        &prepared.physical_file_schema,
-                        &column_name,
-                    )?;
-                    Some((
-                        column_name,
-                        column_idx,
-                        builder.parquet_schema().column(column_idx).physical_type(),
-                        builder.parquet_schema().column(column_idx).type_length(),
-                    ))
+                .map(|(key, leaf)| {
+                    let descr = parquet_schema.column(leaf);
+                    (key, leaf, descr.physical_type(), descr.type_length())
                 })
                 .collect::<Vec<_>>();
 
@@ -1563,31 +1574,36 @@ impl RowGroupsPrunedParquetOpen {
                     continue;
                 }
                 let mut bloom_filter_stats =
-                    BloomFilterStatistics::with_capacity(parquet_columns.len());
+                    BloomFilterStatistics::with_capacity(bloom_filter_leaves.len());
                 let mut pruned = false;
 
-                for (column_name, column_idx, physical_type, type_length) in
-                    &parquet_columns
-                {
-                    let bf: Sbbf = match builder
-                        .get_row_group_column_bloom_filter(idx, *column_idx)
-                        .await
-                    {
-                        Ok(Some(bf)) => bf,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            debug!("Ignoring error reading bloom filter: {e}");
-                            prepared.file_metrics.predicate_evaluation_errors.add(1);
-                            continue;
-                        }
-                    };
+                for (key, leaf, physical_type, type_length) in &bloom_filter_leaves {
+                    let bf: Sbbf =
+                        match builder.get_row_group_column_bloom_filter(idx, *leaf).await
+                        {
+                            Ok(Some(bf)) => bf,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                debug!("Ignoring error reading bloom filter: {e}");
+                                prepared.file_metrics.predicate_evaluation_errors.add(1);
+                                continue;
+                            }
+                        };
 
-                    bloom_filter_stats.insert(
-                        column_name.clone(),
-                        bf,
-                        *physical_type,
-                        *type_length,
-                    );
+                    match key {
+                        BloomFilterKey::Column(name) => bloom_filter_stats.insert(
+                            name.clone(),
+                            bf,
+                            *physical_type,
+                            *type_length,
+                        ),
+                        BloomFilterKey::Leaf(leaf) => bloom_filter_stats.insert_for_leaf(
+                            *leaf,
+                            bf,
+                            *physical_type,
+                            *type_length,
+                        ),
+                    }
 
                     if self.row_groups.prune_row_group_with_bloom_filters(
                         idx,
@@ -1614,6 +1630,15 @@ impl RowGroupsPrunedParquetOpen {
 
         Ok(self)
     }
+}
+
+/// What a Bloom filter read for row group pruning belongs to.
+enum BloomFilterKey {
+    /// A column of the file schema, by name.
+    Column(String),
+    /// The leaf of an expression with its own statistics, such as a struct
+    /// field. The bloom filter statistics find it through the binding.
+    Leaf(usize),
 }
 
 impl RowGroupsPrunedParquetOpen {
