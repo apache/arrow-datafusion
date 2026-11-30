@@ -182,13 +182,11 @@ pub trait ObjectStoreRegistry: Send + Sync + std::fmt::Debug + 'static {
     /// handed an [`ObjectStore`], such as `FileFormat::infer_schema`, find the
     /// identity of that store, for example to key the file metadata cache.
     /// Returning `None` is always correct, and makes such callers skip work
-    /// that needs the store's identity.
+    /// that needs the store's identity, such as caching file metadata.
     ///
-    /// The default implementation returns `None`.
-    #[expect(unused_variables)]
-    fn get_store_url(&self, store: &Arc<dyn ObjectStore>) -> Option<ObjectStoreUrl> {
-        None
-    }
+    /// A registry that wraps another registry should forward this call to
+    /// it, so that such callers keep working.
+    fn get_store_url(&self, store: &Arc<dyn ObjectStore>) -> Option<ObjectStoreUrl>;
 }
 
 /// The default [`ObjectStoreRegistry`]
