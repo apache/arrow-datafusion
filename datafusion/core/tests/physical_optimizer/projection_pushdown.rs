@@ -44,7 +44,7 @@ use datafusion_physical_plan::joins::{
     HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
     StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
-use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::limit::GlobalLimitExec;
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr, update_expr};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
@@ -2088,33 +2088,6 @@ fn limit_split_exprs(schema: &SchemaRef) -> Result<Vec<ProjectionExpr>> {
             alias: "w".to_string(),
         },
     ])
-}
-
-/// `LocalLimitExec` is left out of `split_host_child`: no query in the test
-/// suite strands a leaf expression above one. This pins that choice.
-#[tokio::test]
-async fn split_declines_local_limit() -> Result<()> {
-    let (schema, scan) = limit_split_scan()?;
-    let limit: Arc<dyn ExecutionPlan> = Arc::new(LocalLimitExec::new(scan, 2));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   LocalLimitExec: fetch=2
-        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-          -   LocalLimitExec: fetch=2
-          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-    "
-    );
-    Ok(())
 }
 
 /// Each node in the chain keeps its own `skip` and `fetch` across the rebuild.

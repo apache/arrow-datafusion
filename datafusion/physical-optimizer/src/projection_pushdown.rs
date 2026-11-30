@@ -515,6 +515,9 @@ fn leaf_column_name(index: usize) -> String {
 /// reference its input's columns and must output them unchanged, or the outer
 /// projection's column indices would point at the wrong columns. The arms are
 /// an allowlist: satisfying that is necessary, not sufficient.
+/// `LocalLimitExec` satisfies it too but is deliberately not an arm: it is only
+/// there before `LimitPushdown` folds its fetch into the scan, and no query in
+/// the suite leaves a leaf above one by then.
 fn split_host_child(node: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
     if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
         // Hash and Range partitioning reference columns by index, which would
