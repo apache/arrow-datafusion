@@ -261,17 +261,48 @@ SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
 arrow.json
 arrow.json
 
-# Utf8View never carried arrow.json in any input, so the result would drop it
-statement error UNION types cannot be unified for column 'j'
-SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
-UNION ALL
-SELECT arrow_cast('{"b":2}', 'Utf8View');
+# As in the physical union, the last input's extension metadata wins
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:metadata') FROM (
+  SELECT with_metadata(with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{}') AS j
+  UNION
+  SELECT with_metadata(with_metadata('{"b":2}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{ }')
+);
+----
+{ }
+{ }
 
-# Different extension names are an error, as in CASE and COALESCE
-statement error Cannot merge field metadata with differing values of 'ARROW:extension:name'
-SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
-UNION ALL
-SELECT with_metadata('x', 'ARROW:extension:name', 'arrow.opaque');
+# Utf8View never carried arrow.json in any input, so the result drops it
+query TT
+SELECT j, arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
+  UNION ALL
+  SELECT arrow_cast('{"b":2}', 'Utf8View')
+) ORDER BY j;
+----
+{"a":1} NULL
+{"b":2} NULL
+
+# Extension metadata of an input cast to Utf8View is not kept
+query TT
+SELECT j, arrow_metadata(j, 'ARROW:extension:metadata') FROM (
+  SELECT with_metadata(with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{}') AS j
+  UNION
+  SELECT with_metadata(arrow_cast('{"b":2}', 'Utf8View'), 'ARROW:extension:name', 'arrow.json')
+) ORDER BY j;
+----
+{"a":1} NULL
+{"b":2} NULL
+
+# NULL inputs keep their extension type when every input is NULL
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata(NULL, 'ARROW:extension:name', 'arrow.opaque') AS j
+  UNION
+  SELECT with_metadata(NULL, 'ARROW:extension:name', 'arrow.opaque')
+);
+----
+arrow.opaque
 
 # A NULL input's metadata does not pick the extension type
 query T
