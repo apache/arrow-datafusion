@@ -31,7 +31,8 @@ use datafusion_common::utils::{
     extract_row_at_idx_to_buf, get_row_at_idx,
 };
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, arrow_datafusion_err, internal_err,
+    DataFusionError, Result, ScalarValue, arrow_datafusion_err, internal_datafusion_err,
+    internal_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{
@@ -412,8 +413,14 @@ impl AggregateUDFImpl for FirstValue {
 struct FirstLastGroupsAccumulator<S: ValueState> {
     // ================ state ===========
     state: S,
-    // Ordering values of each group's winner.
-    orderings: GroupOrderings,
+    // Ordering values of each group's winner. Built on first use: the
+    // aggregation creates an accumulator per partition, for the partial and
+    // the final stage, one after another while the plan starts, and many of
+    // them never see a row. Building `OrderingRows` (row converter and null
+    // row) costs microseconds, which showed up in short queries.
+    orderings: Option<GroupOrderings>,
+    // Ordering types as planned, to build `orderings`.
+    ordering_dtypes: Vec<DataType>,
     // At the beginning, `is_sets[group_idx]` is false, which means `first` is not seen yet.
     // Once we see the first value, we set the `is_sets[group_idx]` flag
     is_sets: BooleanBufferBuilder,
@@ -463,14 +470,12 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         pick_first_in_group: bool,
         is_input_pre_ordered: bool,
     ) -> Result<Self> {
-        let sort_options = get_sort_options(&ordering_req);
-        let orderings = GroupOrderings::try_new(ordering_dtypes, &sort_options)?;
-
         Ok(Self {
             ordering_req,
             ignore_nulls,
             state,
-            orderings,
+            orderings: None,
+            ordering_dtypes: ordering_dtypes.to_vec(),
             is_sets: BooleanBufferBuilder::new(0),
             extreme_of_each_group_buf: (Vec::new(), BooleanBufferBuilder::new(0)),
             extreme_buf_dirty: false,
@@ -480,72 +485,66 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         })
     }
 
-    fn resize_states(&mut self, new_size: usize) {
+    /// The orderings, built on first use.
+    fn orderings(&mut self) -> Result<&mut GroupOrderings> {
+        let orderings = match self.orderings.take() {
+            Some(orderings) => orderings,
+            None => GroupOrderings::try_new(
+                &self.ordering_dtypes,
+                &get_sort_options(&self.ordering_req),
+            )?,
+        };
+        Ok(self.orderings.insert(orderings))
+    }
+
+    /// The orderings once an update built them (tests).
+    #[cfg(test)]
+    fn built_orderings(&self) -> &GroupOrderings {
+        self.orderings
+            .as_ref()
+            .expect("orderings are built by the first update")
+    }
+
+    fn resize_states(&mut self, new_size: usize) -> Result<()> {
         self.state.resize(new_size);
-        self.orderings.resize(new_size);
+        self.orderings()?.resize(new_size)?;
         self.is_sets.resize(new_size);
 
         self.extreme_of_each_group_buf.0.resize(new_size, 0);
         self.extreme_of_each_group_buf.1.resize(new_size);
+        Ok(())
     }
 
-    /// Makes each batch row of `winners` (`(group_idx, idx_in_batch)`, at most
-    /// one per group) the group's winner when it beats the stored one (strictly,
-    /// so ties keep the stored winner), or always when `replace`.
+    /// Which candidates replace a group's stored winner when the input is
+    /// not known to be ordered.
+    fn update_if_better(&self) -> Update {
+        if self.pick_first_in_group {
+            Update::IfEarlier
+        } else {
+            Update::IfLater
+        }
+    }
+
+    /// Makes the candidates `(group_idx, idx_in_batch)` (at most one per
+    /// group) their groups' winners as `update` says.
     fn update_winners(
         &mut self,
         ordering_cols: &[ArrayRef],
         vals: &ArrayRef,
-        winners: &[(usize, usize)],
-        replace: bool,
+        candidates: &[(usize, usize)],
+        update: Update,
     ) -> Result<()> {
-        if winners.is_empty() {
-            return Ok(());
-        }
-        let pick_first = self.pick_first_in_group;
-        let beats = |current_vs_new: std::cmp::Ordering| {
-            if pick_first {
-                current_vs_new.is_gt()
-            } else {
-                current_vs_new.is_lt()
-            }
+        let Some(orderings) = &mut self.orderings else {
+            return internal_err!("FIRST_VALUE/LAST_VALUE: orderings not built");
         };
-        match &mut self.orderings {
-            GroupOrderings::Rows(r) => {
-                let rows = r.encode(ordering_cols, winners)?;
-                for (i, &(group_idx, idx)) in winners.iter().enumerate() {
-                    let new = rows.row(i);
-                    let new = new.as_ref();
-                    if replace
-                        || !self.is_sets.get_bit(group_idx)
-                        || beats(r.get(group_idx).cmp(new))
-                    {
-                        self.state.update(group_idx, vals, idx)?;
-                        self.is_sets.set_bit(group_idx, true);
-                        r.set(group_idx, new)?;
-                    }
-                }
-            }
-            GroupOrderings::Scalars(sc) => {
-                let mut buf = Vec::with_capacity(ordering_cols.len());
-                for &(group_idx, idx) in winners {
-                    extract_row_at_idx_to_buf(ordering_cols, idx, &mut buf)?;
-                    if replace
-                        || !self.is_sets.get_bit(group_idx)
-                        || beats(compare_rows(
-                            &sc.rows[group_idx],
-                            &buf,
-                            &sc.sort_options,
-                        )?)
-                    {
-                        self.state.update(group_idx, vals, idx)?;
-                        self.is_sets.set_bit(group_idx, true);
-                        sc.set(group_idx, &buf);
-                    }
-                }
-            }
-        }
-        Ok(())
+        let state = &mut self.state;
+        orderings.update_winners(
+            ordering_cols,
+            candidates,
+            &mut self.is_sets,
+            update,
+            |group_idx, idx| state.update(group_idx, vals, idx),
+        )
     }
 
     /// Removes the emitted groups; their orderings are returned (one array
@@ -562,7 +561,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
 
         Ok((
             self.state.take(emit_to)?,
-            self.orderings.take(emit_to, orderings)?,
+            self.orderings()?.take(emit_to, orderings)?,
             state::take_need(&mut self.is_sets, emit_to),
         ))
     }
@@ -740,7 +739,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
             .iter()
             .map(|&g| (g, self.extreme_of_each_group_buf.0[g]))
             .collect();
-        self.update_winners(&values_and_order_cols[1..], vals, &winners, true)?;
+        self.update_winners(&values_and_order_cols[1..], vals, &winners, Update::Always)?;
         // Restore the all-false invariant by clearing only the touched bits.
         for &group_idx in &touched {
             self.extreme_of_each_group_buf.1.set_bit(group_idx, false);
@@ -761,7 +760,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
-        self.resize_states(total_num_groups);
+        self.resize_states(total_num_groups)?;
 
         if self.is_input_pre_ordered {
             return self.update_batch_pre_ordered(
@@ -782,7 +781,8 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             vals,
             None,
         )?;
-        self.update_winners(&values_and_order_cols[1..], vals, &winners, false)
+        let update = self.update_if_better();
+        self.update_winners(&values_and_order_cols[1..], vals, &winners, update)
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
@@ -807,7 +807,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> Result<()> {
-        self.resize_states(total_num_groups);
+        self.resize_states(total_num_groups)?;
 
         let Some((is_set_arr, val_and_order_cols)) = values.split_last() else {
             return internal_err!("Empty row in FIRST_VALUE");
@@ -823,13 +823,14 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             vals,
             Some(is_set_arr),
         )?;
-        self.update_winners(&val_and_order_cols[1..], vals, &winners, false)
+        let update = self.update_if_better();
+        self.update_winners(&val_and_order_cols[1..], vals, &winners, update)
     }
 
     fn size(&self) -> usize {
         self.state.size()
             + self.is_sets.capacity() / 8 // capacity is in bits, so convert to bytes
-            + self.orderings.size()
+            + self.orderings.as_ref().map_or(0, GroupOrderings::size)
             + self.extreme_of_each_group_buf.0.capacity() * size_of::<usize>()
             + self.extreme_of_each_group_buf.1.capacity() / 8
     }
@@ -846,7 +847,9 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         // The orderings of groups emitted with `EmitTo::First` can leave
         // capacity behind as well.
         self.extreme_of_each_group_buf.0.shrink_to_fit();
-        self.orderings.shrink_to_fit();
+        if let Some(orderings) = &mut self.orderings {
+            orderings.shrink_to_fit();
+        }
     }
 
     fn convert_to_state(
@@ -863,21 +866,53 @@ enum GroupOrderings {
     /// Arrow row format: comparing two orderings is a byte comparison and no
     /// [`ScalarValue`] is built per group.
     Rows(OrderingRows),
-    /// [`ScalarValue`]s compared with `compare_rows`, for ordering types whose
-    /// row encoding does not order like `compare_rows` (nested and union
-    /// types) or does not decode back to the planned type.
+    /// [`ScalarValue`]s compared with `compare_rows`, for the ordering types
+    /// [`row_comparable`] rejects.
     Scalars(ScalarOrderings),
 }
 
-/// Whether the arrow row encoding of `t` orders exactly like
-/// `compare_rows` over [`ScalarValue`]s: flat types, and dictionaries of them.
+/// Whether `t` can be stored in the arrow row format: its encoding orders
+/// exactly like `compare_rows` over [`ScalarValue`]s (flat types, and
+/// dictionaries of them, but not nested or union types), and its rows decode
+/// back to `t`.
+///
+/// Decoding hydrates dictionaries, and `cast` packs the values into a
+/// dictionary again, except for `Boolean`, `Duration` and `Interval` values.
+/// Such dictionaries are rare, but a pandas `category` column of booleans
+/// arrives as `Dictionary(Int8, Boolean)`.
 fn row_comparable(t: &DataType) -> bool {
     use DataType::*;
     match t {
         Boolean | Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView
         | FixedSizeBinary(_) => true,
-        Dictionary(_, v) => !matches!(v.as_ref(), Dictionary(_, _)) && row_comparable(v),
+        Dictionary(_, v) => match v.as_ref() {
+            Dictionary(_, _) | Boolean | Duration(_) | Interval(_) => false,
+            v => row_comparable(v),
+        },
         t => t.is_primitive(),
+    }
+}
+
+/// Which candidates [`GroupOrderings::update_winners`] makes winners. A
+/// group without a winner takes any candidate.
+#[derive(Clone, Copy)]
+enum Update {
+    /// Every candidate: the input is ordered, so a later row always wins.
+    Always,
+    /// A candidate ordered strictly before the stored winner (`FIRST_VALUE`);
+    /// ties keep the stored winner.
+    IfEarlier,
+    /// A candidate ordered strictly after the stored winner (`LAST_VALUE`).
+    IfLater,
+}
+
+impl Update {
+    fn replaces(self, stored_vs_candidate: std::cmp::Ordering) -> bool {
+        match self {
+            Self::Always => true,
+            Self::IfEarlier => stored_vs_candidate.is_gt(),
+            Self::IfLater => stored_vs_candidate.is_lt(),
+        }
     }
 }
 
@@ -894,11 +929,65 @@ impl GroupOrderings {
         )?))
     }
 
-    fn resize(&mut self, n: usize) {
+    fn resize(&mut self, n: usize) -> Result<()> {
         match self {
             Self::Rows(r) => r.resize(n),
-            Self::Scalars(s) => s.resize(n),
+            Self::Scalars(s) => {
+                s.resize(n);
+                Ok(())
+            }
         }
+    }
+
+    /// Stores the ordering of each candidate `(group_idx, idx_in_batch)` (at
+    /// most one per group) that `update` lets replace its group's winner,
+    /// marks the group in `is_sets` and calls `on_win(group_idx,
+    /// idx_in_batch)`, which updates the value.
+    fn update_winners(
+        &mut self,
+        ordering_cols: &[ArrayRef],
+        candidates: &[(usize, usize)],
+        is_sets: &mut BooleanBufferBuilder,
+        update: Update,
+        mut on_win: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Rows(r) => {
+                let rows = r.encode(ordering_cols, candidates)?;
+                for (i, &(group_idx, idx)) in candidates.iter().enumerate() {
+                    let new = rows.row(i);
+                    let new = new.as_ref();
+                    if !is_sets.get_bit(group_idx)
+                        || update.replaces(r.get(group_idx).cmp(new))
+                    {
+                        on_win(group_idx, idx)?;
+                        is_sets.set_bit(group_idx, true);
+                        r.set(group_idx, new)?;
+                    }
+                }
+            }
+            Self::Scalars(sc) => {
+                let mut buf = Vec::with_capacity(ordering_cols.len());
+                for &(group_idx, idx) in candidates {
+                    extract_row_at_idx_to_buf(ordering_cols, idx, &mut buf)?;
+                    if !is_sets.get_bit(group_idx)
+                        || update.replaces(compare_rows(
+                            &sc.rows[group_idx],
+                            &buf,
+                            &sc.sort_options,
+                        )?)
+                    {
+                        on_win(group_idx, idx)?;
+                        is_sets.set_bit(group_idx, true);
+                        sc.set(group_idx, &buf);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn take(&mut self, emit_to: EmitTo, decode: bool) -> Result<Vec<ArrayRef>> {
@@ -1035,13 +1124,149 @@ enum RowStorage {
     /// Every encoded row has the same width (fixed-width ordering types):
     /// the rows lie back to back.
     Fixed { width: usize, data: Vec<u8> },
-    /// One reusable buffer per group; `heap` is the sum of their capacities.
-    Var { rows: Vec<Vec<u8>>, heap: usize },
+    /// Rows of different widths (string or binary orderings).
+    Var(VarRows),
+}
+
+/// Variable-width rows in blocks of bytes, each group's row in its slot.
+///
+/// A row that outgrows its slot is appended to the last block, and the rows
+/// are rewritten into new blocks when more than a quarter of the written bytes
+/// hold no row, so a `set` costs amortized O(row length). Blocks never
+/// reallocate: a full block is followed by a new one (twice as large, up to
+/// [`VAR_ROWS_MAX_BLOCK`]), so growing neither copies the rows nor holds two
+/// copies of them, and the spare capacity is at most one block.
+#[derive(Default)]
+struct VarRows {
+    blocks: Vec<Vec<u8>>,
+    slots: Vec<Slot>,
+    /// Sum of the blocks' capacities.
+    block_bytes: usize,
+    /// Bytes written to the blocks.
+    written: usize,
+    /// Bytes of `written` that hold no row.
+    unused: usize,
+}
+
+/// A group's row: `len` bytes at `offset` in block `block`, which has room
+/// for `cap` bytes there.
+#[derive(Clone, Copy)]
+struct Slot {
+    block: u32,
+    offset: u32,
+    len: u32,
+    cap: u32,
+}
+
+const VAR_ROWS_MIN_BLOCK: usize = 1 << 10;
+const VAR_ROWS_MAX_BLOCK: usize = 1 << 20;
+
+fn row_len_u32(row: &[u8]) -> Result<u32> {
+    u32::try_from(row.len()).map_err(|_| {
+        internal_datafusion_err!(
+            "FIRST_VALUE/LAST_VALUE: ordering row of {} bytes",
+            row.len()
+        )
+    })
+}
+
+impl VarRows {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Appends `row` (of `len` bytes) to the last block, or to a new one when
+    /// it does not fit.
+    fn append(&mut self, row: &[u8], len: u32) -> Slot {
+        let fits = self
+            .blocks
+            .last()
+            .is_some_and(|b| b.capacity() - b.len() >= row.len());
+        if !fits {
+            let next = self.blocks.last().map_or(VAR_ROWS_MIN_BLOCK, |b| {
+                (b.capacity() * 2).min(VAR_ROWS_MAX_BLOCK)
+            });
+            let block = Vec::with_capacity(next.max(row.len()));
+            self.block_bytes += block.capacity();
+            self.blocks.push(block);
+        }
+        let block = self.blocks.len() - 1;
+        let b = &mut self.blocks[block];
+        let offset = b.len();
+        b.extend_from_slice(row);
+        self.written += row.len();
+        // A block holds at most `max(VAR_ROWS_MAX_BLOCK, len)` bytes, so the
+        // offset of a row that fits in it fits in `u32` as well.
+        Slot {
+            block: block as u32,
+            offset: offset as u32,
+            len,
+            cap: len,
+        }
+    }
+
+    fn push_n(&mut self, row: &[u8], n: usize) -> Result<()> {
+        let len = row_len_u32(row)?;
+        for _ in 0..n {
+            let slot = self.append(row, len);
+            self.slots.push(slot);
+        }
+        Ok(())
+    }
+
+    fn bytes(&self, s: Slot) -> &[u8] {
+        let offset = s.offset as usize;
+        &self.blocks[s.block as usize][offset..offset + s.len as usize]
+    }
+
+    fn get(&self, i: usize) -> &[u8] {
+        self.bytes(self.slots[i])
+    }
+
+    fn set(&mut self, i: usize, row: &[u8]) -> Result<()> {
+        let len = row_len_u32(row)?;
+        let slot = self.slots[i];
+        if len <= slot.cap {
+            let offset = slot.offset as usize;
+            self.blocks[slot.block as usize][offset..offset + row.len()]
+                .copy_from_slice(row);
+            self.unused = self.unused + slot.len as usize - row.len();
+            self.slots[i].len = len;
+        } else {
+            self.unused += slot.len as usize;
+            self.slots[i] = self.append(row, len);
+        }
+        if self.unused * 4 > self.written {
+            self.compact(0);
+        }
+        Ok(())
+    }
+
+    /// The rows of the first `n` groups.
+    fn rows(&self, n: usize) -> impl Iterator<Item = &[u8]> {
+        self.slots[..n].iter().map(|&s| self.bytes(s))
+    }
+
+    /// Drops the first `n` groups and rewrites the other rows back to back
+    /// into new blocks.
+    fn compact(&mut self, n: usize) {
+        let old = std::mem::take(self);
+        let mut slots = Vec::with_capacity(old.slots.len() - n);
+        for &s in &old.slots[n..] {
+            slots.push(self.append(old.bytes(s), s.len));
+        }
+        self.slots = slots;
+    }
+
+    fn size(&self) -> usize {
+        self.block_bytes
+            + self.blocks.capacity() * size_of::<Vec<u8>>()
+            + self.slots.capacity() * size_of::<Slot>()
+    }
 }
 
 impl OrderingRows {
-    /// `None` when the encoding does not decode back to `dtypes` (for example
-    /// a dictionary whose values cannot be packed again by `cast`).
+    /// `None` when arrow's row format does not support `dtypes`.
     fn try_new(
         dtypes: &[DataType],
         sort_options: &[SortOptions],
@@ -1066,38 +1291,27 @@ impl OrderingRows {
                 data: Vec::new(),
             }
         } else {
-            RowStorage::Var {
-                rows: Vec::new(),
-                heap: 0,
-            }
+            RowStorage::Var(VarRows::default())
         };
-        let rows = Self {
+        Ok(Some(Self {
             converter,
             dtypes: dtypes.to_vec(),
             null_row,
             storage,
-        };
-        // Probe the round trip once, so `state` cannot fail on a type later.
-        if rows
-            .decode(std::iter::once(rows.null_row.as_slice()))
-            .is_err()
-        {
-            return Ok(None);
-        }
-        Ok(Some(rows))
+        }))
     }
 
     fn len(&self) -> usize {
         match &self.storage {
             RowStorage::Fixed { width, data } => data.len() / width,
-            RowStorage::Var { rows, .. } => rows.len(),
+            RowStorage::Var(v) => v.len(),
         }
     }
 
-    fn resize(&mut self, n: usize) {
+    fn resize(&mut self, n: usize) -> Result<()> {
         let len = self.len();
         if n <= len {
-            return;
+            return Ok(());
         }
         match &mut self.storage {
             RowStorage::Fixed { data, .. } => {
@@ -1105,11 +1319,9 @@ impl OrderingRows {
                     data.extend_from_slice(&self.null_row);
                 }
             }
-            RowStorage::Var { rows, heap } => {
-                rows.resize_with(n, || self.null_row.clone());
-                *heap += (n - len) * self.null_row.len();
-            }
+            RowStorage::Var(v) => v.push_n(&self.null_row, n - len)?,
         }
+        Ok(())
     }
 
     fn get(&self, group_idx: usize) -> &[u8] {
@@ -1117,7 +1329,7 @@ impl OrderingRows {
             RowStorage::Fixed { width, data } => {
                 &data[group_idx * width..(group_idx + 1) * width]
             }
-            RowStorage::Var { rows, .. } => &rows[group_idx],
+            RowStorage::Var(v) => v.get(group_idx),
         }
     }
 
@@ -1132,13 +1344,7 @@ impl OrderingRows {
                 }
                 data[group_idx * *width..(group_idx + 1) * *width].copy_from_slice(row);
             }
-            RowStorage::Var { rows, heap } => {
-                let buf = &mut rows[group_idx];
-                let old = buf.capacity();
-                buf.clear();
-                buf.extend_from_slice(row);
-                *heap = *heap - old + buf.capacity();
-            }
+            RowStorage::Var(v) => v.set(group_idx, row)?,
         }
         Ok(())
     }
@@ -1157,11 +1363,6 @@ impl OrderingRows {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(self.converter.convert_columns(&cols)?)
-    }
-
-    /// Decodes encoded rows, one array per ORDER BY expression.
-    fn decode<'a>(&self, rows: impl Iterator<Item = &'a [u8]>) -> Result<Vec<ArrayRef>> {
-        decode_rows(&self.converter, &self.dtypes, rows)
     }
 
     /// Removes the emitted groups; decodes their orderings when `decode`.
@@ -1193,28 +1394,25 @@ impl OrderingRows {
                     }
                 }
             }
-            RowStorage::Var { rows, heap } => {
-                let taken = emit_to.take_needed(rows);
-                *heap -= taken.iter().map(Vec::capacity).sum::<usize>();
+            RowStorage::Var(v) => {
                 if decode {
-                    out =
-                        decode_rows(converter, dtypes, taken.iter().map(Vec::as_slice))?;
+                    out = decode_rows(converter, dtypes, v.rows(n))?;
+                }
+                match emit_to {
+                    EmitTo::All => *v = VarRows::default(),
+                    EmitTo::First(_) => v.compact(n),
                 }
             }
         }
         Ok(out)
     }
 
-    /// Releases the capacity of emitted groups' rows and of variable-width
-    /// rows that once held a longer winner.
+    /// Releases the capacity of emitted groups' rows and the unused bytes
+    /// between variable-width rows.
     fn shrink_to_fit(&mut self) {
         match &mut self.storage {
             RowStorage::Fixed { data, .. } => data.shrink_to_fit(),
-            RowStorage::Var { rows, heap } => {
-                rows.shrink_to_fit();
-                rows.iter_mut().for_each(Vec::shrink_to_fit);
-                *heap = rows.iter().map(Vec::capacity).sum();
-            }
+            RowStorage::Var(v) => v.compact(0),
         }
     }
 
@@ -1224,9 +1422,7 @@ impl OrderingRows {
             + self.dtypes.capacity() * size_of::<DataType>()
             + match &self.storage {
                 RowStorage::Fixed { data, .. } => data.capacity(),
-                RowStorage::Var { rows, heap } => {
-                    rows.capacity() * size_of::<Vec<u8>>() + heap
-                }
+                RowStorage::Var(v) => v.size(),
             }
     }
 
@@ -1238,10 +1434,7 @@ impl OrderingRows {
             + self.dtypes.capacity() * size_of::<DataType>()
             + match &self.storage {
                 RowStorage::Fixed { data, .. } => data.capacity(),
-                RowStorage::Var { rows, .. } => {
-                    rows.capacity() * size_of::<Vec<u8>>()
-                        + rows.iter().map(Vec::capacity).sum::<usize>()
-                }
+                RowStorage::Var(v) => v.size(),
             }
     }
 }
@@ -2545,8 +2738,8 @@ mod tests {
             3,
         )?;
         assert_eq!(
-            group_acc.orderings.size(),
-            group_acc.orderings.compute_size()
+            group_acc.built_orderings().size(),
+            group_acc.built_orderings().compute_size()
         );
 
         let state = group_acc.state(EmitTo::All)?;
@@ -2559,15 +2752,15 @@ mod tests {
         assert_eq!(state, expected_state);
 
         assert_eq!(
-            group_acc.orderings.size(),
-            group_acc.orderings.compute_size()
+            group_acc.built_orderings().size(),
+            group_acc.built_orderings().compute_size()
         );
 
         group_acc.merge_batch(&state, &[0, 1, 2], 3)?;
 
         assert_eq!(
-            group_acc.orderings.size(),
-            group_acc.orderings.compute_size()
+            group_acc.built_orderings().size(),
+            group_acc.built_orderings().compute_size()
         );
 
         val_with_orderings.clear();
@@ -2588,8 +2781,8 @@ mod tests {
         assert_eq!(eval_result, &expect);
 
         assert_eq!(
-            group_acc.orderings.size(),
-            group_acc.orderings.compute_size()
+            group_acc.built_orderings().size(),
+            group_acc.built_orderings().compute_size()
         );
 
         Ok(())
@@ -2639,38 +2832,38 @@ mod tests {
                 100,
             )?;
             assert_eq!(
-                group_acc.orderings.size(),
-                group_acc.orderings.compute_size()
+                group_acc.built_orderings().size(),
+                group_acc.built_orderings().compute_size()
             );
 
             group_acc.state(EmitTo::First(2))?;
             assert_eq!(
-                group_acc.orderings.size(),
-                group_acc.orderings.compute_size()
+                group_acc.built_orderings().size(),
+                group_acc.built_orderings().compute_size()
             );
 
             let s = group_acc.state(EmitTo::All)?;
             assert_eq!(
-                group_acc.orderings.size(),
-                group_acc.orderings.compute_size()
+                group_acc.built_orderings().size(),
+                group_acc.built_orderings().compute_size()
             );
 
             group_acc.merge_batch(&s, &Vec::from_iter(0..s[0].len()), 100)?;
             assert_eq!(
-                group_acc.orderings.size(),
-                group_acc.orderings.compute_size()
+                group_acc.built_orderings().size(),
+                group_acc.built_orderings().compute_size()
             );
 
             group_acc.evaluate(EmitTo::First(2))?;
             assert_eq!(
-                group_acc.orderings.size(),
-                group_acc.orderings.compute_size()
+                group_acc.built_orderings().size(),
+                group_acc.built_orderings().compute_size()
             );
 
             group_acc.evaluate(EmitTo::All)?;
             assert_eq!(
-                group_acc.orderings.size(),
-                group_acc.orderings.compute_size()
+                group_acc.built_orderings().size(),
+                group_acc.built_orderings().compute_size()
             );
         }
 
@@ -4249,7 +4442,7 @@ mod tests {
             true,
             false,
         )?;
-        assert!(matches!(acc.orderings, GroupOrderings::Rows(_)));
+        assert!(matches!(acc.orderings()?, GroupOrderings::Rows(_)));
         let ts = |v: Vec<i64>| -> ArrayRef {
             Arc::new(
                 PrimitiveArray::<TimestampMicrosecondType>::from(v).with_timezone("UTC"),
@@ -4274,7 +4467,10 @@ mod tests {
             None,
             3,
         )?;
-        assert_eq!(acc.orderings.size(), acc.orderings.compute_size());
+        assert_eq!(
+            acc.built_orderings().size(),
+            acc.built_orderings().compute_size()
+        );
 
         let state = acc.state(EmitTo::First(2))?;
         assert_eq!(
@@ -4288,7 +4484,10 @@ mod tests {
             state[3].as_ref(),
             &BooleanArray::from(vec![true, true]) as &dyn Array
         );
-        assert_eq!(acc.orderings.size(), acc.orderings.compute_size());
+        assert_eq!(
+            acc.built_orderings().size(),
+            acc.built_orderings().compute_size()
+        );
 
         // The group that had no winner is now group 0.
         acc.update_batch(&[i64s(vec![7]), ts(vec![1]), i64s(vec![0])], &[0], None, 2)?;
@@ -4297,7 +4496,10 @@ mod tests {
             result.as_ref(),
             &Int64Array::from(vec![Some(7), None]) as &dyn Array
         );
-        assert_eq!(acc.orderings.size(), acc.orderings.compute_size());
+        assert_eq!(
+            acc.built_orderings().size(),
+            acc.built_orderings().compute_size()
+        );
         Ok(())
     }
 
@@ -4321,7 +4523,7 @@ mod tests {
             false,
             false,
         )?;
-        assert!(matches!(acc.orderings, GroupOrderings::Rows(_)));
+        assert!(matches!(acc.orderings()?, GroupOrderings::Rows(_)));
         let strs = |v: Vec<Option<&str>>| -> ArrayRef { Arc::new(StringArray::from(v)) };
         let i64s = |v: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(v)) };
         // LAST_VALUE under DESC NULLS LAST: the smallest string, NULL last of all.
@@ -4340,14 +4542,20 @@ mod tests {
             None,
             2,
         )?;
-        assert_eq!(acc.orderings.size(), acc.orderings.compute_size());
+        assert_eq!(
+            acc.built_orderings().size(),
+            acc.built_orderings().compute_size()
+        );
         let state = acc.state(EmitTo::All)?;
         assert_eq!(
             state[0].as_ref(),
             &Int64Array::from(vec![4, 2]) as &dyn Array
         );
         assert_eq!(&state[1], &strs(vec![Some("a"), None]));
-        assert_eq!(acc.orderings.size(), acc.orderings.compute_size());
+        assert_eq!(
+            acc.built_orderings().size(),
+            acc.built_orderings().compute_size()
+        );
 
         let dict_t =
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Boolean));
@@ -4363,7 +4571,7 @@ mod tests {
             true,
             false,
         )?;
-        assert!(matches!(acc.orderings, GroupOrderings::Scalars(_)));
+        assert!(matches!(acc.orderings()?, GroupOrderings::Scalars(_)));
         let dict: ArrayRef =
             Arc::new(arrow::array::DictionaryArray::<Int32Type>::try_new(
                 arrow::array::Int32Array::from(vec![1, 0]),
@@ -4427,11 +4635,11 @@ mod tests {
             values.extend(ordering_cols);
             let mut acc = new_acc()?;
             acc.update_batch(&values, &Vec::from_iter(0..n), None, n)?;
-            let full = acc.orderings.size();
+            let full = acc.built_orderings().size();
             acc.state(EmitTo::First(emit))?;
             acc.shrink_to_fit();
-            let kept = acc.orderings.size();
-            assert_eq!(kept, acc.orderings.compute_size());
+            let kept = acc.built_orderings().size();
+            assert_eq!(kept, acc.built_orderings().compute_size());
 
             // A fresh accumulator holding only the kept groups.
             let mut fresh = new_acc()?;
@@ -4440,7 +4648,7 @@ mod tests {
             fresh.update_batch(&rest, &Vec::from_iter(0..n - emit), None, n - emit)?;
             fresh.shrink_to_fit();
             let ctx = format!("{dtypes:?} emit {emit}: full {full}, kept {kept}");
-            assert!(kept <= fresh.orderings.size() + 64, "{ctx}");
+            assert!(kept <= fresh.built_orderings().size() + 64, "{ctx}");
             assert!(kept < full, "{ctx}");
             if emit == n - 1 {
                 // The value state keeps its capacity when it shifts its kept
@@ -4479,7 +4687,8 @@ mod tests {
         Ok(())
     }
 
-    /// `shrink_to_fit` trims a variable-width row that held a longer winner.
+    /// The bytes of a variable-width row that held a longer winner are
+    /// released once they are most of the buffer.
     #[test]
     fn test_group_acc_shrink_var_rows() -> Result<()> {
         let schema = Schema::new(vec![
@@ -4506,10 +4715,12 @@ mod tests {
                 1,
             )?;
         }
-        let before = acc.orderings.size();
+        assert!(acc.built_orderings().size() < 4096);
         acc.shrink_to_fit();
-        assert_eq!(acc.orderings.size(), acc.orderings.compute_size());
-        assert!(acc.orderings.size() + 4000 < before);
+        assert_eq!(
+            acc.built_orderings().size(),
+            acc.built_orderings().compute_size()
+        );
         let state = acc.state(EmitTo::All)?;
         assert_eq!(state[0].as_ref(), &Int64Array::from(vec![2]) as &dyn Array);
         assert_eq!(
@@ -4561,7 +4772,7 @@ mod tests {
                 Ok(if pick_first { ord.is_gt() } else { ord.is_lt() })
             };
             let mut acc = new_acc(options, pick_first)?;
-            uses_rows = matches!(acc.orderings, GroupOrderings::Rows(_));
+            uses_rows = matches!(acc.orderings()?, GroupOrderings::Rows(_));
             let mut expected = 0;
             for i in 0..col.len() {
                 acc.update_batch(&row(i), &[0], None, 1)?;
@@ -4818,6 +5029,133 @@ mod tests {
         Ok(())
     }
 
+    /// Every type `row_comparable` accepts decodes back to itself, also as
+    /// dictionary values with any key type; the dictionaries it rejects
+    /// because `cast` cannot pack their values do fail to decode.
+    #[test]
+    fn test_row_comparable_types_round_trip() -> Result<()> {
+        use DataType::*;
+        use arrow::datatypes::{IntervalUnit, TimeUnit};
+        let units = [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ];
+        let mut values = vec![
+            Boolean,
+            Int8,
+            Int16,
+            Int32,
+            Int64,
+            UInt8,
+            UInt16,
+            UInt32,
+            UInt64,
+            Float16,
+            Float32,
+            Float64,
+            Date32,
+            Date64,
+            Time32(TimeUnit::Second),
+            Time32(TimeUnit::Millisecond),
+            Time64(TimeUnit::Microsecond),
+            Time64(TimeUnit::Nanosecond),
+            Decimal32(9, 2),
+            Decimal64(18, 2),
+            Decimal128(38, 2),
+            Decimal256(76, 2),
+            Utf8,
+            LargeUtf8,
+            Utf8View,
+            Binary,
+            LargeBinary,
+            BinaryView,
+            FixedSizeBinary(3),
+            Interval(IntervalUnit::YearMonth),
+            Interval(IntervalUnit::DayTime),
+            Interval(IntervalUnit::MonthDayNano),
+        ];
+        for unit in units {
+            values.push(Timestamp(unit, None));
+            values.push(Timestamp(unit, Some("+01:00".into())));
+            values.push(Duration(unit));
+        }
+        let keys = [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64];
+        let mut types = values.clone();
+        for k in &keys {
+            for v in &values {
+                types.push(Dictionary(Box::new(k.clone()), Box::new(v.clone())));
+            }
+        }
+        for t in &types {
+            let decoded = OrderingRows::try_new(
+                std::slice::from_ref(t),
+                &[SortOptions::default()],
+            )?
+            .ok_or_else(|| internal_datafusion_err!("{t} not supported"))
+            .and_then(|r| {
+                decode_rows(&r.converter, &r.dtypes, [r.null_row.as_slice()].into_iter())
+            });
+            if row_comparable(t) {
+                assert_eq!(decoded?[0].data_type(), t);
+            } else {
+                assert!(decoded.is_err(), "{t}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows that shrink, grow within their slot and outgrow it, emits of the
+    /// first groups and compaction keep every group's row.
+    #[test]
+    fn test_var_rows() -> Result<()> {
+        let mut v = VarRows::default();
+        let mut model: Vec<Vec<u8>> = vec![];
+        let check = |v: &VarRows, model: &[Vec<u8>]| {
+            assert_eq!(v.len(), model.len());
+            for (i, m) in model.iter().enumerate() {
+                assert_eq!(v.get(i), m.as_slice());
+            }
+            let used: usize = v.slots.iter().map(|s| s.len as usize).sum();
+            assert_eq!(v.written - v.unused, used);
+            assert!(v.unused * 4 <= v.written);
+            assert_eq!(
+                v.block_bytes,
+                v.blocks.iter().map(Vec::capacity).sum::<usize>()
+            );
+        };
+        v.push_n(b"null", 5)?;
+        model.resize(5, b"null".to_vec());
+        check(&v, &model);
+        // Deterministic mix of lengths, so rows shrink, regrow and move; one
+        // row larger than a block gets a block of its own.
+        for step in 0..2000usize {
+            let i = (step * 7) % model.len();
+            let len = if step == 1000 {
+                VAR_ROWS_MAX_BLOCK + 3
+            } else {
+                (step * 13) % 300
+            };
+            let row: Vec<u8> = (0..len).map(|b| (b + step) as u8).collect();
+            v.set(i, &row)?;
+            model[i] = row;
+            check(&v, &model);
+            if step % 100 == 99 {
+                v.push_n(b"null", 3)?;
+                model.extend([b"null".to_vec(), b"null".to_vec(), b"null".to_vec()]);
+                v.compact(2);
+                model.drain(..2);
+                check(&v, &model);
+                assert_eq!(v.unused, 0);
+            }
+        }
+        // Blocks never reallocate, so their capacity stays within one block
+        // (and the large row) of the bytes written.
+        assert!(v.block_bytes <= v.written + 2 * VAR_ROWS_MAX_BLOCK + 3);
+        Ok(())
+    }
+
     /// A batch whose dictionary is much larger than its winners only encodes
     /// the referenced values, with the same results.
     #[test]
@@ -4848,6 +5186,56 @@ mod tests {
         assert_eq!(rows.row(0), all.row(0));
         assert_eq!(rows.row(1), all.row(2));
         check_orderings_like_scalars(&dict)?;
+        Ok(())
+    }
+
+    /// The orderings are built by the first update, not by `try_new`; an
+    /// accumulator that never sees a row still emits typed, empty state.
+    #[test]
+    fn test_group_acc_orderings_built_on_first_use() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("o", DataType::Int64, true),
+        ]);
+        let keys = [("s", SortOptions::default()), ("o", SortOptions::default())];
+        let dtypes = [DataType::Utf8, DataType::Int64];
+        let new_acc = || {
+            FirstLastGroupsAccumulator::try_new(
+                PrimitiveValueState::<Int64Type>::new(DataType::Int64),
+                sort_exprs(&schema, &keys),
+                false,
+                &dtypes,
+                true,
+                false,
+            )
+        };
+
+        let mut acc = new_acc()?;
+        assert!(acc.orderings.is_none());
+        let state = acc.state(EmitTo::All)?;
+        let types: Vec<_> = state.iter().map(|a| a.data_type().clone()).collect();
+        assert_eq!(
+            types,
+            vec![
+                DataType::Int64,
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Boolean
+            ]
+        );
+        assert!(state.iter().all(|a| a.is_empty()));
+
+        let mut acc = new_acc()?;
+        let values: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["b", "a"])),
+            Arc::new(Int64Array::from(vec![1, 2])),
+        ];
+        acc.update_batch(&values, &[0, 0], None, 1)?;
+        assert!(matches!(acc.orderings, Some(GroupOrderings::Rows(_))));
+        let value = acc.evaluate(EmitTo::All)?;
+        assert_eq!(value.as_ref(), &Int64Array::from(vec![2]) as &dyn Array);
         Ok(())
     }
 }
