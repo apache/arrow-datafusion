@@ -549,5 +549,57 @@ async fn fully_ordered_context(
     Ok(Arc::new(Mutex::new(ctx)))
 }
 
-criterion_group!(benches, criterion_benchmark, fully_ordered);
+/// Runs `aggregate` over a struct with a string field, grouped by an
+/// unordered key so that the final stage merges every group's state.
+/// `{value}` in `aggregate` is the struct. The `Utf8` case is the control
+/// for the `Utf8View` case.
+fn nested_view_group(c: &mut Criterion, group_name: &str, aggregate: &str) {
+    const GROUPS: usize = 16_000;
+    let rt = Runtime::new().unwrap();
+    let ctx = Arc::new(Mutex::new(SessionContext::new()));
+    let mut group = c.benchmark_group(group_name);
+    group.sample_size(10);
+    for (name, field) in [
+        ("struct_utf8", "'a string over 12 bytes'"),
+        (
+            "struct_utf8view",
+            "arrow_cast('a string over 12 bytes', 'Utf8View')",
+        ),
+    ] {
+        let aggregate = aggregate.replace("{value}", &format!("struct({field})"));
+        let sql = format!(
+            "SELECT count(c) FROM ( \
+               SELECT {aggregate} AS c \
+               FROM generate_series(1, {GROUPS}) GROUP BY value::text \
+             )"
+        );
+        group.bench_function(name, |b| b.iter(|| query(ctx.clone(), &rt, &sql)));
+    }
+    group.finish();
+}
+
+/// A `Utf8View` field once made the `first_value` merge quadratic in the
+/// number of groups (#27390).
+fn first_last_nested_view(c: &mut Criterion) {
+    nested_view_group(c, "first_last_nested_view", "first_value({value})");
+}
+
+/// `nth_value` has no `GroupsAccumulator`, so it runs through
+/// `GroupsAccumulatorAdapter`. A `Utf8View` field once made its final
+/// stage quadratic in the number of groups (#27851).
+fn nth_value_nested_view(c: &mut Criterion) {
+    nested_view_group(
+        c,
+        "nth_value_nested_view",
+        "nth_value({value}, 1 ORDER BY value)",
+    );
+}
+
+criterion_group!(
+    benches,
+    criterion_benchmark,
+    fully_ordered,
+    first_last_nested_view,
+    nth_value_nested_view
+);
 criterion_main!(benches);
