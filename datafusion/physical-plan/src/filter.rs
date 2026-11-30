@@ -425,13 +425,15 @@ impl FilterExec {
             // aggregate output without min/max, as in `HAVING sum(l_quantity)
             // > 300` in TPC-H Q18. The heuristic estimate below is used then,
             // while the analyzed bounds still narrow the column statistics.
-            let (interval_selectivity, unestimated_conjuncts) = analysis_ctx
+            let (interval_selectivity, unestimated_conjuncts) = match analysis_ctx
                 .as_ref()
                 .and_then(|analysis_ctx| analysis_ctx.selectivity)
-                .map_or_else(
-                    || (1.0, split_conjunction(predicate)),
-                    |selectivity| (selectivity, residual),
-                );
+            {
+                Some(selectivity) => (selectivity, residual),
+                None => (1.0, split_conjunction(predicate)),
+            };
+            // Treat interval and residual estimates as independent even when
+            // both constrain the same column.
             let selectivity = interval_selectivity
                 * compute_fallback_selectivity(
                     &unestimated_conjuncts,
@@ -1235,8 +1237,8 @@ fn holds_each_value_once(column: &ColumnStatistics, num_rows: &Precision<usize>)
 
 /// Heuristic selectivity for conjuncts without an interval estimate.
 ///
-/// For string comparisons and `IN` lists on the same column, use the smallest
-/// estimate so their shared NULL rejection is counted once.
+/// For string comparisons and `IN` lists on the same column, conservatively
+/// use the smallest estimate so their shared NULL rejection is counted once.
 /// For other equalities with a known column NDV, use `1 / NDV`, taking the
 /// larger NDV when both sides have one. Apply the default selectivity once
 /// for all conjuncts without an estimate.
@@ -1247,6 +1249,7 @@ fn compute_fallback_selectivity(
     default_selectivity: u8,
 ) -> f64 {
     let default_selectivity = default_selectivity as f64 / 100.0;
+    // Multiply column estimates in a stable order for reproducible rounding.
     let mut column_selectivities = BTreeMap::<usize, f64>::new();
     let mut selectivity = 1.0;
     let mut has_unhandled = false;
