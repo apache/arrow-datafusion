@@ -14,8 +14,9 @@ use crate::utils::{NamePreserver, merge_into_schema};
 
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::metadata::{coerced_fields_metadata, merge_metadata_for_union};
+use datafusion_common::metadata::merge_metadata_for_union;
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
@@ -1649,40 +1650,6 @@ fn coerce_case_expression(
     Ok(Case::new(case_expr, when_then, else_expr))
 }
 
-/// Rejects UNION inputs whose extension type cannot be kept on the coerced
-/// storage type `coerced`.
-///
-/// TODO(#27383): replace with an extension-aware common type rule.
-fn check_union_extension_type(
-    name: &str,
-    fields: &[&Field],
-    coerced: &DataType,
-) -> Result<()> {
-    // Same rule as CASE and COALESCE: differing extension names are an error,
-    // differing extension metadata bytes are not (#26810).
-    coerced_fields_metadata(fields.iter().copied())?;
-    // NULL inputs are skipped, as in `coerced_fields_metadata`.
-    let Some(extension) = fields
-        .iter()
-        .filter(|f| !f.data_type().is_null())
-        .find_map(|f| f.extension_type_name())
-    else {
-        return Ok(());
-    };
-    // The merged metadata is only valid on a storage type that an input
-    // already carried this extension type on.
-    let keeps_storage = fields
-        .iter()
-        .any(|f| f.extension_type_name() == Some(extension) && f.data_type() == coerced);
-    if !keeps_storage {
-        return plan_err!(
-            "UNION types cannot be unified for column '{name}': extension type \
-            '{extension}' cannot be stored as {coerced}"
-        );
-    }
-    Ok(())
-}
-
 /// Get a common schema that is compatible with all inputs of UNION.
 ///
 /// This method presumes that the wildcard expansion is unneeded, or has already
@@ -1764,15 +1731,29 @@ fn coerce_union_schema_with_schema(
                 .collect();
 
             let datatype = coerce_union_type(input_fields.iter().copied())?;
-            check_union_extension_type(field.name(), &input_fields, &datatype)?;
             let nullable = field.is_nullable()
                 || inputs
                     .iter()
                     .any(|plan| plan.schema().field(i).is_nullable());
-            let mut field = Field::new(field.name().clone(), datatype, nullable);
-            field.set_metadata(merge_metadata_for_union(
+            let mut metadata = merge_metadata_for_union(
                 all_schemas.iter().map(|schema| schema.field(i).metadata()),
-            ));
+            );
+            // Coercion casts each input not stored as `datatype`, and the cast
+            // drops its extension type, so only the other inputs can supply it.
+            // Anything else differs from the physical union's schema (#26915).
+            for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
+                metadata.remove(key);
+                if let Some(value) = input_fields
+                    .iter()
+                    .rev()
+                    .filter(|f| f.data_type() == &datatype)
+                    .find_map(|f| f.metadata().get(key))
+                {
+                    metadata.insert(key, value.clone());
+                }
+            }
+            let mut field = Field::new(field.name().clone(), datatype, nullable);
+            field.set_metadata(metadata);
             Ok((None, field.into()))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2052,35 +2033,44 @@ mod test {
     }
 
     #[test]
-    fn test_coerce_union_incompatible_extension_type() -> Result<()> {
-        let uuid_field = Field::new("id", DataType::FixedSizeBinary(16), false)
-            .with_metadata(std::collections::HashMap::from([(
-                "ARROW:extension:name".to_string(),
-                "arrow.uuid".to_string(),
-            )]));
-        let left_plan = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: false,
-            schema: Arc::new(DFSchema::from_unqualified_fields(
-                vec![uuid_field].into(),
+    fn coerce_union_schema_extension_type() -> Result<()> {
+        use super::coerce_union_schema;
+        use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+        let input = |data_type: DataType, extension: Option<&str>| {
+            let mut field = Field::new("c", data_type, true);
+            if let Some(extension) = extension {
+                field = field.with_metadata(std::collections::HashMap::from([(
+                    EXTENSION_TYPE_NAME_KEY.to_string(),
+                    extension.to_string(),
+                )]));
+            }
+            DFSchema::from_unqualified_fields(
+                vec![field].into(),
                 std::collections::HashMap::new(),
-            )?),
-        }));
-        let right_plan = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: false,
-            schema: Arc::new(DFSchema::from_unqualified_fields(
-                vec![Field::new("id", DataType::Binary, false)].into(),
-                std::collections::HashMap::new(),
-            )?),
-        }));
+            )
+            .map(|schema| {
+                Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(schema),
+                }))
+            })
+        };
 
-        let union = LogicalPlan::Union(Union::try_new_with_loose_types(vec![
-            left_plan, right_plan,
-        ])?);
+        // No input stores arrow.uuid as Binary, so the result drops it
+        let schema = coerce_union_schema(&[
+            input(DataType::FixedSizeBinary(16), Some("arrow.uuid"))?,
+            input(DataType::Binary, None)?,
+        ])?;
+        assert_eq!(schema.field(0).data_type(), &DataType::Binary);
+        assert_eq!(schema.field(0).extension_type_name(), None);
 
-        assert_type_coercion_error(
-            union,
-            "UNION types cannot be unified for column 'id': extension type 'arrow.uuid'",
-        )
+        // A NULL input's extension type does not decide the result
+        let schema = coerce_union_schema(&[
+            input(DataType::Null, Some("arrow.opaque"))?,
+            input(Utf8, Some("arrow.json"))?,
+        ])?;
+        assert_eq!(schema.field(0).extension_type_name(), Some("arrow.json"));
+        Ok(())
     }
 
     #[test]
