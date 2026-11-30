@@ -64,6 +64,57 @@ fn init() {
 }
 
 #[tokio::test]
+async fn window_agg_reserves_buffered_input() {
+    // Each 8 KiB input batch fits on its own. Together they need 128 KiB.
+    TestCase::new()
+        .with_query("SELECT sum(v) OVER () FROM generate_series(1, 16384) AS t(v)")
+        .with_config(
+            SessionConfig::new()
+                .with_batch_size(1024)
+                .with_target_partitions(1),
+        )
+        .with_memory_limit(32 * 1024)
+        .with_expected_errors(vec!["Resources exhausted", "for WindowAggStream[0]"])
+        .run()
+        .await
+}
+
+#[tokio::test]
+async fn window_agg_reserves_shared_input_buffers_once() -> Result<()> {
+    let rows = 8192;
+    let batch = RecordBatch::try_from_iter([(
+        "v",
+        Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
+    )])?;
+    // The 16 slices share one 64 KiB values buffer.
+    let slices = (0..rows)
+        .step_by(512)
+        .map(|i| batch.slice(i, 512))
+        .collect();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(256 * 1024, 1.0)
+        .build_arc()?;
+    let config = SessionConfig::new()
+        .with_batch_size(512)
+        .with_target_partitions(1);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    ctx.register_table(
+        "t",
+        Arc::new(MemTable::try_new(batch.schema(), vec![slices])?),
+    )?;
+    let result = ctx
+        .sql("SELECT sum(v) OVER () FROM t")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        result.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn oom_sort() {
     TestCase::new()
         .with_query("select * from t order by host DESC")

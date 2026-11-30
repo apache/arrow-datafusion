@@ -31,8 +31,10 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::utils::{evaluate_partition_ranges, transpose};
 use datafusion_common::{Result, assert_eq_or_internal_err, plan_err};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, async_try_stream};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
@@ -296,6 +298,8 @@ impl ExecutionPlan for WindowAggExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let batch_size = context.session_config().batch_size();
+        let reservation = MemoryConsumer::new(format!("WindowAggStream[{partition}]"))
+            .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let stream = WindowAggStream::new(
             Arc::clone(&self.schema),
@@ -306,7 +310,7 @@ impl ExecutionPlan for WindowAggExec {
             self.ordered_partition_by_indices.clone(),
             batch_size,
         )?
-        .into_stream();
+        .into_stream(reservation);
         Ok(stream)
     }
 
@@ -576,13 +580,19 @@ impl WindowAggStream {
 }
 
 impl WindowAggStream {
-    fn into_stream(mut self) -> SendableRecordBatchStream {
+    fn into_stream(
+        mut self,
+        reservation: MemoryReservation,
+    ) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
         let metrics = self.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
+            let mut counter = RecordBatchMemoryCounter::new();
             while let Some(batch) = self.input.next().await.transpose()? {
+                reservation.try_grow(counter.count_batch_with_array_overhead(&batch))?;
                 self.batches.push(batch);
             }
+            drop(counter);
             let input_schema = self.input.schema();
             drop(std::mem::replace(
                 &mut self.input,
@@ -590,6 +600,7 @@ impl WindowAggStream {
             ));
             let output = self.compute_aggregates()?;
             self.batches.clear();
+            drop(reservation);
             if let Some(output) = output {
                 debug_assert!(output.num_rows() > 0);
                 for offset in (0..output.num_rows()).step_by(self.batch_size) {
