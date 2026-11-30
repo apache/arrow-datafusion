@@ -306,7 +306,7 @@ impl<T: RowId> JoinHashIndex<T> {
                 groups,
             });
         }
-        let mut groups = MatchedGroupsBuilder::new(keys[0].len(), reservation)?;
+        let mut groups = MatchedGroupsBuilder::new(keys[0].len(), reservation);
         let directory = if let Some(hash_key) = (keys.len() == 1)
             .then(|| integer_hasher(keys[0].data_type()))
             .flatten()

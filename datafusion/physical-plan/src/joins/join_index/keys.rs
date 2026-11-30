@@ -163,7 +163,7 @@ pub(super) fn for_each_hash_chunk(
     random_state: &RandomState,
     // slice size
     hash_chunk_size: usize,
-    mut insert: impl FnMut(usize, &[u64]),
+    mut insert: impl FnMut(usize, &[u64]) -> Result<()>,
 ) -> Result<()> {
     let num_rows = keys[0].len();
     if num_rows == 0 {
@@ -178,7 +178,7 @@ pub(super) fn for_each_hash_chunk(
         // Hash kernels can leave NULL slots untouched in this reusable buffer.
         hashes.fill(0);
         create_hashes(&chunk, random_state, &mut hashes)?;
-        insert(offset, &hashes);
+        insert(offset, &hashes)?;
     }
     Ok(())
 }

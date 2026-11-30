@@ -111,38 +111,52 @@ pub(super) struct MatchedGroupsBuilder<T> {
     /// First build-row ID per group, indexed by group ID.
     first_rows: Vec<T>,
     /// Total rows per group; reused as write cursors in `finish`.
-    counts: Vec<usize>,
+    /// Both are bounded by the build row count, which fits T.
+    counts: Vec<T>,
     /// Subsequent `(group_id, build_row_id)` pairs in input order.
     pending: Vec<(T, T)>,
     /// Memory charge for the temporary buffers.
-    _reservation: MemoryReservation,
+    reservation: MemoryReservation,
+    /// Total number of rows in the build join key array.
+    num_rows: usize,
 }
 
 impl<T: RowId> MatchedGroupsBuilder<T> {
-    pub(super) fn new(num_rows: usize, reservation: &MemoryReservation) -> Result<Self> {
-        // Estimate the memory and update the reservation. The conservative estimation
-        // is on purpose for simplicity.
-        // Each group needs at least two rows; each key's first row is not pending.
-        // E.g. [A, A, A] has one group and two pending rows.
-        let max_groups = num_rows / 2;
-        let max_pending = num_rows.saturating_sub(1);
-        let bytes = max_groups
-            .checked_mul(size_of::<T>() + size_of::<usize>())
-            .and_then(|bytes| {
-                let pending_bytes = max_pending.checked_mul(size_of::<(T, T)>())?;
-                bytes.checked_add(pending_bytes)
-            })
+    pub(super) fn new(num_rows: usize, reservation: &MemoryReservation) -> Self {
+        Self {
+            first_rows: Vec::new(),
+            counts: Vec::new(),
+            pending: Vec::new(),
+            reservation: reservation.new_empty(),
+            num_rows,
+        }
+    }
+
+    /// Update the reservation before growing the vector's capacity.
+    #[inline]
+    fn reserve_for_push<U>(
+        values: &mut Vec<U>,
+        max_capacity: usize,
+        reservation: &MemoryReservation,
+    ) -> Result<()> {
+        if values.len() < values.capacity() {
+            return Ok(());
+        }
+        debug_assert!(values.len() < max_capacity);
+        let capacity = values.capacity().saturating_mul(2).max(4).min(max_capacity);
+        let bytes = (capacity - values.capacity())
+            .checked_mul(size_of::<U>())
             .ok_or_else(|| {
                 exec_datafusion_err!("Join group construction size overflow")
             })?;
-        let reservation = reservation.new_empty();
         reservation.try_grow(bytes)?;
-        Ok(Self {
-            first_rows: Vec::with_capacity(max_groups),
-            counts: Vec::with_capacity(max_groups),
-            pending: Vec::with_capacity(max_pending),
-            _reservation: reservation,
-        })
+        if let Err(error) = values.try_reserve_exact(capacity - values.len()) {
+            reservation.shrink(bytes);
+            return Err(exec_datafusion_err!(
+                "Failed to allocate join group buffer: {error}"
+            ));
+        }
+        Ok(())
     }
 
     /// Whether any key has been promoted from a single row to a group.
@@ -151,19 +165,40 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
     }
 
     /// Add a duplicate row; each build row must be added at most once.
-    pub(super) fn add_duplicate(&mut self, handle: &mut MatchHandle<T>, row: T) {
+    pub(super) fn add_duplicate(
+        &mut self,
+        handle: &mut MatchHandle<T>,
+        row: T,
+    ) -> Result<()> {
+        Self::reserve_for_push(
+            &mut self.pending,
+            self.num_rows.saturating_sub(1),
+            &self.reservation,
+        )?;
         let group = match *handle {
             MatchHandle::One(first) => {
+                Self::reserve_for_push(
+                    &mut self.first_rows,
+                    self.num_rows / 2,
+                    &self.reservation,
+                )?;
+                Self::reserve_for_push(
+                    &mut self.counts,
+                    self.num_rows / 2,
+                    &self.reservation,
+                )?;
                 let group = T::from_index(self.counts.len());
                 self.first_rows.push(first);
-                self.counts.push(1);
+                self.counts.push(T::from_index(1));
                 *handle = MatchHandle::Group(group);
                 group
             }
             MatchHandle::Group(group) => group,
         };
-        self.counts[group.as_index()] += 1;
+        let count = &mut self.counts[group.as_index()];
+        *count = T::from_index(count.as_index() + 1);
         self.pending.push((group, row));
+        Ok(())
     }
 
     /// Pack the collected rows into contiguous [`MatchedGroups`].
@@ -186,15 +221,15 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
         offsets.push(0);
         for (first, count) in self.first_rows.iter().zip(&mut self.counts) {
             let start = *offsets.last().unwrap();
-            offsets.push(start + *count);
+            offsets.push(start + count.as_index());
             rows[start] = *first;
             // Counts become the next write position; no extra scatter cursor.
-            *count = start + 1;
+            *count = T::from_index(start + 1);
         }
         for (group, row) in self.pending {
             let position = &mut self.counts[group.as_index()];
-            rows[*position] = row;
-            *position += 1;
+            rows[position.as_index()] = row;
+            *position = T::from_index(position.as_index() + 1);
         }
         Ok(MatchedGroups { offsets, rows })
     }

@@ -139,7 +139,7 @@ impl<T: RowId> IntegerDirectory<T> {
                                 if null_equality == NullEquality::NullEqualsNull {
                                     match &mut directory.null {
                                         Some(handle) => groups
-                                            .add_duplicate(handle, T::from_index(row)),
+                                            .add_duplicate(handle, T::from_index(row))?,
                                         slot @ None => {
                                             *slot =
                                                 Some(MatchHandle::One(T::from_index(row)))
@@ -157,7 +157,8 @@ impl<T: RowId> IntegerDirectory<T> {
                                 Entry::Occupied(mut entry) => {
                                     let entry = entry.get_mut();
                                     let mut handle = entry.matches();
-                                    groups.add_duplicate(&mut handle, T::from_index(row));
+                                    groups
+                                        .add_duplicate(&mut handle, T::from_index(row))?;
                                     let MatchHandle::Group(group) = handle else {
                                         unreachable!()
                                     };
@@ -173,6 +174,7 @@ impl<T: RowId> IntegerDirectory<T> {
                                 }
                             }
                         }
+                        Ok(())
                     },
                 )?;
             }};

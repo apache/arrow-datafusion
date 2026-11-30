@@ -121,7 +121,7 @@ impl<T: RowId> GeneralDirectory<T> {
                     Entry::Occupied(mut entry) => {
                         let entry = entry.get_mut();
                         let mut handle = entry.matches();
-                        groups.add_duplicate(&mut handle, T::from_index(row));
+                        groups.add_duplicate(&mut handle, T::from_index(row))?;
                         let MatchHandle::Group(group) = handle else {
                             unreachable!()
                         };
@@ -137,6 +137,7 @@ impl<T: RowId> GeneralDirectory<T> {
                     }
                 }
             }
+            Ok(())
         })?;
         Ok(Self {
             table,
