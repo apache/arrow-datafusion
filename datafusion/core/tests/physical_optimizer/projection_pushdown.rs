@@ -14,7 +14,9 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use datafusion_common::config::{ConfigOptions, CsvOptions};
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{JoinSide, JoinType, NullEquality, Result, ScalarValue};
+use datafusion_common::{
+    JoinSide, JoinType, NullEquality, Result, ScalarValue, assert_batches_eq,
+};
 use datafusion_datasource::TableSchemaBuilder;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_execution::object_store::ObjectStoreUrl;
@@ -51,7 +53,7 @@ use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_physical_plan::union::UnionExec;
-use datafusion_physical_plan::{ExecutionPlan, displayable};
+use datafusion_physical_plan::{ExecutionPlan, collect, displayable};
 
 use insta::assert_snapshot;
 
@@ -1977,16 +1979,10 @@ async fn split_declines_hash_repartition() -> Result<()> {
             true,
         ),
     ]));
-    let config = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("test:///").unwrap(),
-        Arc::new(ParquetSource::new(Arc::clone(&schema))),
-    )
-    .with_file(PartitionedFile::new("x".to_string(), 100))
-    .build();
     // Parquet absorbs a leaf projection, so the split would commit here if the
     // partitioning check did not stop it first.
     let hash = Arc::new(RepartitionExec::try_new(
-        DataSourceExec::from_data_source(config),
+        parquet_scan(&schema),
         Partitioning::Hash(vec![col("id", &schema)?], 4),
     )?);
 
@@ -2090,6 +2086,44 @@ fn limit_split_exprs(schema: &SchemaRef) -> Result<Vec<ProjectionExpr>> {
     ])
 }
 
+/// A real five-row Parquet file and the scan the planner builds over it, so a
+/// hand-built chain above it can be *run*, not only formatted.
+async fn five_row_parquet(
+    dir: &tempfile::TempDir,
+) -> Result<(SessionContext, Arc<dyn ExecutionPlan>)> {
+    let path = dir.path().join("leaf_split_rows.parquet");
+    let path = path.to_str().expect("temp path is not utf-8");
+    let ctx = SessionContext::new();
+    ctx.sql(&format!(
+        "COPY (SELECT column1 AS id, column2 AS s FROM VALUES \
+           (1, {{value: 100}}), (2, {{value: 200}}), (3, {{value: 150}}), \
+           (4, {{value: 300}}), (5, {{value: 250}})) \
+         TO '{path}' STORED AS PARQUET"
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.register_parquet("t", path, ParquetReadOptions::default())
+        .await?;
+    let scan = ctx.table("t").await?.create_physical_plan().await?;
+    Ok((ctx, scan))
+}
+
+/// The marker from #27494: `invoke_with_args` is an `exec_err!`, so it returns
+/// rows only if the split put it inside the scan.
+fn marker_exprs() -> Vec<ProjectionExpr> {
+    vec![ProjectionExpr {
+        expr: Arc::new(ScalarFunctionExpr::new(
+            "file_row_index",
+            datafusion_functions::core::file_row_index(),
+            vec![],
+            Arc::new(Field::new("r", DataType::Int64, true)),
+            Arc::new(ConfigOptions::default()),
+        )),
+        alias: "r".to_string(),
+    }]
+}
+
 /// Each node in the chain keeps its own `skip` and `fetch` across the rebuild.
 /// Losing one returns the wrong rows, with no sign of it in the plan.
 ///
@@ -2099,6 +2133,25 @@ fn limit_split_exprs(schema: &SchemaRef) -> Result<Vec<ProjectionExpr>> {
 /// this rule's first pass.
 #[tokio::test]
 async fn split_keeps_each_chain_node_fetch() -> Result<()> {
+    // Neither snapshot can see the failure the issue reports: they do not run
+    // the plan, and a `get_field` leaf returns the same rows whether or not it
+    // reaches the scan. The same chain with the marker leaf does run, and sees
+    // both halves — without the split the marker errors, and a dropped `skip`
+    // comes back as the wrong rows.
+    let dir = tempfile::tempdir()?;
+    let (ctx, scan) = five_row_parquet(&dir).await?;
+    let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 2, None));
+    let projection: Arc<dyn ExecutionPlan> =
+        Arc::new(ProjectionExec::try_new(marker_exprs(), limit)?);
+    let optimized =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::default())?;
+    assert_batches_eq!(
+        [
+            "+---+", "| r |", "+---+", "| 2 |", "| 3 |", "| 4 |", "+---+"
+        ],
+        &collect(optimized, ctx.task_ctx()).await?
+    );
+
     let (schema, scan) = limit_split_scan()?;
     let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 2, None));
     let projection: Arc<dyn ExecutionPlan> =
@@ -2150,10 +2203,29 @@ async fn split_keeps_each_chain_node_fetch() -> Result<()> {
 
 /// A `BufferExec` is not a chain node, but as the *bottom* of the chain it
 /// delegates the swap to its own input, so the leaf still reaches the scan in
-/// one pass. `HashJoinBuffering` inserts it between this rule's two runs, so no
-/// SQL plan has one here.
+/// one pass. Both of its inserters run after this rule's first pass —
+/// `HashJoinBuffering` before the second, `PushdownSort` after it — and no
+/// query in the suite leaves a leaf above one.
 #[tokio::test]
 async fn leaf_reaches_the_scan_below_a_pass_through_node() -> Result<()> {
+    // The snapshot stops at the plan. Running the same chain over a real source
+    // is what shows the marker reached the scan rather than the limit.
+    let dir = tempfile::tempdir()?;
+    let (ctx, scan) = five_row_parquet(&dir).await?;
+    let buffer: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(scan, 4));
+    let limit: Arc<dyn ExecutionPlan> =
+        Arc::new(GlobalLimitExec::new(buffer, 1, Some(3)));
+    let projection: Arc<dyn ExecutionPlan> =
+        Arc::new(ProjectionExec::try_new(marker_exprs(), limit)?);
+    let optimized =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::default())?;
+    assert_batches_eq!(
+        [
+            "+---+", "| r |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
+        ],
+        &collect(optimized, ctx.task_ctx()).await?
+    );
+
     let (schema, scan) = limit_split_scan()?;
     let buffer: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(scan, 4));
     let limit: Arc<dyn ExecutionPlan> =
@@ -2184,7 +2256,9 @@ async fn leaf_reaches_the_scan_below_a_pass_through_node() -> Result<()> {
 /// A `FilterExec` at the bottom of the chain takes the lower projection by
 /// holding it over its own input, so the leaf reaches the scan only on this
 /// rule's second run. Plain SQL does not reach this: the logical optimizer
-/// extracts the leaf first, leaving none on the filter.
+/// extracts the leaf first, leaving none on the filter. The shape needs
+/// `get_field`'s narrowing, and a `get_field` leaf returns the same rows either
+/// way, so unlike the two tests above this one can only pin the plan.
 #[tokio::test]
 async fn leaf_reaches_the_scan_below_a_filter() -> Result<()> {
     // Three columns so the lower projection narrows; with two it does not, and

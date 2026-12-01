@@ -71,9 +71,8 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
 
         // Push what can already descend, then split the projections that are
         // stuck above a node that will not take a whole projection. The split
-        // runs no cleanup pass: an outer projection it leaves narrowing on top
-        // of a `CoalescePartitionsExec` is pushed below it by this rule's second
-        // run in the physical optimizer.
+        // runs no cleanup pass: an outer projection it leaves narrowing is
+        // pushed below the host on this rule's second run.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         plan.transform_down(|plan| {
             Ok(match try_split_leaf_projection(&plan)? {
@@ -522,19 +521,16 @@ fn split_host_child(node: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionP
     if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
         // Hash and Range partitioning reference columns by index, which would
         // have to be remapped against the rewritten child schema. Round robin
-        // carries no column references, and is what `EnsureRequirements`
-        // inserts here.
+        // carries no column references.
         if !matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_)) {
             return None;
         }
         Some(repartition.input())
     } else if let Some(limit) = node.downcast_ref::<GlobalLimitExec>() {
-        // A source that supports skip pushdown wraps its scan in this for the
-        // skip, which leaves the projection holding the leaf above it.
+        // A skip pushed into the source wraps the scan in this.
         Some(limit.input())
     } else if let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>() {
-        // A scan with more than one file group puts this between that limit
-        // and the source.
+        // Two or more file groups put this under that limit.
         Some(coalesce.input())
     } else {
         None
@@ -574,10 +570,11 @@ fn split_host_chain(node: &Arc<dyn ExecutionPlan>) -> Option<SplitHostChain<'_>>
 /// computation above the repartition, still parallelised.
 ///
 /// A source that pushes a skip down strands those leaves the same way: it wraps
-/// its scan in a `GlobalLimitExec` for the skip, and no projection at all swaps
-/// past that node. With more than one file group a `CoalescePartitionsExec`
-/// sits under that limit too, so the split walks a chain of such nodes rather
-/// than a single one.
+/// its scan in a `GlobalLimitExec` for the skip, which has no
+/// `try_swapping_with_projection` override, so no projection descends past it.
+/// With more than one file group a `CoalescePartitionsExec` sits under that
+/// limit too, so the split walks a chain of such nodes rather than a single
+/// one.
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
