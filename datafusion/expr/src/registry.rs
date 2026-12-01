@@ -12,11 +12,11 @@ use arrow::datatypes::Field;
 use arrow_schema::DataType;
 use arrow_schema::extension::{
     Bool8, ExtensionType, FixedShapeTensor, Json, Opaque, TimestampWithOffset, Uuid,
-    VariableShapeTensor,
+    VariableShapeTensor, VariantType,
 };
 use datafusion_common::types::{
     DFBool8, DFExtensionTypeRef, DFFixedShapeTensor, DFJson, DFOpaque,
-    DFTimestampWithOffset, DFUuid, DFVariableShapeTensor,
+    DFTimestampWithOffset, DFUuid, DFVariableShapeTensor, DFVariant,
 };
 use datafusion_common::{HashMap, Result, not_impl_err, plan_datafusion_err};
 use std::collections::HashSet;
@@ -480,6 +480,15 @@ impl MemoryExtensionTypeRegistry {
                     Bool8::deserialize_metadata(metadata)?,
                 )?))
             }),
+            ExtensionTypeRegistration::new_arc(
+                VariantType::NAME,
+                |storage_type, metadata| {
+                    Ok(Arc::new(DFVariant::try_new(
+                        storage_type,
+                        VariantType::deserialize_metadata(metadata)?,
+                    )?))
+                },
+            ),
             ExtensionTypeRegistration::new_arc(
                 TimestampWithOffset::NAME,
                 |storage_type, metadata| {
