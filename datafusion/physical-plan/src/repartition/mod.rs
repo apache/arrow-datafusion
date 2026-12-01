@@ -358,15 +358,15 @@ struct ConsumingInputStreamsState {
     /// Key is the partition number.
     channels: HashMap<usize, PartitionChannels>,
 
-    /// Helper that ensures that background jobs are killed once they are no longer needed.
-    abort_helper: Arc<Vec<SpawnedTask<()>>>,
+    /// Last drop of this Arc will abort any running producer tasks.
+    producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 }
 
 impl Debug for ConsumingInputStreamsState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsumingInputStreamsState")
             .field("num_channels", &self.channels.len())
-            .field("abort_helper", &self.abort_helper)
+            .field("producer_tasks", &self.producer_tasks)
             .finish()
     }
 }
@@ -623,7 +623,7 @@ impl RepartitionExecState {
         }
         *self = Self::ConsumingInputStreams(ConsumingInputStreamsState {
             channels,
-            abort_helper: Arc::new(spawned_tasks),
+            producer_tasks: Arc::new(spawned_tasks),
         });
         match self {
             RepartitionExecState::ConsumingInputStreams(value) => Ok(value),
@@ -1786,7 +1786,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let stream = futures::stream::once(async move {
             // lock scope
-            let (rx, reservation, spill_readers, abort_helper) = {
+            let (rx, reservation, spill_readers, producer_tasks) = {
                 // lock mutexes
                 let mut state = state.lock();
                 let state = state.consume_input_streams(
@@ -1816,7 +1816,7 @@ impl ExecutionPlan for RepartitionExec {
                     rx,
                     reservation,
                     spill_readers,
-                    Arc::clone(&state.abort_helper),
+                    Arc::clone(&state.producer_tasks),
                 )
             };
 
@@ -1841,7 +1841,7 @@ impl ExecutionPlan for RepartitionExec {
                         Box::pin(PerPartitionStream::new(
                             Arc::clone(&schema_captured),
                             receiver,
-                            Arc::clone(&abort_helper),
+                            Arc::clone(&producer_tasks),
                             Arc::clone(&reservation),
                             spill_stream,
                             1, // Each receiver handles one input partition
@@ -1879,7 +1879,7 @@ impl ExecutionPlan for RepartitionExec {
                     rx.into_iter()
                         .next()
                         .expect("at least one receiver should exist"),
-                    abort_helper,
+                    producer_tasks,
                     reservation,
                     spill_stream,
                     num_input_partitions,
@@ -2492,7 +2492,7 @@ struct PerPartitionStream {
     receiver: DistributionReceiver<MaybeBatch>,
 
     /// Handle to ensure background tasks are killed when no longer needed.
-    _drop_helper: Arc<Vec<SpawnedTask<()>>>,
+    _producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 
     /// Memory reservation.
     reservation: SharedMemoryReservation,
@@ -2516,7 +2516,7 @@ impl PerPartitionStream {
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
-        drop_helper: Arc<Vec<SpawnedTask<()>>>,
+        producer_tasks: Arc<Vec<SpawnedTask<()>>>,
         reservation: SharedMemoryReservation,
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
@@ -2525,7 +2525,7 @@ impl PerPartitionStream {
         Self {
             schema,
             receiver,
-            _drop_helper: drop_helper,
+            _producer_tasks: producer_tasks,
             reservation,
             spill_stream,
             state: StreamState::ReadingMemory,
