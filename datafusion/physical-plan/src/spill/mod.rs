@@ -2066,6 +2066,68 @@ mod tests {
         Ok(())
     }
 
+    /// DataFusion wrote its spill files itself, so reading one back must not
+    /// validate it again. String columns holding a value that is not UTF-8
+    /// only read back if no UTF-8 check ran.
+    ///
+    /// Regression test for
+    /// <https://github.com/apache/datafusion/issues/26687>.
+    #[tokio::test]
+    async fn test_spill_read_skips_validation() -> Result<()> {
+        use arrow::array::{BinaryArray, LargeBinaryArray, LargeStringArray};
+
+        // Enough rows for compressed spill files to store byte arrays as
+        // lengths, which are decoded by DataFusion rather than by the IPC
+        // reader.
+        let rows = 2 * MIN_LENGTHS_ROWS;
+        let values = || {
+            std::iter::once(b"\xa0\xa1".as_slice())
+                .chain(std::iter::repeat_n(b"valid".as_slice(), rows - 1))
+        };
+        let binary = BinaryArray::from_iter_values(values());
+        let large_binary = LargeBinaryArray::from_iter_values(values());
+        // SAFETY: the first value is deliberately not UTF-8. The arrays are
+        // only spilled and compared, never read as `str`.
+        let (utf8, large_utf8) = unsafe {
+            (
+                StringArray::new_unchecked(
+                    binary.offsets().clone(),
+                    binary.values().clone(),
+                    None,
+                ),
+                LargeStringArray::new_unchecked(
+                    large_binary.offsets().clone(),
+                    large_binary.values().clone(),
+                    None,
+                ),
+            )
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("utf8", Arc::new(utf8) as ArrayRef),
+            ("large_utf8", Arc::new(large_utf8) as ArrayRef),
+        ])?;
+
+        for compression in [
+            SpillCompression::Uncompressed,
+            SpillCompression::Lz4Frame,
+            SpillCompression::Zstd,
+        ] {
+            let env = Arc::new(RuntimeEnv::default());
+            let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+            let spill_manager = SpillManager::new(env, metrics, batch.schema())
+                .with_compression_type(compression);
+            let spill_file = spill_manager
+                .spill_record_batch_and_finish(std::slice::from_ref(&batch), "Test")?
+                .unwrap();
+            let stream = spill_manager.read_spill_as_stream(spill_file, None)?;
+            let read = collect(stream)
+                .await
+                .map_err(|e| e.context(format!("reading {compression} spill file")))?;
+            assert!(read == [batch.clone()], "{compression}");
+        }
+        Ok(())
+    }
+
     // ==== Spill manager tests ====
 
     #[test]

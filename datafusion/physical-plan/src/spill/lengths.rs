@@ -200,11 +200,18 @@ where
         );
     }
 
-    let array = GenericByteArray::<T>::try_new(
-        offsets,
-        bytes.values().slice_with_length(start, len),
-        lengths.nulls().cloned(),
-    )?;
+    // SAFETY: the offsets are a running sum of the lengths that ends at the
+    // last value byte (checked above), and the nulls are as long as the
+    // lengths. What is not checked is that the values are valid for `T`:
+    // they were when DataFusion spilled them, the same trust the IPC reader
+    // gets through `with_skip_validation`.
+    let array = unsafe {
+        GenericByteArray::<T>::new_unchecked(
+            offsets,
+            bytes.values().slice_with_length(start, len),
+            lengths.nulls().cloned(),
+        )
+    };
     Ok(Arc::new(array))
 }
 
