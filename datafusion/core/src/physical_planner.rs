@@ -1967,7 +1967,7 @@ impl DefaultPhysicalPlanner {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
                 let [body, continuation] = children.two()?;
                 // A CTE that nothing reads is never evaluated.
-                if !cte.is_read()? {
+                if cte.scans()?.is_empty() {
                     return Ok(continuation);
                 }
                 // The body is fully buffered before a scan yields a row, so an

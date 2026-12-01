@@ -224,17 +224,6 @@ impl MaterializedCte {
         self.continuation.schema()
     }
 
-    /// Whether a scan in the continuation reads this CTE, also in a subquery
-    /// expression. A CTE that nothing reads does not need to be computed.
-    pub fn is_read(&self) -> Result<bool> {
-        let mut is_read = false;
-        visit_scans(&self.continuation, self.id, |_| {
-            is_read = true;
-            Ok(TreeNodeRecursion::Stop)
-        })?;
-        Ok(is_read)
-    }
-
     /// Returns an error if a scan of this CTE in the continuation does not
     /// have the names and types of the columns of the body that it reads.
     pub(crate) fn check_scans(&self) -> Result<()> {
@@ -243,8 +232,7 @@ impl MaterializedCte {
 
     /// The scans in the continuation that read this CTE, also in subquery
     /// expressions. See [`MaterializedCteScan::find_in`].
-    #[cfg(test)]
-    fn scans(&self) -> Result<Vec<MaterializedCteScan>> {
+    pub fn scans(&self) -> Result<Vec<MaterializedCteScan>> {
         MaterializedCteScan::find_in(&self.continuation, self.id)
     }
 
@@ -703,8 +691,7 @@ impl MaterializedCteScan {
     /// The search does not go below a [`MaterializedCte`] with the same `id`
     /// in `plan`. Such a node is a separate occurrence of the CTE (the id is
     /// copied when a plan is cloned) and owns the scans below it.
-    #[cfg(test)]
-    fn find_in(plan: &LogicalPlan, id: MaterializedCteId) -> Result<Vec<Self>> {
+    pub fn find_in(plan: &LogicalPlan, id: MaterializedCteId) -> Result<Vec<Self>> {
         let mut scans = vec![];
         visit_scans(plan, id, |scan| {
             scans.push(scan.clone());
