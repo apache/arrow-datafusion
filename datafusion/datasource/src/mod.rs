@@ -27,6 +27,15 @@ pub mod file_sink_config;
 pub mod file_stream;
 pub mod memory;
 pub mod morsel;
+/// Pin file reads to a planning-time etag or version.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub mod pinned_store;
 pub mod projection;
 /// Protobuf conversions for [`FileRange`], [`PartitionedFile`] and
 /// [`FileGroup`], gated on the `proto` feature.
@@ -66,6 +75,15 @@ pub use table_schema::{TableSchema, TableSchemaBuilder};
 /// type backs `SessionConfig::extensions`, `ExtendedStatistics::extensions`,
 /// and other extension fields throughout DataFusion.
 pub type FileExtensions = datafusion_common::extensions::Extensions;
+
+/// Which [`ObjectMeta`] field pins reads to the object seen at planning time
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectVersionType {
+    /// Pin with `If-Match` on the etag
+    ETag,
+    /// Pin with the store's object version
+    Version,
+}
 
 /// Stream of files get listed from object store
 #[deprecated(
