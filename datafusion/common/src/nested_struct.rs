@@ -720,8 +720,18 @@ fn map_struct_fields(
     target_fields: &[FieldRef],
     mut mapped_source_fields: Option<&mut Vec<Option<usize>>>,
 ) -> Result<()> {
+    // Index source fields by name once: a linear search per target field is
+    // quadratic, which dominates planning for structs with thousands of fields.
+    let mut source_indices: HashMap<&str, usize> =
+        HashMap::with_capacity(source_fields.len());
+    for (idx, field) in source_fields.iter().enumerate() {
+        source_indices.entry(field.name().as_str()).or_insert(idx);
+    }
+
     if !source_fields.is_empty() {
-        let has_overlap = has_one_of_more_common_fields(source_fields, target_fields);
+        let has_overlap = target_fields
+            .iter()
+            .any(|field| source_indices.contains_key(field.name().as_str()));
         if !has_overlap {
             return _plan_err!(
                 "Cannot cast struct with {} fields to {} fields because there is no field name overlap",
@@ -733,15 +743,10 @@ fn map_struct_fields(
 
     // Check compatibility for each target field
     for target_field in target_fields {
-        // Look for matching field in source by name
-        let source_field_opt = source_fields
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.name() == target_field.name());
-        let source_field_idx = if let Some((source_field_idx, source_field)) =
-            source_field_opt
+        let source_field_idx = if let Some(&source_field_idx) =
+            source_indices.get(target_field.name().as_str())
         {
-            validate_field_compatibility(source_field, target_field)?;
+            validate_field_compatibility(&source_fields[source_field_idx], target_field)?;
 
             Some(source_field_idx)
         } else {
@@ -1220,6 +1225,39 @@ mod tests {
 
     fn struct_field(name: &str, fields: Vec<Field>) -> Field {
         field(name, struct_type(fields))
+    }
+
+    #[test]
+    fn test_map_struct_fields_maps_by_name_to_first_match() {
+        let source = vec![
+            arc_field("b", DataType::Int32),
+            arc_field("a", DataType::Int32),
+            arc_field("b", DataType::Utf8),
+        ];
+        let target = vec![
+            arc_field("a", DataType::Int64),
+            arc_field("missing", DataType::Int32),
+            arc_field("b", DataType::Int64),
+        ];
+
+        let mut mapped = Vec::new();
+        map_struct_fields(&source, &target, Some(&mut mapped)).unwrap();
+
+        assert_eq!(mapped, vec![Some(1), None, Some(0)]);
+    }
+
+    #[test]
+    fn test_map_struct_fields_wide_struct_in_reverse_order() {
+        let source: Vec<FieldRef> = (0..2_000)
+            .map(|i| arc_field(&format!("f{i}"), DataType::Int32))
+            .collect();
+        let target: Vec<FieldRef> = source.iter().rev().cloned().collect();
+
+        let mut mapped = Vec::new();
+        map_struct_fields(&source, &target, Some(&mut mapped)).unwrap();
+
+        let expected: Vec<Option<usize>> = (0..2_000).rev().map(Some).collect();
+        assert_eq!(mapped, expected);
     }
 
     fn arc_struct_field(name: &str, fields: Vec<Field>) -> FieldRef {
