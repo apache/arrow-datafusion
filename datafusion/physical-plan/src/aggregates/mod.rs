@@ -3108,7 +3108,8 @@ fn match_state_direction(
         .zip(producer)
         .map(|(expr, produced)| {
             // `first_value` and `last_value` reverse into each other and merge
-            // by comparing orderings, so they need no sync.
+            // by comparing orderings, so they need no sync. Reversing them would
+            // also rename the expression away from its output field.
             if expr.is_reversed() == produced.is_reversed()
                 || expr.fun().name() != produced.fun().name()
             {

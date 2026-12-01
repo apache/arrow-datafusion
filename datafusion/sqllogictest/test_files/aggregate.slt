@@ -10848,6 +10848,26 @@ SELECT nth_value(r.x, 2 ORDER BY r.ts) FROM r JOIN l ON l.k = r.ts;
 ----
 b
 
+# first_value and last_value merge by comparing orderings, so the Final keeps
+# its names when the Partial reverses them into each other.
+query TT
+EXPLAIN SELECT first_value(r.x ORDER BY r.ts), last_value(r.x ORDER BY r.ts) FROM l JOIN r ON l.k = r.ts;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[first_value(r.x) ORDER BY [r.ts ASC NULLS LAST], last_value(r.x) ORDER BY [r.ts ASC NULLS LAST]]]
+02)--Projection: r.ts, r.x
+03)----Inner Join: l.k = r.ts
+04)------TableScan: l projection=[k]
+05)------TableScan: r projection=[ts, x]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[first_value(r.x) ORDER BY [r.ts ASC NULLS LAST], last_value(r.x) ORDER BY [r.ts ASC NULLS LAST]]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[last_value(r.x) ORDER BY [r.ts DESC NULLS FIRST], first_value(r.x) ORDER BY [r.ts DESC NULLS FIRST]]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ts@0, k@0)], projection=[ts@0, x@1]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate/nth_r.parquet]]}, projection=[ts, x], output_ordering=[ts@0 ASC NULLS LAST], file_type=parquet
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate/nth_l.parquet]]}, projection=[k], output_ordering=[k@0 DESC], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
 statement ok
 DROP TABLE r;
 
