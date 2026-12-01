@@ -41,7 +41,7 @@ static CI_STEPS: &[StepInfo] = &[
     },
     StepInfo {
         command: "test",
-        help_usage: "test <workspace|slt-coverage|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--explain]",
+        help_usage: "test <workspace|slt-coverage|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--explain]",
         help_examples: &["test cli", "test workspace"],
         help_description: "Run a CI test suite",
         runner: StepContext::run_test,
@@ -122,6 +122,15 @@ impl StepContext {
             root: root.to_path_buf(),
             env_reader: system_env,
         }
+    }
+
+    /// Appends a `/`-separated path to the workspace root. Unlike [`Path::join`],
+    /// this never inserts `\`, so `--explain` output is the same on Windows.
+    fn root_path(&self, relative: &str) -> PathBuf {
+        let mut path = self.root.clone().into_os_string();
+        path.push("/");
+        path.push(relative);
+        PathBuf::from(path)
     }
 
     fn run(&self, args: &[String]) -> Result<()> {
@@ -334,8 +343,9 @@ impl StepContext {
                 cmd_builder.env("SORT_AXIS_ROWS", "200000");
                 cmd_builder.env(
                     "CLICKBENCH_DATA_PATH",
-                    self.root
-                        .join("datafusion/core/tests/data/clickbench_hits_10.parquet"),
+                    self.root_path(
+                        "datafusion/core/tests/data/clickbench_hits_10.parquet",
+                    ),
                 );
                 cmd_builder.program("cargo").args([
                     "test",
@@ -358,7 +368,7 @@ impl StepContext {
                 ]);
             }
             "benchmark-plan" => {
-                let tpch_data = self.root.join(TPCH_DATA_DIR);
+                let tpch_data = self.root_path(TPCH_DATA_DIR);
                 cmd_builder
                     .program("cargo")
                     .args([
@@ -380,7 +390,7 @@ impl StepContext {
                     );
             }
             "benchmark-sqllogic" => {
-                let tpch_data = self.root.join(TPCH_DATA_DIR);
+                let tpch_data = self.root_path(TPCH_DATA_DIR);
                 cmd_builder
                     .program("cargo")
                     .args([
@@ -415,7 +425,7 @@ impl StepContext {
                         "--test",
                         "sqllogictests",
                     ])
-                    .current_dir(self.root.join("datafusion/sqllogictest"))
+                    .current_dir(self.root_path("datafusion/sqllogictest"))
                     .env("PG_COMPAT", "true")
                     .env_template(
                         "PG_URI",
@@ -439,6 +449,23 @@ impl StepContext {
                 } else {
                     cmd_builder.args(["limit.slt"]);
                 }
+            }
+            "unparser" => {
+                // Same features as the Substrait steps, which run in the same
+                // CI job, so the job builds the test binary once.
+                cmd_builder.program("cargo").args([
+                    "test",
+                    "-p",
+                    "datafusion-sqllogictest",
+                    "--test",
+                    "sqllogictests",
+                    "--features",
+                    "substrait",
+                    "--",
+                    "--unparser-round-trip",
+                    "--unparser-known-failures",
+                    "unparser_known_failures.txt",
+                ]);
             }
             "extended" => {
                 cmd_builder.doc("Run the core extended tests.");
@@ -526,7 +553,7 @@ impl StepContext {
                         "--tests",
                         "--features=force_hash_collisions,avro",
                     ])
-                    .current_dir(self.root.join("datafusion"))
+                    .current_dir(self.root_path("datafusion"))
                     .env("RUST_BACKTRACE", "1");
             }
             "sqlite" => {
@@ -581,7 +608,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt-coverage|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--explain]";
+    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt-coverage|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--explain]";
 
     fn args(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_string()).collect()
@@ -947,6 +974,19 @@ cargo test \
 --test sqllogictests \
 --features substrait \
 -- --substrait-round-trip --substrait-optimize joins_conditionless.slt
+")
+                },
+            },
+            Cmd {
+                command: &["test", "unparser"],
+                expected: |actual| {
+                    insta::assert_snapshot!(actual, @r"
+cd /workspace && \
+cargo test \
+-p datafusion-sqllogictest \
+--test sqllogictests \
+--features substrait \
+-- --unparser-round-trip --unparser-known-failures unparser_known_failures.txt
 ")
                 },
             },

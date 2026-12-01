@@ -483,6 +483,7 @@ impl AsLogicalPlan for LogicalPlanNode {
             .map_err(|e| internal_datafusion_err!("failed to encode logical plan: {e:?}"))
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn try_into_logical_plan(
         &self,
         ctx: &TaskContext,
@@ -603,7 +604,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 Arc::new(parquet)
                             }
                             #[cfg(not(feature = "parquet"))]
-                            panic!("Unable to process parquet file since `parquet` feature is not enabled");
+                            return not_impl_err!("Unable to process parquet file since `parquet` feature is not enabled");
                         }
                         FileFormatType::Csv(protobuf::CsvFormat {
                             options
@@ -630,7 +631,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                             }
                             #[cfg(not(feature = "avro"))]
                             {
-                                panic!(
+                                return not_impl_err!(
                                     "Unable to process avro file since `avro` feature is not enabled"
                                 );
                             }
