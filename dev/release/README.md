@@ -110,7 +110,9 @@ start the upgrade guide for the next version:
   (such as `library-user-guide/upgrading/57.0.0`), point it to the same URL.
 
 From then on, the upgrade guide for `57.0.0` is only on `branch-57`: add
-upgrade notes for changes that are backported to `branch-57` there.
+upgrade notes for changes that are backported to `branch-57` there. They are
+published the next time the workflow runs, which is at the latest in
+[Publish the versioned documentation](#publish-the-versioned-documentation).
 
 ### 3. Prepare PR to Update the Release Version
 
