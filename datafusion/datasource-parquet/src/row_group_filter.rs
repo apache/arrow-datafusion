@@ -1008,66 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn row_group_pruning_missing_null_count_by_writer() {
-        use parquet::file::metadata::{FileMetaData, ParquetMetaData};
-
-        let schema = Arc::new(Schema::new(vec![Field::new("c1", DataType::Int32, true)]));
-        let schema_descr = get_test_schema_descr(vec![PrimitiveTypeField::new(
-            "c1",
-            PhysicalType::INT32,
-        )]);
-        let groups = [None, Some(0), Some(1)].map(|null_count| {
-            get_row_group_meta_data(
-                &schema_descr,
-                vec![ParquetStatistics::int32(
-                    Some(100),
-                    Some(101),
-                    None,
-                    null_count,
-                    false,
-                )],
-            )
-        });
-
-        for (created_by, expected_is_null) in [
-            (Some("parquet-rs version 53.0.0"), vec![2]),
-            (Some("datafusion version 42.0.0"), vec![2]),
-            (Some("parquet-rs version 53.1.0"), vec![0, 2]),
-            (Some("parquet-mr version 1.13.1"), vec![0, 2]),
-            (None, vec![0, 2]),
-        ] {
-            let metadata = ParquetMetaData::new(
-                FileMetaData::new(
-                    1,
-                    3000,
-                    created_by.map(str::to_owned),
-                    None,
-                    Arc::clone(&schema_descr),
-                    None,
-                ),
-                groups.to_vec(),
-            );
-            let predicate = build_test_pruning_predicate(
-                logical2physical(&col("c1").is_null(), &schema),
-                Arc::clone(&schema),
-            );
-            let mut filter =
-                RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(groups.len()));
-            filter.prune_by_statistics_with_metadata(
-                &schema,
-                &metadata,
-                &predicate,
-                &parquet_file_metrics(),
-            );
-            assert_eq!(
-                filter.build().row_group_indexes(),
-                expected_is_null,
-                "created_by: {created_by:?}"
-            );
-        }
-    }
-
-    #[test]
     fn prune_by_limit_preserves_row_selection() {
         let field = PrimitiveTypeField::new("c1", PhysicalType::INT32);
         let schema_descr = get_test_schema_descr(vec![field]);

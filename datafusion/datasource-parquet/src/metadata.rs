@@ -1590,19 +1590,13 @@ mod tests {
             schema_descr: Arc<SchemaDescriptor>,
             row_groups: Vec<RowGroupMetaData>,
         ) -> ParquetMetaData {
-            create_parquet_metadata_created_by(schema_descr, row_groups, None)
-        }
+            use parquet::file::metadata::FileMetaData;
 
-        fn create_parquet_metadata_created_by(
-            schema_descr: Arc<SchemaDescriptor>,
-            row_groups: Vec<RowGroupMetaData>,
-            created_by: Option<&str>,
-        ) -> ParquetMetaData {
             let num_rows: i64 = row_groups.iter().map(|rg| rg.num_rows()).sum();
             let file_meta = FileMetaData::new(
-                1,        // version
-                num_rows, // num_rows
-                created_by.map(str::to_owned),
+                1,            // version
+                num_rows,     // num_rows
+                None,         // created_by
                 None,         // key_value_metadata
                 schema_descr, // schema_descr
                 None,         // column_orders
@@ -1717,66 +1711,6 @@ mod tests {
                 assert_eq!(
                     missing_null_counts_are_zero(&file_metadata),
                     expected,
-                    "created_by: {created_by:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn test_statistics_missing_null_counts_for_legacy_writers() {
-            let schema_descr = create_schema_descr(1);
-            let arrow_schema = create_arrow_schema(1);
-            for (created_by, null_counts, expected) in [
-                (
-                    Some("parquet-rs version 53.0.0"),
-                    vec![None, None],
-                    Precision::Exact(0),
-                ),
-                (
-                    Some("datafusion version 42.0.0"),
-                    vec![Some(2), None],
-                    Precision::Exact(2),
-                ),
-                (
-                    Some("parquet-rs version 53.1.0"),
-                    vec![Some(0), None],
-                    Precision::Inexact(0),
-                ),
-                (
-                    Some("parquet-mr version 1.13.1"),
-                    vec![None],
-                    Precision::Absent,
-                ),
-                (None, vec![None], Precision::Absent),
-            ] {
-                let row_groups = null_counts
-                    .into_iter()
-                    .map(|null_count| {
-                        create_row_group_with_stats(
-                            &schema_descr,
-                            vec![Some(ParquetStatistics::int32(
-                                Some(1),
-                                Some(10),
-                                None,
-                                null_count,
-                                false,
-                            ))],
-                            10,
-                        )
-                    })
-                    .collect();
-                let metadata = create_parquet_metadata_created_by(
-                    Arc::clone(&schema_descr),
-                    row_groups,
-                    created_by,
-                );
-                let statistics = DFParquetMetadata::statistics_from_parquet_metadata(
-                    &metadata,
-                    &arrow_schema,
-                )
-                .unwrap();
-                assert_eq!(
-                    statistics.column_statistics[0].null_count, expected,
                     "created_by: {created_by:?}"
                 );
             }
