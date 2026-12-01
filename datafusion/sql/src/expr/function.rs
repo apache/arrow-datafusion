@@ -996,7 +996,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 || !self.context_provider.udaf_names().is_empty()
         };
         if !has_functions {
-            return internal_err!("No functions registered with this context.");
+            // A context with no registered functions is valid (plan error, not internal).
+            return plan_err!("No functions registered with this context.");
         }
         let span = Span::try_from_sqlparser_span(sql_parser_span);
         let mut diagnostic =
