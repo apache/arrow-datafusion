@@ -310,6 +310,8 @@ The generated protobuf `SortMergeJoinExecNode` type has a new
 `null_aware` field. Exhaustive struct literals must initialize it;
 `false` preserves the previous behavior:
 
+<!-- Not run as a doctest: `datafusion-proto` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
+
 ```rust,ignore
 let node = SortMergeJoinExecNode {
     left,
@@ -376,6 +378,8 @@ after the argument, or `""` if the argument has no name. The return field has
 the name `""`.
 
 **Migration guide:**
+
+<!-- Not run as a doctest: the "Before" code uses fields that were removed and so does not compile -->
 
 ```rust,ignore
 // Before
