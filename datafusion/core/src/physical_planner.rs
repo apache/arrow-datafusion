@@ -229,8 +229,8 @@ impl DefaultPhysicalPlanner {
         }
         // The ids must be new for each planning run. See
         // `renumber_materialized_ctes`.
-        let logical_plan = renumber_materialized_ctes(logical_plan.clone())?.data;
-        let logical_plan = &logical_plan;
+        let renumbered = renumber_materialized_ctes(logical_plan)?;
+        let logical_plan = renumbered.as_ref().unwrap_or(logical_plan);
         let plan = self
             .create_initial_plan(logical_plan, session_state)
             .await?;

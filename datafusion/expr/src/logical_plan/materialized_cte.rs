@@ -463,7 +463,9 @@ impl PartialOrd for MaterializedCte {
 /// the results in one physical plan.
 ///
 /// A new id does not change a schema, so the scans are not checked again.
-pub fn renumber_materialized_ctes(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+///
+/// Returns `None`, and does not clone `plan`, if it has no materialized CTE.
+pub fn renumber_materialized_ctes(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     let mut has_cte = false;
     plan.apply_with_subqueries(|node| {
         if matches!(
@@ -476,24 +478,26 @@ pub fn renumber_materialized_ctes(plan: LogicalPlan) -> Result<Transformed<Logic
         Ok(TreeNodeRecursion::Continue)
     })?;
     if !has_cte {
-        return Ok(Transformed::no(plan));
+        return Ok(None);
     }
-    plan.transform_down_with_subqueries(|node| {
-        let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node else {
-            return Ok(Transformed::no(node));
-        };
-        let id = MaterializedCteId::next();
-        let continuation =
-            MaterializedCte::map_scans(cte.id, cte.continuation, |mut scan| {
-                scan.id = id;
-                Ok(Transformed::yes(scan))
-            })?;
-        Ok(Transformed::yes(LogicalPlan::from(MaterializedCte {
-            id,
-            continuation,
-            ..cte
-        })))
-    })
+    plan.clone()
+        .transform_down_with_subqueries(|node| {
+            let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let id = MaterializedCteId::next();
+            let continuation =
+                MaterializedCte::map_scans(cte.id, cte.continuation, |mut scan| {
+                    scan.id = id;
+                    Ok(Transformed::yes(scan))
+                })?;
+            Ok(Transformed::yes(LogicalPlan::from(MaterializedCte {
+                id,
+                continuation,
+                ..cte
+            })))
+        })
+        .map(|t| Some(t.data))
 }
 
 /// Reads the buffered output of the [`MaterializedCte`] with the same `id`.
