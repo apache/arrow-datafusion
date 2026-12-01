@@ -49,11 +49,10 @@ result with its own.
 Two use cases have been identified for this crate, but they are not intended to
 be all inclusive.
 
-1. [`datafusion-python`] which uses the FFI to provide external services such
+1. [`datafusion-python`] which uses FFI to provide external services such
    as a `TableProvider` without needing to re-export the entire `datafusion-python`
-   code base. With `datafusion-ffi` these packages do not need `datafusion-python`
-   as a dependency at all.
-2. Users may want to create a modular interface that allows runtime loading of
+   code base. 
+2. Create a modular interface for dynamically loading runtime 
    libraries. For example, you may wish to design a program that only uses the
    built in table sources, but also allows for extension from the community led
    [datafusion-contrib] repositories. You could enable module loading so that
