@@ -1236,6 +1236,14 @@ impl BatchPartitioner {
         &mut self,
         batch: RecordBatch,
     ) -> Result<impl Iterator<Item = Result<(usize, RecordBatch)>> + Send + '_> {
+        self.partition_iter_with_offset(batch, 0)
+    }
+
+    fn partition_iter_with_offset(
+        &mut self,
+        batch: RecordBatch,
+        output_offset: usize,
+    ) -> Result<impl Iterator<Item = Result<(usize, RecordBatch)>> + Send + '_> {
         let it: Box<dyn Iterator<Item = Result<(usize, RecordBatch)>> + Send> =
             match &mut self.state {
                 BatchPartitionerState::RoundRobin {
@@ -1276,8 +1284,12 @@ impl BatchPartitioner {
                     // Finished building index-arrays for output partitions
                     timer.done();
 
-                    let partitioned_batches =
-                        Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                    let partitioned_batches = Self::partition_grouped_take(
+                        &batch,
+                        indices,
+                        &self.timer,
+                        output_offset,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
@@ -1306,8 +1318,12 @@ impl BatchPartitioner {
                         // Finished building index-arrays for output partitions
                         timer.done();
 
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                        let partitioned_batches = Self::partition_grouped_take(
+                            &batch,
+                            indices,
+                            &self.timer,
+                            output_offset,
+                        )?;
 
                         Box::new(partitioned_batches.into_iter())
                     }
@@ -1346,6 +1362,7 @@ impl BatchPartitioner {
         batch: &RecordBatch,
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
+        output_offset: usize,
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
         let mut partition_ranges = Vec::with_capacity(indices.len());
         let mut reordered_indices = Vec::with_capacity(batch.num_rows());
@@ -1370,7 +1387,7 @@ impl BatchPartitioner {
             return Ok(vec![Ok((partition, batch.clone()))]);
         }
 
-        let batches = {
+        let mut batches: Vec<_> = {
             let _timer = timer.timer();
             let indices_array: PrimitiveArray<UInt32Type> = reordered_indices.into();
             let columns = take_arrays(batch.columns(), &indices_array, None)?;
@@ -1387,6 +1404,10 @@ impl BatchPartitioner {
                 })
                 .collect()
         };
+        if output_offset > 0 {
+            let offset = output_offset % batches.len();
+            batches.rotate_left(offset);
+        }
 
         Ok(batches)
     }
@@ -2307,6 +2328,13 @@ impl RepartitionExec {
                 num_input_partitions,
             )?,
         };
+        // Stagger producers across output coalescers instead of having every
+        // input task contend for the same mutex first.
+        let stagger_outputs = output_channels
+            .values()
+            .next()
+            .is_some_and(|channel| channel.shared_coalescer.is_some());
+        let output_offset = if stagger_outputs { input_partition } else { 0 };
 
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
@@ -2328,7 +2356,7 @@ impl RepartitionExec {
                 continue;
             }
 
-            for res in partitioner.partition_iter(batch)? {
+            for res in partitioner.partition_iter_with_offset(batch, output_offset)? {
                 let (partition, batch) = res?;
 
                 let timer = metrics.send_time[partition].timer();
