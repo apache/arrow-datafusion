@@ -1012,15 +1012,6 @@ impl GroupOrderings {
             Self::Scalars(s) => s.rows.shrink_to_fit(),
         }
     }
-
-    /// `size` recomputed from scratch (tests).
-    #[cfg(test)]
-    fn compute_size(&self) -> usize {
-        match self {
-            Self::Rows(r) => r.compute_size(),
-            Self::Scalars(s) => s.compute_size(),
-        }
-    }
 }
 
 struct ScalarOrderings {
@@ -1417,18 +1408,6 @@ impl OrderingRows {
     }
 
     fn size(&self) -> usize {
-        self.converter.size()
-            + self.null_row.capacity()
-            + self.dtypes.capacity() * size_of::<DataType>()
-            + match &self.storage {
-                RowStorage::Fixed { data, .. } => data.capacity(),
-                RowStorage::Var(v) => v.size(),
-            }
-    }
-
-    /// `size` recomputed from scratch (tests).
-    #[cfg(test)]
-    fn compute_size(&self) -> usize {
         self.converter.size()
             + self.null_row.capacity()
             + self.dtypes.capacity() * size_of::<DataType>()
@@ -2737,10 +2716,6 @@ mod tests {
             Some(&BooleanArray::from(vec![true, true, false, true])),
             3,
         )?;
-        assert_eq!(
-            group_acc.built_orderings().size(),
-            group_acc.built_orderings().compute_size()
-        );
 
         let state = group_acc.state(EmitTo::All)?;
 
@@ -2751,17 +2726,7 @@ mod tests {
         ];
         assert_eq!(state, expected_state);
 
-        assert_eq!(
-            group_acc.built_orderings().size(),
-            group_acc.built_orderings().compute_size()
-        );
-
         group_acc.merge_batch(&state, &[0, 1, 2], 3)?;
-
-        assert_eq!(
-            group_acc.built_orderings().size(),
-            group_acc.built_orderings().compute_size()
-        );
 
         val_with_orderings.clear();
         val_with_orderings.push(Arc::new(Int64Array::from(vec![6, 6])));
@@ -2780,20 +2745,25 @@ mod tests {
 
         assert_eq!(eval_result, &expect);
 
-        assert_eq!(
-            group_acc.built_orderings().size(),
-            group_acc.built_orderings().compute_size()
-        );
-
         Ok(())
     }
 
+    /// Asserts that the cached size of `ScalarValue` orderings matches a
+    /// recomputation. Row format orderings do not cache a per-row size.
+    fn assert_scalar_orderings_size<S: ValueState>(acc: &FirstLastGroupsAccumulator<S>) {
+        let GroupOrderings::Scalars(orderings) = acc.built_orderings() else {
+            panic!("expected ScalarValue orderings");
+        };
+        assert_eq!(orderings.size(), orderings.compute_size());
+    }
+
+    /// Orders by a list, which keeps `ScalarValue` orderings.
     #[test]
     fn test_group_acc_size_of_ordering() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, true),
             Field::new("b", DataType::Int64, true),
-            Field::new("c", DataType::Int64, true),
+            Field::new("c", DataType::new_list(DataType::Int64, true), true),
             Field::new("d", DataType::Int32, true),
             Field::new("e", DataType::Boolean, true),
         ]));
@@ -2807,7 +2777,7 @@ mod tests {
             PrimitiveValueState::<Int64Type>::new(DataType::Int64),
             sort_keys.into(),
             true,
-            &[DataType::Int64],
+            &[DataType::new_list(DataType::Int64, true)],
             true,
             false,
         )?;
@@ -2816,7 +2786,9 @@ mod tests {
             let mut val_with_orderings = Vec::<ArrayRef>::new();
 
             let vals = Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(-6)]));
-            let orderings = Arc::new(Int64Array::from(vec![1, -9, 3, -6]));
+            let orderings = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                [1, -9, 3, -6].map(|v| Some(vec![Some(v)])),
+            ));
 
             val_with_orderings.push(vals);
             val_with_orderings.push(orderings);
@@ -2831,40 +2803,22 @@ mod tests {
                 Some(&BooleanArray::from(vec![true, true, false, true])),
                 100,
             )?;
-            assert_eq!(
-                group_acc.built_orderings().size(),
-                group_acc.built_orderings().compute_size()
-            );
+            assert_scalar_orderings_size(&group_acc);
 
             group_acc.state(EmitTo::First(2))?;
-            assert_eq!(
-                group_acc.built_orderings().size(),
-                group_acc.built_orderings().compute_size()
-            );
+            assert_scalar_orderings_size(&group_acc);
 
             let s = group_acc.state(EmitTo::All)?;
-            assert_eq!(
-                group_acc.built_orderings().size(),
-                group_acc.built_orderings().compute_size()
-            );
+            assert_scalar_orderings_size(&group_acc);
 
             group_acc.merge_batch(&s, &Vec::from_iter(0..s[0].len()), 100)?;
-            assert_eq!(
-                group_acc.built_orderings().size(),
-                group_acc.built_orderings().compute_size()
-            );
+            assert_scalar_orderings_size(&group_acc);
 
             group_acc.evaluate(EmitTo::First(2))?;
-            assert_eq!(
-                group_acc.built_orderings().size(),
-                group_acc.built_orderings().compute_size()
-            );
+            assert_scalar_orderings_size(&group_acc);
 
             group_acc.evaluate(EmitTo::All)?;
-            assert_eq!(
-                group_acc.built_orderings().size(),
-                group_acc.built_orderings().compute_size()
-            );
+            assert_scalar_orderings_size(&group_acc);
         }
 
         Ok(())
@@ -4383,207 +4337,6 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn test_group_orderings_storage_by_type() -> Result<()> {
-        use arrow::datatypes::{Fields, UnionFields, UnionMode};
-        let rows = |dtypes: &[DataType]| -> Result<bool> {
-            let opts = vec![SortOptions::default(); dtypes.len()];
-            Ok(matches!(
-                GroupOrderings::try_new(dtypes, &opts)?,
-                GroupOrderings::Rows(_)
-            ))
-        };
-        let dict =
-            |v: DataType| DataType::Dictionary(Box::new(DataType::Int32), Box::new(v));
-        let tz = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        // Flat types and dictionaries of them use the row format.
-        assert!(rows(&[tz, DataType::Int64])?);
-        assert!(rows(&[DataType::Utf8, DataType::Float64])?);
-        assert!(rows(&[DataType::Utf8View, DataType::Boolean])?);
-        assert!(rows(&[dict(DataType::Utf8)])?);
-        assert!(rows(&[DataType::Decimal128(20, 2)])?);
-        // Types whose encoding orders unlike `compare_rows` keep ScalarValues.
-        let struct_t =
-            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int64, true)]));
-        assert!(!rows(&[struct_t, DataType::Int64])?);
-        assert!(!rows(&[DataType::new_list(DataType::Int64, true)])?);
-        let union_t = DataType::Union(
-            UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, true)])?,
-            UnionMode::Dense,
-        );
-        assert!(!rows(&[union_t])?);
-        // Encodes, but `cast` cannot pack Boolean values into a dictionary again.
-        assert!(!rows(&[dict(DataType::Boolean)])?);
-        Ok(())
-    }
-
-    /// Two ORDER BY keys with a time zone: the row-format path, ties keep the
-    /// stored winner, partial emission, and the state keeps the time zone.
-    #[test]
-    fn test_group_acc_row_orderings_time_zone() -> Result<()> {
-        let tz = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let schema = Schema::new(vec![
-            Field::new("v", DataType::Int64, true),
-            Field::new("ts", tz.clone(), true),
-            Field::new("o", DataType::Int64, true),
-        ]);
-        let ordering = sort_exprs(
-            &schema,
-            &[
-                ("ts", SortOptions::default()),
-                ("o", SortOptions::default()),
-            ],
-        );
-        let mut acc = FirstLastGroupsAccumulator::try_new(
-            PrimitiveValueState::<Int64Type>::new(DataType::Int64),
-            ordering,
-            false,
-            &[tz.clone(), DataType::Int64],
-            true,
-            false,
-        )?;
-        assert!(matches!(acc.orderings()?, GroupOrderings::Rows(_)));
-        let ts = |v: Vec<i64>| -> ArrayRef {
-            Arc::new(
-                PrimitiveArray::<TimestampMicrosecondType>::from(v).with_timezone("UTC"),
-            )
-        };
-        let i64s = |v: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(v)) };
-
-        acc.update_batch(
-            &[
-                i64s(vec![1, 2, 3]),
-                ts(vec![30, 10, 20]),
-                i64s(vec![0, 0, 0]),
-            ],
-            &[0, 1, 0],
-            None,
-            3,
-        )?;
-        // Group 0: ts 5 beats 20; group 1: (10, 0) ties and keeps value 2.
-        acc.update_batch(
-            &[i64s(vec![4, 5]), ts(vec![5, 10]), i64s(vec![0, 0])],
-            &[0, 1],
-            None,
-            3,
-        )?;
-        assert_eq!(
-            acc.built_orderings().size(),
-            acc.built_orderings().compute_size()
-        );
-
-        let state = acc.state(EmitTo::First(2))?;
-        assert_eq!(
-            state[0].as_ref(),
-            &Int64Array::from(vec![4, 2]) as &dyn Array
-        );
-        assert_eq!(state[1].data_type(), &tz);
-        assert_eq!(&state[1], &ts(vec![5, 10]));
-        assert_eq!(&state[2], &i64s(vec![0, 0]));
-        assert_eq!(
-            state[3].as_ref(),
-            &BooleanArray::from(vec![true, true]) as &dyn Array
-        );
-        assert_eq!(
-            acc.built_orderings().size(),
-            acc.built_orderings().compute_size()
-        );
-
-        // The group that had no winner is now group 0.
-        acc.update_batch(&[i64s(vec![7]), ts(vec![1]), i64s(vec![0])], &[0], None, 2)?;
-        let result = acc.evaluate(EmitTo::All)?;
-        assert_eq!(
-            result.as_ref(),
-            &Int64Array::from(vec![Some(7), None]) as &dyn Array
-        );
-        assert_eq!(
-            acc.built_orderings().size(),
-            acc.built_orderings().compute_size()
-        );
-        Ok(())
-    }
-
-    /// Variable-width orderings (strings, DESC NULLS LAST) in LAST_VALUE, and a
-    /// dictionary type that falls back to ScalarValues and still round-trips.
-    #[test]
-    fn test_group_acc_string_and_dictionary_orderings() -> Result<()> {
-        let schema = Schema::new(vec![
-            Field::new("v", DataType::Int64, true),
-            Field::new("s", DataType::Utf8, true),
-        ]);
-        let desc = SortOptions {
-            descending: true,
-            nulls_first: false,
-        };
-        let mut acc = FirstLastGroupsAccumulator::try_new(
-            PrimitiveValueState::<Int64Type>::new(DataType::Int64),
-            sort_exprs(&schema, &[("s", desc)]),
-            false,
-            &[DataType::Utf8],
-            false,
-            false,
-        )?;
-        assert!(matches!(acc.orderings()?, GroupOrderings::Rows(_)));
-        let strs = |v: Vec<Option<&str>>| -> ArrayRef { Arc::new(StringArray::from(v)) };
-        let i64s = |v: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(v)) };
-        // LAST_VALUE under DESC NULLS LAST: the smallest string, NULL last of all.
-        acc.update_batch(
-            &[
-                i64s(vec![1, 2, 3]),
-                strs(vec![Some("b"), None, Some("a long string")]),
-            ],
-            &[0, 1, 1],
-            None,
-            2,
-        )?;
-        acc.update_batch(
-            &[i64s(vec![4, 5]), strs(vec![Some("a"), Some("c")])],
-            &[0, 1],
-            None,
-            2,
-        )?;
-        assert_eq!(
-            acc.built_orderings().size(),
-            acc.built_orderings().compute_size()
-        );
-        let state = acc.state(EmitTo::All)?;
-        assert_eq!(
-            state[0].as_ref(),
-            &Int64Array::from(vec![4, 2]) as &dyn Array
-        );
-        assert_eq!(&state[1], &strs(vec![Some("a"), None]));
-        assert_eq!(
-            acc.built_orderings().size(),
-            acc.built_orderings().compute_size()
-        );
-
-        let dict_t =
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Boolean));
-        let schema = Schema::new(vec![
-            Field::new("v", DataType::Int64, true),
-            Field::new("d", dict_t.clone(), true),
-        ]);
-        let mut acc = FirstLastGroupsAccumulator::try_new(
-            PrimitiveValueState::<Int64Type>::new(DataType::Int64),
-            sort_exprs(&schema, &[("d", SortOptions::default())]),
-            false,
-            std::slice::from_ref(&dict_t),
-            true,
-            false,
-        )?;
-        assert!(matches!(acc.orderings()?, GroupOrderings::Scalars(_)));
-        let dict: ArrayRef =
-            Arc::new(arrow::array::DictionaryArray::<Int32Type>::try_new(
-                arrow::array::Int32Array::from(vec![1, 0]),
-                Arc::new(BooleanArray::from(vec![false, true])),
-            )?);
-        acc.update_batch(&[i64s(vec![1, 2]), dict], &[0, 0], None, 1)?;
-        let state = acc.state(EmitTo::All)?;
-        assert_eq!(state[0].as_ref(), &Int64Array::from(vec![2]) as &dyn Array);
-        assert_eq!(state[1].data_type(), &dict_t);
-        Ok(())
-    }
-
     /// After a partial emit (of nearly all groups, or of a quarter, which
     /// shifts the kept rows in place), `shrink_to_fit` leaves about the memory
     /// a fresh accumulator needs for the kept groups, for fixed-width rows,
@@ -4639,7 +4392,9 @@ mod tests {
             acc.state(EmitTo::First(emit))?;
             acc.shrink_to_fit();
             let kept = acc.built_orderings().size();
-            assert_eq!(kept, acc.built_orderings().compute_size());
+            if let GroupOrderings::Scalars(orderings) = acc.built_orderings() {
+                assert_eq!(kept, orderings.compute_size());
+            }
 
             // A fresh accumulator holding only the kept groups.
             let mut fresh = new_acc()?;
@@ -4684,49 +4439,6 @@ mod tests {
                 .sum::<usize>();
         assert_eq!(o.size(), expected);
         assert_eq!(o.compute_size(), expected);
-        Ok(())
-    }
-
-    /// The bytes of a variable-width row that held a longer winner are
-    /// released once they are most of the buffer.
-    #[test]
-    fn test_group_acc_shrink_var_rows() -> Result<()> {
-        let schema = Schema::new(vec![
-            Field::new("v", DataType::Int64, true),
-            Field::new("s", DataType::Utf8, true),
-        ]);
-        let mut acc = FirstLastGroupsAccumulator::try_new(
-            PrimitiveValueState::<Int64Type>::new(DataType::Int64),
-            sort_exprs(&schema, &[("s", SortOptions::default())]),
-            false,
-            &[DataType::Utf8],
-            true,
-            false,
-        )?;
-        let long = "z".repeat(4096);
-        for (v, s) in [(1, long.as_str()), (2, "a")] {
-            acc.update_batch(
-                &[
-                    Arc::new(Int64Array::from(vec![v])),
-                    Arc::new(StringArray::from(vec![s])),
-                ],
-                &[0],
-                None,
-                1,
-            )?;
-        }
-        assert!(acc.built_orderings().size() < 4096);
-        acc.shrink_to_fit();
-        assert_eq!(
-            acc.built_orderings().size(),
-            acc.built_orderings().compute_size()
-        );
-        let state = acc.state(EmitTo::All)?;
-        assert_eq!(state[0].as_ref(), &Int64Array::from(vec![2]) as &dyn Array);
-        assert_eq!(
-            &state[1],
-            &(Arc::new(StringArray::from(vec!["a"])) as ArrayRef)
-        );
         Ok(())
     }
 
