@@ -720,18 +720,30 @@ fn map_struct_fields(
     target_fields: &[FieldRef],
     mut mapped_source_fields: Option<&mut Vec<Option<usize>>>,
 ) -> Result<()> {
-    // Index source fields by name once: a linear search per target field is
-    // quadratic, which dominates planning for structs with thousands of fields.
-    let mut source_indices: HashMap<&str, usize> =
-        HashMap::with_capacity(source_fields.len());
-    for (idx, field) in source_fields.iter().enumerate() {
-        source_indices.entry(field.name().as_str()).or_insert(idx);
-    }
+    const LINEAR_SEARCH_MAX_FIELDS: usize = 32;
+
+    // A single target cannot amortize indexing; bound repeated linear searches.
+    let source_indices = (target_fields.len() > 1
+        && (source_fields.len() > LINEAR_SEARCH_MAX_FIELDS
+            || target_fields.len() > LINEAR_SEARCH_MAX_FIELDS))
+        .then(|| {
+            let mut indices = HashMap::with_capacity(source_fields.len());
+            for (idx, field) in source_fields.iter().enumerate() {
+                indices.entry(field.name().as_str()).or_insert(idx);
+            }
+            indices
+        });
+    let find_source = |target: &FieldRef| match &source_indices {
+        Some(indices) => indices.get(target.name().as_str()).copied(),
+        None => source_fields
+            .iter()
+            .position(|field| field.name() == target.name()),
+    };
 
     if !source_fields.is_empty() {
         let has_overlap = target_fields
             .iter()
-            .any(|field| source_indices.contains_key(field.name().as_str()));
+            .any(|field| find_source(field).is_some());
         if !has_overlap {
             return _plan_err!(
                 "Cannot cast struct with {} fields to {} fields because there is no field name overlap",
@@ -743,9 +755,7 @@ fn map_struct_fields(
 
     // Check compatibility for each target field
     for target_field in target_fields {
-        let source_field_idx = if let Some(&source_field_idx) =
-            source_indices.get(target_field.name().as_str())
-        {
+        let source_field_idx = if let Some(source_field_idx) = find_source(target_field) {
             validate_field_compatibility(&source_fields[source_field_idx], target_field)?;
 
             Some(source_field_idx)
