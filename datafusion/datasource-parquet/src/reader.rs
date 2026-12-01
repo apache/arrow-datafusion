@@ -10,7 +10,8 @@ use crate::metadata::DFParquetMetadata;
 use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
 use datafusion_common::HashMap;
-use datafusion_datasource::PartitionedFile;
+use datafusion_datasource::pinned_store::pin_store;
+use datafusion_datasource::{ObjectVersionType, PartitionedFile};
 use datafusion_execution::cache::cache_manager::FileMetadata;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -100,12 +101,24 @@ impl dyn ParquetFileReaderFactory {
 #[derive(Debug)]
 pub struct DefaultParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
+    object_version_type: Option<ObjectVersionType>,
 }
 
 impl DefaultParquetFileReaderFactory {
     /// Create a new `DefaultParquetFileReaderFactory`.
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            object_version_type: None,
+        }
+    }
+
+    pub(crate) fn with_object_version_type(
+        mut self,
+        object_version_type: Option<ObjectVersionType>,
+    ) -> Self {
+        self.object_version_type = object_version_type;
+        self
     }
 }
 
@@ -123,12 +136,13 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
             metrics,
         );
 
-        let reader = ParquetFileReader::new(
-            file_metrics,
-            Arc::clone(&self.store),
-            partitioned_file,
-        )
-        .with_metadata_hint(metadata_size_hint);
+        let store = pin_store(
+            &self.store,
+            self.object_version_type,
+            &partitioned_file.object_meta,
+        )?;
+        let reader = ParquetFileReader::new(file_metrics, store, partitioned_file)
+            .with_metadata_hint(metadata_size_hint);
         Ok(Box::new(reader))
     }
 }
@@ -143,6 +157,7 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
 pub struct CachedParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
+    object_version_type: Option<ObjectVersionType>,
 }
 
 impl CachedParquetFileReaderFactory {
@@ -153,7 +168,16 @@ impl CachedParquetFileReaderFactory {
         Self {
             store,
             metadata_cache,
+            object_version_type: None,
         }
+    }
+
+    pub(crate) fn with_object_version_type(
+        mut self,
+        object_version_type: Option<ObjectVersionType>,
+    ) -> Self {
+        self.object_version_type = object_version_type;
+        self
     }
 }
 
@@ -171,13 +195,14 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             metrics,
         );
 
-        let reader = ParquetFileReader::new(
-            file_metrics,
-            Arc::clone(&self.store),
-            partitioned_file,
-        )
-        .with_metadata_hint(metadata_size_hint)
-        .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
+        let store = pin_store(
+            &self.store,
+            self.object_version_type,
+            &partitioned_file.object_meta,
+        )?;
+        let reader = ParquetFileReader::new(file_metrics, store, partitioned_file)
+            .with_metadata_hint(metadata_size_hint)
+            .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
 
         Ok(Box::new(reader))
     }
