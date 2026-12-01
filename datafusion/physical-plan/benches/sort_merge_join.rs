@@ -261,6 +261,24 @@ fn bench_smj(c: &mut Criterion) {
         });
     }
 
+    // Left Semi Join — 100K left, 100K right, 100 keys
+    // Key groups of 1,000 rows that end inside a batch: finding the end of a
+    // group this long by galloping from its start takes more comparisons than
+    // a binary search of the batch does.
+    {
+        let n = 100_000;
+        let key_mod = 100;
+        let left_batches = build_sorted_batches(n, key_mod, &s);
+        let right_batches = build_sorted_batches(n, key_mod, &s);
+        group.bench_function(BenchmarkId::new("left_semi_1to1000", n), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_join(left, right, datafusion_common::JoinType::LeftSemi, &rt)
+            })
+        });
+    }
+
     // Left Anti Join — 100K left, 100K right, partial match
     {
         let n = 100_000;
