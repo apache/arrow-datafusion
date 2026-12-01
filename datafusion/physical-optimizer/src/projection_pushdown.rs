@@ -583,6 +583,9 @@ fn relies_only_on_declared_ordering(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// expression sharing it never reaches the source. The same projection can leave
 /// a column unread that only a predicate the source absorbed still needs.
 /// Splitting leaves the computation above the repartition, still parallelised.
+///
+/// The child of the repartition may decline the lower part. A lower part that
+/// only prunes then stays below the repartition as a `ProjectionExec`.
 fn try_split_projection(
     plan: &Arc<dyn ExecutionPlan>,
     order_matters: bool,
@@ -612,8 +615,13 @@ fn try_split_projection(
     }
     let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
-    let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
-        return Ok(None);
+    let new_child = match child.try_swapping_with_projection(&lower_projection)? {
+        Some(new_child) => new_child,
+        // A sort or a window declines a projection that drops its key, but the key
+        // need not cross the repartition. Dropping a column costs almost nothing.
+        None if leaves.is_empty() => Arc::new(lower_projection),
+        // A leaf extracted here would no longer run in parallel.
+        None => return Ok(None),
     };
     let new_child = if leaves.is_empty() {
         new_child

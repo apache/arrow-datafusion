@@ -3079,12 +3079,13 @@ logical_plan
 02)--WindowAggr: windowExpr=[[row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 03)----TableScan: window_mm projection=[a]
 physical_plan
-01)ProjectionExec: expr=[CAST(row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Decimal128(20, 0)) * 2 as rn * Int64(2)]
+01)ProjectionExec: expr=[CAST(row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@0 AS Decimal128(20, 0)) * 2 as rn * Int64(2)]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-03)----BoundedWindowAggExec: wdw=[row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-04)------SortPreservingMergeExec: [a@0 ASC NULLS LAST]
-05)--------SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
-06)----------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
+03)----ProjectionExec: expr=[row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 as row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+04)------BoundedWindowAggExec: wdw=[row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [window_mm.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+05)--------SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+06)----------SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+07)------------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
 
 query R rowsort
 SELECT rn * 2 FROM (SELECT a, row_number() OVER (ORDER BY a) AS rn FROM window_mm);
@@ -3115,12 +3116,13 @@ logical_plan
 02)--WindowAggr: windowExpr=[[row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 03)----TableScan: window_url projection=[url]
 physical_plan
-01)ProjectionExec: expr=[CAST(row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Decimal128(20, 0)) * 2 as rn * Int64(2)]
+01)ProjectionExec: expr=[CAST(row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@0 AS Decimal128(20, 0)) * 2 as rn * Int64(2)]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-03)----BoundedWindowAggExec: wdw=[row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-04)------SortPreservingMergeExec: [url@0 ASC NULLS LAST]
-05)--------SortExec: expr=[url@0 ASC NULLS LAST], preserve_partitioning=[true]
-06)----------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
+03)----ProjectionExec: expr=[row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 as row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+04)------BoundedWindowAggExec: wdw=[row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [window_url.url ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+05)--------SortPreservingMergeExec: [url@0 ASC NULLS LAST]
+06)----------SortExec: expr=[url@0 ASC NULLS LAST], preserve_partitioning=[true]
+07)------------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
 
 # Nothing above the sort reads a column. Every row must still cross the repartition.
 query TT
@@ -3132,10 +3134,11 @@ logical_plan
 03)----TableScan: window_url projection=[url]
 physical_plan
 01)ProjectionExec: expr=[random() >= 0 as b]
-02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-03)----SortPreservingMergeExec: [url@0 ASC NULLS LAST], fetch=7
-04)------SortExec: TopK(fetch=7), expr=[url@0 ASC NULLS LAST], preserve_partitioning=[true]
-05)--------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----ProjectionExec: expr=[]
+04)------SortPreservingMergeExec: [url@0 ASC NULLS LAST], fetch=7
+05)--------SortExec: TopK(fetch=7), expr=[url@0 ASC NULLS LAST], preserve_partitioning=[true]
+06)----------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
 
 query B
 SELECT random() >= 0 AS b FROM (SELECT url FROM window_url ORDER BY url LIMIT 7);
@@ -3459,10 +3462,11 @@ logical_plan
 03)----Filter: ordered.a >= Int64(0)
 04)------TableScan: ordered projection=[c, a, b], partial_filters=[ordered.a >= Int64(0)]
 physical_plan
-01)ProjectionExec: expr=[a@1 * b@2 as k]
-02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-03)----SortPreservingMergeExec: [c@0 ASC NULLS LAST], fetch=100
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/2.parquet]]}, projection=[c, a, b], limit=100, output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=a@1 >= 0, pruning_predicate=a_null_count@1 != row_count@2 AND a_max@0 >= 0, required_guarantees=[]
+01)ProjectionExec: expr=[a@0 * b@1 as k]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----ProjectionExec: expr=[a@1 as a, b@2 as b]
+04)------SortPreservingMergeExec: [c@0 ASC NULLS LAST], fetch=100
+05)--------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/2.parquet]]}, projection=[c, a, b], limit=100, output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=a@1 >= 0, pruning_predicate=a_null_count@1 != row_count@2 AND a_max@0 >= 0, required_guarantees=[]
 
 query I rowsort
 SELECT a * b AS k FROM (SELECT * FROM ordered WHERE a >= 0 ORDER BY c LIMIT 100);
