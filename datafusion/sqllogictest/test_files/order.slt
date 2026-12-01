@@ -2809,6 +2809,26 @@ ORDER BY 2;
 5 5
 1 9
 
+# With GROUP BY, a SELECT alias inside an ORDER BY expression also means the
+# output column, even when the expression equals another SELECT item.
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+GROUP BY price
+ORDER BY 10 - price;
+----
+1 9
+5 5
+
+query II
+SELECT column1 AS column2, column2 + 0 AS column1
+FROM (VALUES (1, 20), (2, 10))
+GROUP BY column1, column2
+ORDER BY column2 + 0;
+----
+1 20
+2 10
+
 # A qualified name is the input column, even if an alias shares its name.
 query II
 SELECT DISTINCT t.column1 AS a2, t.column2 AS column1
@@ -2820,8 +2840,8 @@ ORDER BY t.column1;
 2 3
 3 1
 
-# Only a bare alias skips the match: an expression that equals a SELECT
-# item still sorts by it.
+# A name inside an aggregate argument is the input column, so an expression
+# that equals a SELECT item still sorts by it.
 query II
 SELECT DISTINCT sum(price) + 1 AS total, max(price) AS price
 FROM (SELECT 1 AS price UNION ALL SELECT 5)
