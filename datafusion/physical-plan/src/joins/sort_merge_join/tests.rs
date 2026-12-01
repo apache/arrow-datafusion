@@ -33,10 +33,10 @@ use crate::{
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, DictionaryArray,
-    FixedSizeBinaryArray, Int32Array, RecordBatch, UInt64Array,
+    FixedSizeBinaryArray, Int8Array, Int32Array, RecordBatch, StringArray, UInt64Array,
 };
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
-use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+use arrow::datatypes::{DataType, Field, Int8Type, Int32Type, Schema};
 use arrow_ord::sort::SortColumn;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
@@ -5395,9 +5395,9 @@ async fn join_filtered_with_multiple_buffered_batches() -> Result<()> {
 /// `pair_streamed_row_with_group` walks the group from buffered batch 0 for
 /// *every* streamed row (`scanning_reset`), and freezes whenever `batch_size`
 /// pairs have accumulated -- which happens mid-scan when `batch_size` is not a
-/// multiple of the group size. So one `freeze_streamed()` can see chunks whose
-/// `buffered_batch_idx` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
-/// rather than a single ascending run. `buffered_rows` maps those
+/// multiple of the group size. So one `freeze_streamed()` can see runs whose
+/// `buffered_batch` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
+/// rather than a single ascending sequence. `buffered_rows` maps those
 /// indices to `interleave` source slots, so it must not assume either.
 ///
 /// 6 one-row buffered batches x 2 streamed rows at `batch_size` 5 produces
@@ -5537,12 +5537,95 @@ async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
     Ok(())
 }
 
+/// Runs of buffered rows that continue each other are copied as one range, but
+/// only within one buffered batch. Key 1's group starts at row 32 of one
+/// buffered batch and ends at row 32 of the next, so the first streamed row's
+/// run in the second batch ends at the row where the second streamed row's run
+/// starts in the first batch.
+#[tokio::test]
+async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 1]),
+        ("b1", &vec![0, 0]),
+        ("c1", &vec![10, 11]),
+    );
+    let batch = |first_key: i32, first_c2: i32| {
+        build_table_i32(
+            ("a2", &(0..64).map(|i| first_key + i / 32).collect()),
+            ("b2", &vec![0; 64]),
+            ("c2", &(first_c2..first_c2 + 64).collect()),
+        )
+    };
+    let right = build_table_from_batches(vec![batch(0, 0), batch(1, 64)]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Inner).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let c2 = output
+        .column(5)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(
+        c2.values().to_vec(),
+        (32..96).chain(32..96).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// A dictionary column copied from several buffered batches would concatenate
+/// their dictionaries, here 200 values for `Int8` keys, so it is gathered with
+/// `interleave`, which merges them.
+#[tokio::test]
+async fn join_dictionary_column_of_several_buffered_batches() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 1]),
+        ("b1", &vec![0, 0]),
+        ("c1", &vec![10, 11]),
+    );
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("a2", DataType::Int32, false),
+        Field::new_dictionary("d2", DataType::Int8, DataType::Utf8, false),
+    ]));
+    let batch = |name: &str| {
+        let values: Vec<String> = (0..100).map(|i| format!("{name}{i}")).collect();
+        let dictionary = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from_iter_values(0..64),
+            Arc::new(StringArray::from(values)),
+        )?;
+        RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1; 64])),
+                Arc::new(dictionary),
+            ],
+        )
+    };
+    let right = build_table_from_batches(vec![batch("x")?, batch("y")?]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Inner).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let d2 = arrow::compute::cast(output.column(4), &DataType::Utf8)?;
+    let d2 = d2.as_any().downcast_ref::<StringArray>().unwrap();
+    let expected: Vec<String> = ["x", "y", "x", "y"]
+        .iter()
+        .flat_map(|name| (0..64).map(move |i| format!("{name}{i}")))
+        .collect();
+    assert_eq!(d2.iter().flatten().collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
 /// A wrapped multi-source freeze that also carries a null buffered index.
 ///
 /// `buffered_rows` has two independent offsets in play on the
 /// interleave path: `batch_idx - min_batch_idx` addresses the source table,
-/// and `+ source_offset` shifts past the null sentinel that occupies
-/// `interleave` slot 0. Only their combination is interesting, and the two
+/// and `+ offset` in `gather_ranges` shifts past the null sentinel that
+/// occupies `interleave` slot 0. Only their combination is interesting, and the two
 /// halves are awkward to get into the same freeze: `freeze_dequeuing_buffered`
 /// freezes before popping consumed batches, so a null-joined streamed row
 /// normally lands in its own single-source freeze.
@@ -5551,11 +5634,11 @@ async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
 /// a key group spanning several batches, with two streamed rows matching that
 /// group so the scan wraps:
 ///
-///   chunk sequence [0, 1, 2, 0, 1, 2], chunk 0 carrying the null
+///   run sequence [null, 0, 1, 2, 0, 1, 2]
 ///
 /// Streamed key 5 finds no buffered match, so `null_join_streamed_row` appends
-/// a null pair at scan position 0; the two streamed 10s then each re-walk
-/// batches 0..2 (`scanning_reset`), wrapping inside the same freeze.
+/// a null-joined pair; the two streamed 10s then each re-walk batches 0..2
+/// (`scanning_reset`), wrapping inside the same freeze.
 #[tokio::test]
 async fn join_wrapped_multi_source_freeze_with_null_buffered_index() -> Result<()> {
     let left_schema = Arc::new(Schema::new(vec![
