@@ -1485,8 +1485,9 @@ impl EquivalenceProperties {
         &self,
         mapping: &ProjectionMapping,
         mut oeq_class: OrderingEquivalenceClass,
-        column_ranges: &ColumnRangeCache,
-    ) -> Vec<LexOrdering> {
+        output_schema: &SchemaRef,
+    ) -> (Vec<LexOrdering>, Option<Arc<ColumnRanges>>) {
+        let column_ranges = ColumnRangeCache::new(self.column_ranges.as_deref());
         // Normalize source expressions in the mapping:
         let mapping = self.normalize_mapping(mapping);
         // Substitution examines every source that refers to an ordered column, and building the
@@ -1494,52 +1495,60 @@ impl EquivalenceProperties {
         // gets an empty set of dependencies). Sharing one cache across both steps builds the
         // unbounded range of a wide column referenced by many sources only once.
         oeq_class =
-            Self::substitute_oeq_class(&self.schema, &mapping, oeq_class, column_ranges);
+            Self::substitute_oeq_class(&self.schema, &mapping, oeq_class, &column_ranges);
         // Get dependency map for existing orderings:
         let dependency_map = self.construct_dependency_map(oeq_class, &mapping);
-        let orderings = mapping.iter().flat_map(|(source, targets)| {
-            referred_dependencies(&dependency_map, source)
-                .into_iter()
-                .filter_map(|deps| {
-                    let ep =
-                        get_expr_properties(source, &deps, &self.schema, column_ranges);
-                    let sort_properties = ep.map(|prop| prop.sort_properties);
-                    if let Ok(SortProperties::Ordered(options)) = sort_properties {
-                        Some((options, deps))
-                    } else {
-                        // Do not consider unordered cases.
-                        None
+        let mut orderings = Vec::new();
+        let mut ranges = ColumnRanges::default();
+        let propagate_ranges = self.column_ranges.is_some();
+        for (source, targets) in mapping.iter() {
+            let mut recorded_range = !propagate_ranges;
+            for deps in referred_dependencies(&dependency_map, source) {
+                let Ok(ep) =
+                    get_expr_properties(source, &deps, &self.schema, &column_ranges)
+                else {
+                    continue;
+                };
+                if !recorded_range {
+                    recorded_range = true;
+                    if ep.range.data_type().is_integer() && !ep.range.is_unbounded() {
+                        for (target, _) in targets.iter() {
+                            if let Some(column) = target.downcast_ref::<Column>()
+                                && let Some(field) =
+                                    output_schema.fields().get(column.index())
+                                && field.data_type() == &ep.range.data_type()
+                            {
+                                ranges.insert(column.index(), ep.range.clone());
+                            }
+                        }
                     }
-                })
-                .flat_map(|(options, relevant_deps)| {
+                }
+                if let SortProperties::Ordered(options) = ep.sort_properties {
                     // Generate dependent orderings (i.e. prefixes for targets):
                     let dependency_orderings =
-                        generate_dependency_orderings(&relevant_deps, &dependency_map);
-                    let sort_exprs = targets.iter().map(|(target, _)| {
-                        PhysicalSortExpr::new(Arc::clone(target), options)
-                    });
-                    if dependency_orderings.is_empty() {
-                        sort_exprs.map(|sort_expr| [sort_expr].into()).collect()
-                    } else {
-                        sort_exprs
-                            .flat_map(|sort_expr| {
-                                let mut result = dependency_orderings.clone();
-                                for ordering in result.iter_mut() {
-                                    ordering.push(sort_expr.clone());
-                                }
-                                result
-                            })
-                            .collect::<Vec<_>>()
+                        generate_dependency_orderings(&deps, &dependency_map);
+                    for (target, _) in targets.iter() {
+                        let sort_expr =
+                            PhysicalSortExpr::new(Arc::clone(target), options);
+                        if dependency_orderings.is_empty() {
+                            orderings.push([sort_expr].into());
+                        } else {
+                            for mut ordering in dependency_orderings.iter().cloned() {
+                                ordering.push(sort_expr.clone());
+                                orderings.push(ordering);
+                            }
+                        }
                     }
-                })
-        });
+                }
+            }
+        }
 
         // Add valid projected orderings. For example, if existing ordering is
         // `a + b` and projection is `[a -> a_new, b -> b_new]`, we need to
         // preserve `a_new + b_new` as ordered. Please note that `a_new` and
         // `b_new` themselves need not be ordered. Such dependencies cannot be
         // deduced via the pass above.
-        let projected_orderings = dependency_map.iter().flat_map(|(sort_expr, node)| {
+        for (sort_expr, node) in dependency_map.iter() {
             let mut prefixes = construct_prefix_orderings(sort_expr, &dependency_map);
             if prefixes.is_empty() {
                 // If prefix is empty, there is no dependency. Insert
@@ -1555,11 +1564,11 @@ impl EquivalenceProperties {
                     }
                 }
             }
-            prefixes
-        });
+            orderings.extend(prefixes);
+        }
 
-        // Simplify each ordering by removing redundant sections:
-        orderings.chain(projected_orderings).collect()
+        let column_ranges = (!ranges.is_empty()).then(|| Arc::new(ranges));
+        (orderings, column_ranges)
     }
 
     /// Projects grouping tuples through `mapping`, dropping a tuple unless all
@@ -1697,13 +1706,10 @@ impl EquivalenceProperties {
         output_schema: SchemaRef,
         eq_group: EquivalenceGroup,
     ) -> Self {
-        let range_cache = ColumnRangeCache::new(self.column_ranges.as_deref());
-        let column_ranges =
-            self.projected_column_ranges(mapping, &output_schema, &range_cache);
-        let orderings = self.projected_orderings(
+        let (orderings, column_ranges) = self.projected_orderings(
             mapping,
             self.oeq_cache.normal_cls.clone(),
-            &range_cache,
+            &output_schema,
         );
         let groupings = self.projected_groupings(mapping);
         let normal_orderings = orderings
@@ -1722,37 +1728,6 @@ impl EquivalenceProperties {
         };
         result.add_groupings(groupings);
         result
-    }
-
-    fn projected_column_ranges(
-        &self,
-        mapping: &ProjectionMapping,
-        output_schema: &SchemaRef,
-        column_ranges: &ColumnRangeCache,
-    ) -> Option<Arc<ColumnRanges>> {
-        self.column_ranges.as_ref()?;
-        let mut ranges = ColumnRanges::default();
-        let dependencies = Dependencies::default();
-        for (source, targets) in mapping.iter() {
-            let Ok(properties) =
-                get_expr_properties(source, &dependencies, &self.schema, column_ranges)
-            else {
-                continue;
-            };
-            let range = properties.range;
-            if !range.data_type().is_integer() || range.is_unbounded() {
-                continue;
-            }
-            for (target, _) in targets.iter() {
-                if let Some(column) = target.downcast_ref::<Column>()
-                    && let Some(field) = output_schema.fields().get(column.index())
-                    && field.data_type() == &range.data_type()
-                {
-                    ranges.insert(column.index(), range.clone());
-                }
-            }
-        }
-        (!ranges.is_empty()).then(|| Arc::new(ranges))
     }
 
     /// Returns the longest (potentially partial) permutation satisfying the

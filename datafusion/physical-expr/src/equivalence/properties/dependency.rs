@@ -1856,15 +1856,15 @@ mod tests {
         );
         for probe in &seen[..2] {
             let ranges = probe.lock().unwrap();
-            assert!(ranges.len() >= 3);
+            assert!(ranges.len() >= 2);
             assert!(ranges.iter().all(|range| range == &bounds));
         }
-        // Bound propagation, ordering substitution and ordering derivation all
-        // reuse the same unbounded struct range, even with trusted integer bounds.
+        // Ordering substitution and ordering derivation reuse the same unbounded
+        // struct range, even with trusted integer bounds.
         let mut arrays = vec![];
         for probe in &seen[2..] {
             let ranges = probe.lock().unwrap();
-            assert!(ranges.len() >= 3);
+            assert!(ranges.len() >= 2);
             for range in ranges.iter() {
                 let ScalarValue::Struct(array) = range.lower() else {
                     panic!("{range:?}");

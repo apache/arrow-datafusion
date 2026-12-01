@@ -26,8 +26,8 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    Constraint, Constraints, Result, ScalarValue, SplitPoint, Statistics,
-    internal_datafusion_err, internal_err,
+    ColumnStatistics, Constraint, Constraints, Result, ScalarValue, SplitPoint,
+    Statistics, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
     SendableRecordBatchStream, TaskContext, object_store::ObjectStoreUrl,
@@ -959,8 +959,27 @@ impl DataSource for FileScanConfig {
             .as_ref()
             .is_none_or(|factory| factory.is_equivalent_to_default())
         {
-            eq_properties =
-                eq_properties.with_column_statistics(&self.statistics.column_statistics);
+            let col_stats = &self.statistics.column_statistics;
+            let projected_stats = self
+                .file_source
+                .exact_filter()
+                .is_none()
+                .then(|| self.file_source.projection())
+                .flatten()
+                .map(|p| p.column_indices())
+                .filter(|indices| indices.len() < col_stats.len())
+                .map(|indices| {
+                    let mut stats =
+                        vec![ColumnStatistics::new_unknown(); col_stats.len()];
+                    for idx in indices {
+                        if let Some(stat) = col_stats.get(idx) {
+                            stats[idx] = stat.clone();
+                        }
+                    }
+                    stats
+                });
+            eq_properties = eq_properties
+                .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
         }
 
         // Only a filter that the source applies exactly gives valid equivalences.
