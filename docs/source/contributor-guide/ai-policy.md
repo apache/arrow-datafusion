@@ -107,8 +107,8 @@ detail that is unnecessary or you don't understand, and explain the rest in your
 own words so that each comment makes a clear, specific request.
 
 An AI-assisted review is held to the same standard as any other review,
-described in [Reviewing Pull Requests](pr_review.md). In particular, see
-[Review the Change as a Whole](pr_review.md#review-the-change-as-a-whole): make
+described in [Reviewing Pull Requests](pr_review.md). In particular 
+[Review the Change as a Whole](pr_review.md#review-the-change-as-a-whole) and make
 that judgment yourself rather than relying on the AI tool's assessment.
 
 ## Better ways to contribute than an "AI dump"
