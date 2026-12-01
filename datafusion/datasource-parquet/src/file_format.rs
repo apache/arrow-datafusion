@@ -45,6 +45,7 @@ use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuil
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::write::get_writer_schema;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_expr::dml::InsertOp;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::ExecutionPlan;
@@ -402,6 +403,23 @@ async fn get_file_decryption_properties(
     Ok(None)
 }
 
+/// Returns the session's [`FileMetadataCache`] together with the URL under
+/// which `store` is registered in the session's object store registry.
+///
+/// [`FileFormat`] methods such as [`FileFormat::infer_schema`] are only given
+/// the [`ObjectStore`], but the [`FileMetadataCache`] key needs the store's
+/// URL. Callers such as `ListingTable` obtain `store` from the registry, so
+/// the registry can map it back. If it cannot, `None` is returned and the
+/// cache is not used for that call.
+fn file_metadata_cache(
+    state: &dyn Session,
+    store: &Arc<dyn ObjectStore>,
+) -> Option<(Arc<FileMetadataCache>, ObjectStoreUrl)> {
+    let runtime_env = state.runtime_env();
+    let url = runtime_env.object_store_registry.get_store_url(store)?;
+    Some((runtime_env.cache_manager.get_file_metadata_cache(), url))
+}
+
 /// Fetch the footer of `object` and compute its statistics and ordering for
 /// [`ParquetFormat::infer_stats_and_ordering`].
 async fn fetch_stats_and_ordering(
@@ -409,13 +427,13 @@ async fn fetch_stats_and_ordering(
     object: &ObjectMeta,
     metadata_size_hint: Option<usize>,
     file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
-    file_metadata_cache: Arc<FileMetadataCache>,
+    file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     table_schema: &SchemaRef,
 ) -> Result<datafusion_datasource::file_format::FileMeta> {
     let metadata = DFParquetMetadata::new(store, object)
         .with_metadata_size_hint(metadata_size_hint)
         .with_decryption_properties(file_decryption_properties)
-        .with_file_metadata_cache(Some(file_metadata_cache))
+        .with_file_metadata_cache(file_metadata_cache)
         .fetch_metadata()
         .await?;
     let statistics =
@@ -469,8 +487,7 @@ impl FileFormat for ParquetFormat {
             dictionary_read_max_distinct_values,
         );
 
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
+        let file_metadata_cache = file_metadata_cache(state, store);
 
         let mut schemas: Vec<_> = futures::stream::iter(objects)
             .map(|object| async {
@@ -483,7 +500,7 @@ impl FileFormat for ParquetFormat {
                 let meta = DFParquetMetadata::new(store.as_ref(), object)
                     .with_metadata_size_hint(self.metadata_size_hint())
                     .with_decryption_properties(file_decryption_properties)
-                    .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+                    .with_file_metadata_cache(file_metadata_cache.clone())
                     .with_coerce_int96(coerce_int96)
                     .with_coerce_int96_tz(coerce_int96_tz.clone())
                     .with_enable_rle_to_dictionary(
@@ -591,12 +608,10 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
         DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_file_metadata_cache(file_metadata_cache(state, store))
             .fetch_statistics(&table_schema)
             .await
     }
@@ -611,12 +626,10 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
         let metadata = DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_file_metadata_cache(file_metadata_cache(state, store))
             .fetch_metadata()
             .await?;
         crate::metadata::ordering_from_parquet_metadata(&metadata, &table_schema)
@@ -632,8 +645,7 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
+        let file_metadata_cache = file_metadata_cache(state, store);
         let metadata_size_hint = self.metadata_size_hint();
 
         // Decoding the footer and converting its statistics is CPU bound and
@@ -695,8 +707,11 @@ impl FileFormat for ParquetFormat {
         let store = state
             .runtime_env()
             .object_store(conf.object_store_url.clone())?;
-        let cached_parquet_read_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let cached_parquet_read_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            store,
+            conf.object_store_url.clone(),
+            metadata_cache,
+        ));
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
 
         if let Some(metadata_size_hint) = metadata_size_hint {
