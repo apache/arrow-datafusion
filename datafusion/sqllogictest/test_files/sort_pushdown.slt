@@ -242,6 +242,21 @@ physical_plan
 05)--------ProjectionExec: expr=[group_id@0 as group_id, CAST(value@1 AS Int64) + 1 as v, value@1 as value]
 06)----------ExactSortSource: fetch=5
 
+query TT
+EXPLAIN SELECT group_id, value + 1 AS v
+FROM exact_sort_source
+ORDER BY group_id, value
+LIMIT 3 OFFSET 2;
+----
+physical_plan
+01)ProjectionExec: expr=[group_id@0 as group_id, v@1 as v]
+02)--GlobalLimitExec: skip=2, fetch=3
+03)----SortPreservingMergeExec: [group_id@0 ASC NULLS LAST, value@2 ASC NULLS LAST], fetch=5
+04)------BufferExec: capacity=1073741824
+05)--------ProjectionExec: expr=[group_id@0 as group_id, CAST(value@1 AS Int64) + 1 as v, value@1 as value]
+06)----------LocalLimitExec: fetch=5
+07)------------ExactSortSource
+
 statement ok
 RESET datafusion.explain.physical_plan_only;
 
@@ -258,6 +273,26 @@ LIMIT 3;
 query II
 SELECT group_id, value + 1 AS v
 FROM exact_sort_fetch_source
+ORDER BY group_id, value
+LIMIT 3 OFFSET 2;
+----
+0 3
+0 4
+0 5
+
+query II
+SELECT group_id, value + 1 AS v
+FROM exact_sort_source
+ORDER BY group_id, value
+LIMIT 3;
+----
+0 1
+0 2
+0 3
+
+query II
+SELECT group_id, value + 1 AS v
+FROM exact_sort_source
 ORDER BY group_id, value
 LIMIT 3 OFFSET 2;
 ----

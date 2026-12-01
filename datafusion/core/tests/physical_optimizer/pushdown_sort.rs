@@ -1224,7 +1224,7 @@ fn exact_scan(partitions: usize, supports_fetch: bool) -> Arc<dyn ExecutionPlan>
 #[test]
 fn test_sort_pushdown_exact_pushes_fetch_through_projection() {
     // The limit of the eliminated SortExec passes the projection and goes
-    // into the source, instead of staying above the projection.
+    // into the source.
     let schema = schema();
     let a = sort_expr("a", &schema);
     let projection = simple_projection_exec(exact_scan(1, true), vec![0, 1]);
@@ -1337,7 +1337,7 @@ fn test_sort_pushdown_exact_keeps_offset_above_pushed_fetch() {
 #[test]
 fn test_sort_pushdown_exact_partitioned_pushes_fetch_through_projection() {
     // SPM -> SortExec(preserve_partitioning): each partition keeps its own
-    // fetch, now in the source below the projection.
+    // fetch, in the source below the projection.
     let schema = schema();
     let a = sort_expr("a", &schema);
     let projection = simple_projection_exec(exact_scan(4, true), vec![0, 1]);

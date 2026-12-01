@@ -58,9 +58,8 @@ use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, create_window_expr};
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
-    InputDistributionRequirements, InputOrderMode, LimitBehavior, Partitioning,
-    PlanProperties, ReplaceChildrenOptions, SortOrderPushdownResult, StatisticsArgs,
-    displayable,
+    InputDistributionRequirements, InputOrderMode, Partitioning, PlanProperties,
+    ReplaceChildrenOptions, SortOrderPushdownResult, StatisticsArgs, displayable,
 };
 
 /// Create a non sorted parquet exec
@@ -1102,15 +1101,6 @@ impl ExecutionPlan for TestScan {
         _args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         Ok(Arc::new(Statistics::new_unknown(&self.schema)))
-    }
-
-    fn supports_limit_pushdown(&self) -> bool {
-        self.supports_fetch
-    }
-
-    // A leaf: it takes a limit as its own fetch, like `DataSourceExec`.
-    fn limit_behavior(&self) -> LimitBehavior {
-        LimitBehavior::Stops
     }
 
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
