@@ -6,7 +6,7 @@
 
 use std::any::Any;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
 use crate::window::window_expr::{
@@ -31,6 +31,9 @@ pub struct StandardWindowExpr {
     partition_by: Vec<Arc<dyn PhysicalExpr>>,
     order_by: Vec<PhysicalSortExpr>,
     window_frame: Arc<WindowFrame>,
+    /// Whether the evaluator uses the window frame and evaluates its frames
+    /// independently, checked once for [`WindowExpr::evaluate_partitions`]
+    frames_independent: OnceLock<bool>,
 }
 
 impl StandardWindowExpr {
@@ -46,6 +49,7 @@ impl StandardWindowExpr {
             partition_by: partition_by.to_vec(),
             order_by: order_by.to_vec(),
             window_frame,
+            frames_independent: OnceLock::new(),
         }
     }
 
@@ -138,11 +142,16 @@ impl WindowExpr for StandardWindowExpr {
         batch: &RecordBatch,
         partitions: &[Range<usize>],
     ) -> Result<Option<ArrayRef>> {
-        let evaluator = self.expr.create_evaluator()?;
-        if !(evaluator.uses_window_frame() && evaluator.evaluates_frames_independently())
-        {
+        let frames_independent = self.frames_independent.get_or_init(|| {
+            self.expr.create_evaluator().is_ok_and(|evaluator| {
+                evaluator.uses_window_frame()
+                    && evaluator.evaluates_frames_independently()
+            })
+        });
+        if !frames_independent {
             return Ok(None);
         }
+        let evaluator = self.expr.create_evaluator()?;
         let span = partition_span(partitions);
         let batch = batch.slice(span.start, span.len());
         self.evaluate_frames(evaluator, &batch, partitions)

@@ -275,7 +275,7 @@ impl BoundedWindowAggExec {
 
     /// Initializes the appropriate [`PartitionSearcher`] implementation from
     /// the state.
-    fn get_search_algo(&self) -> Result<Box<dyn PartitionSearcher>> {
+    fn get_search_algo(&self, batch_size: usize) -> Result<Box<dyn PartitionSearcher>> {
         let partition_by_sort_keys = self.partition_by_sort_keys()?;
         let ordered_partition_by_indices = self.ordered_partition_by_indices.clone();
         let input_schema = self.input().schema();
@@ -296,6 +296,7 @@ impl BoundedWindowAggExec {
                     can_evaluate_complete: self.state_observer.is_none()
                         && self.window_expr.iter().all(can_evaluate_complete),
                     complete_out: vec![],
+                    batch_size,
                 })
             }
             InputOrderMode::Linear | InputOrderMode::PartiallySorted(_) => Box::new(
@@ -517,7 +518,7 @@ impl ExecutionPlan for BoundedWindowAggExec {
     ) -> Result<SendableRecordBatchStream> {
         let batch_size = context.session_config().batch_size();
         let input = self.input.execute(partition, context)?;
-        let search_mode = self.get_search_algo()?;
+        let search_mode = self.get_search_algo(batch_size)?;
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
         let stream = Box::pin(BoundedWindowAggStream::new(
             Arc::clone(&self.schema),
@@ -1082,6 +1083,9 @@ pub struct SortedSearch {
     /// last entry of `partition_buffers` and of every state map, and after the
     /// other buffered partitions, which have ended and have all their results.
     complete_out: Vec<ArrayRef>,
+    /// The most rows of complete partitions evaluated in one call, in case an
+    /// input batch is larger
+    batch_size: usize,
 }
 
 impl PartitionSearcher for SortedSearch {
@@ -1150,12 +1154,11 @@ impl PartitionSearcher for SortedSearch {
                 "the complete partitions of the previous batch must be emitted"
             );
             let complete = 1..n_partitions - 1;
-            // One run, since these partitions are inside one input batch
             self.complete_out = compute_window_aggregates(
                 window_expr,
                 record_batch,
                 &partition_points[complete.clone()],
-                num_rows,
+                self.batch_size,
             )?;
             partition_points.drain(complete);
         }

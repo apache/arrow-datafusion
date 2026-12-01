@@ -15,7 +15,7 @@ use arrow::compute::SortOptions;
 use arrow::compute::filter as arrow_filter;
 use arrow::compute::kernels::sort::SortColumn;
 use arrow::compute::take;
-use arrow::datatypes::FieldRef;
+use arrow::datatypes::{DataType, FieldRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::hash_utils::RandomState;
@@ -26,7 +26,9 @@ use datafusion_common::{
 use datafusion_expr::window_state::{
     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
 };
-use datafusion_expr::{Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound};
+use datafusion_expr::{
+    Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound, WindowFrameUnits,
+};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -234,6 +236,11 @@ pub trait AggregateWindowExpr: WindowExpr {
         batch: &RecordBatch,
         partitions: &[Range<usize>],
     ) -> Result<Option<ArrayRef>> {
+        // `iter_to_array` gives each value of a dictionary its own key, so the
+        // keys of one array for many partitions can overflow
+        if matches!(self.field()?.data_type(), DataType::Dictionary(_, _)) {
+            return Ok(None);
+        }
         let span = partition_span(partitions);
         // The gather below costs more than evaluating partitions one at a time
         // once they average 32 rows
@@ -284,7 +291,7 @@ pub trait AggregateWindowExpr: WindowExpr {
             }
         }
         let results = ScalarValue::iter_to_array(results)?;
-        if !is_constant {
+        if !is_constant || batch.num_rows() == partitions.len() {
             return Ok(Some(results));
         }
         // Repeat the result of each partition for its rows
@@ -701,6 +708,11 @@ pub(crate) fn calculate_frames(
 ) -> Result<Vec<Range<usize>>> {
     let span = partition_span(partitions);
     let offset = span.start;
+    // ROWS frames do not read the ORDER BY values
+    let order_bys = match window_frame.units {
+        WindowFrameUnits::Rows => &[],
+        _ => order_bys,
+    };
     let sort_options = order_by.iter().map(|o| o.options).collect();
     let mut window_frame_ctx =
         WindowFrameContext::new(Arc::clone(window_frame), sort_options);

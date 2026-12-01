@@ -8201,6 +8201,18 @@ reset datafusion.execution.batch_size;
 statement ok
 DROP TABLE complete_partitions;
 
+# Dictionary results are evaluated one partition at a time. One array for the
+# results of these 300 partitions would need more keys than `Int8` has.
+query II
+SELECT count(DISTINCT a), count(DISTINCT b) FROM (
+  SELECT any_value(d) OVER (PARTITION BY k) AS a,
+    any_value(d) OVER (PARTITION BY k ORDER BY k) AS b
+  FROM (SELECT value AS k, arrow_cast(concat('s', value % 7), 'Dictionary(Int8, Utf8)') AS d
+    FROM generate_series(1, 300))
+);
+----
+7 7
+
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
 # restore that value rather than resetting.
 statement ok
