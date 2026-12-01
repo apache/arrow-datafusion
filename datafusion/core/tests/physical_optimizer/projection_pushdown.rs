@@ -2046,18 +2046,6 @@ fn parquet_scan(schema: &SchemaRef) -> Arc<dyn ExecutionPlan> {
     DataSourceExec::from_data_source(config)
 }
 
-fn limit_split_scan() -> Result<(SchemaRef, Arc<dyn ExecutionPlan>)> {
-    let schema: SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, true),
-        Field::new(
-            "s",
-            DataType::Struct(vec![Field::new("value", DataType::Int64, true)].into()),
-            true,
-        ),
-    ]));
-    Ok((Arc::clone(&schema), parquet_scan(&schema)))
-}
-
 fn limit_split_exprs(schema: &SchemaRef) -> Result<Vec<ProjectionExpr>> {
     let leaf: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
         "get_field",
@@ -2125,7 +2113,9 @@ fn marker_exprs() -> Vec<ProjectionExpr> {
 }
 
 /// Each node in the chain keeps its own `skip` and `fetch` across the rebuild.
-/// Losing one returns the wrong rows, with no sign of it in the plan.
+/// A lost `skip` comes back as the wrong rows; a lost `fetch` on the
+/// `CoalescePartitionsExec` only costs it an early stop, which no row can
+/// show, so that one is read back off the rebuilt node instead.
 ///
 /// Neither shape is reachable from SQL: an `OFFSET` with no `LIMIT` is absorbed
 /// by the scan before any limit exists, and the fetch on a
@@ -2133,14 +2123,10 @@ fn marker_exprs() -> Vec<ProjectionExpr> {
 /// this rule's first pass.
 #[tokio::test]
 async fn split_keeps_each_chain_node_fetch() -> Result<()> {
-    // Neither snapshot can see the failure the issue reports: they do not run
-    // the plan, and a `get_field` leaf returns the same rows whether or not it
-    // reaches the scan. The same chain with the marker leaf does run, and sees
-    // both halves — without the split the marker errors, and a dropped `skip`
-    // comes back as the wrong rows.
     let dir = tempfile::tempdir()?;
     let (ctx, scan) = five_row_parquet(&dir).await?;
-    let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 2, None));
+    let limit: Arc<dyn ExecutionPlan> =
+        Arc::new(GlobalLimitExec::new(Arc::clone(&scan), 2, None));
     let projection: Arc<dyn ExecutionPlan> =
         Arc::new(ProjectionExec::try_new(marker_exprs(), limit)?);
     let optimized =
@@ -2152,52 +2138,32 @@ async fn split_keeps_each_chain_node_fetch() -> Result<()> {
         &collect(optimized, ctx.task_ctx()).await?
     );
 
-    let (schema, scan) = limit_split_scan()?;
-    let limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 2, None));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=2, fetch=None
-        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=2, fetch=None
-          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
-    );
-
-    let (schema, scan) = limit_split_scan()?;
+    // The same leaf two nodes down, so one pass has to walk the whole chain.
     let coalesce: Arc<dyn ExecutionPlan> =
         Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(4)));
     let limit: Arc<dyn ExecutionPlan> =
         Arc::new(GlobalLimitExec::new(coalesce, 1, Some(3)));
     let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
+        Arc::new(ProjectionExec::try_new(marker_exprs(), limit)?);
+    let optimized =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::default())?;
 
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     CoalescePartitionsExec: fetch=4
-        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     CoalescePartitionsExec: fetch=4
-          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
+    assert_batches_eq!(
+        [
+            "+---+", "| r |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
+        ],
+        &collect(Arc::clone(&optimized), ctx.task_ctx()).await?
     );
+
+    // Dropping the coalesce's own fetch costs it an early stop and nothing
+    // else, so no row above can show it: read it back off the rebuilt node.
+    let rebuilt_limit = Arc::clone(optimized.children()[0]);
+    let rebuilt_coalesce = Arc::clone(rebuilt_limit.children()[0]);
+    let rebuilt_limit = rebuilt_limit
+        .downcast_ref::<GlobalLimitExec>()
+        .expect("the rebuild keeps the node itself, not only its numbers");
+    assert_eq!((rebuilt_limit.skip(), rebuilt_limit.fetch()), (1, Some(3)));
+    assert_eq!(rebuilt_coalesce.fetch(), Some(4));
     Ok(())
 }
 
@@ -2208,8 +2174,6 @@ async fn split_keeps_each_chain_node_fetch() -> Result<()> {
 /// query in the suite leaves a leaf above one.
 #[tokio::test]
 async fn leaf_reaches_the_scan_below_a_pass_through_node() -> Result<()> {
-    // The snapshot stops at the plan. Running the same chain over a real source
-    // is what shows the marker reached the scan rather than the limit.
     let dir = tempfile::tempdir()?;
     let (ctx, scan) = five_row_parquet(&dir).await?;
     let buffer: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(scan, 4));
@@ -2224,31 +2188,6 @@ async fn leaf_reaches_the_scan_below_a_pass_through_node() -> Result<()> {
             "+---+", "| r |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
         ],
         &collect(optimized, ctx.task_ctx()).await?
-    );
-
-    let (schema, scan) = limit_split_scan()?;
-    let buffer: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(scan, 4));
-    let limit: Arc<dyn ExecutionPlan> =
-        Arc::new(GlobalLimitExec::new(buffer, 1, Some(3)));
-    let projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(limit_split_exprs(&schema)?, limit)?);
-
-    assert_snapshot!(
-        OptimizationTest::new(projection, ProjectionPushdown::new(), false),
-        @r"
-    OptimizationTest:
-      input:
-        - ProjectionExec: expr=[get_field(s@1, value) as v, id@0 + 1 as w]
-        -   GlobalLimitExec: skip=1, fetch=3
-        -     BufferExec: capacity=4
-        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, s], file_type=parquet
-      output:
-        Ok:
-          - ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
-          -   GlobalLimitExec: skip=1, fetch=3
-          -     BufferExec: capacity=4
-          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
-    "
     );
     Ok(())
 }
