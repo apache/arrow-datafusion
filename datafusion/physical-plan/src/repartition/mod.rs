@@ -416,9 +416,15 @@ impl RepartitionExecState {
 
         let num_input_partitions = input.output_partitioning().partition_count();
         let mut streams_and_metrics = Vec::with_capacity(num_input_partitions);
+        let send_time_labels = (0..output_partitions)
+            .map(|output_partition| {
+                metrics::Label::new("outputPartition", output_partition.to_string())
+            })
+            .collect::<Arc<[_]>>();
 
         for i in 0..num_input_partitions {
-            let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
+            let metrics =
+                RepartitionMetrics::new(i, Arc::clone(&send_time_labels), metrics);
 
             let timer = metrics.fetch_time.timer();
             let stream = input.execute(i, Arc::clone(ctx))?;
@@ -1551,14 +1557,17 @@ struct RepartitionMetrics {
     repartition_time: metrics::Time,
     /// Time in nanos for sending resulting batches to channels.
     ///
-    /// One metric per output partition.
-    send_time: Vec<metrics::Time>,
+    /// One metric per used output partition, registered on first use.
+    send_time: Vec<Option<metrics::Time>>,
+    send_time_labels: Arc<[metrics::Label]>,
+    metrics: ExecutionPlanMetricsSet,
+    input_partition: usize,
 }
 
 impl RepartitionMetrics {
     pub fn new(
         input_partition: usize,
-        num_output_partitions: usize,
+        send_time_labels: Arc<[metrics::Label]>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
         // Time in nanos to execute child operator and fetch batches
@@ -1569,22 +1578,27 @@ impl RepartitionMetrics {
         let repartition_time =
             MetricBuilder::new(metrics).subset_time("repartition_time", input_partition);
 
-        // Time in nanos for sending resulting batches to channels
-        let send_time = (0..num_output_partitions)
-            .map(|output_partition| {
-                let label =
-                    metrics::Label::new("outputPartition", output_partition.to_string());
-                MetricBuilder::new(metrics)
-                    .with_label(label)
-                    .subset_time("send_time", input_partition)
-            })
-            .collect();
+        let send_time = vec![None; send_time_labels.len()];
 
         Self {
             fetch_time,
             repartition_time,
             send_time,
+            send_time_labels,
+            metrics: metrics.clone(),
+            input_partition,
         }
+    }
+
+    fn send_time(&mut self, output_partition: usize) -> &metrics::Time {
+        let send_time_labels = &self.send_time_labels;
+        let metrics = &self.metrics;
+        let input_partition = self.input_partition;
+        self.send_time[output_partition].get_or_insert_with(|| {
+            MetricBuilder::new(metrics)
+                .with_label(send_time_labels[output_partition].clone())
+                .subset_time("send_time", input_partition)
+        })
     }
 }
 
@@ -2289,7 +2303,7 @@ impl RepartitionExec {
         mut output_channels: HashMap<usize, OutputChannel>,
         partitioning: Partitioning,
         range_router: Option<Arc<RangeRouter>>,
-        metrics: RepartitionMetrics,
+        mut metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
     ) -> Result<()> {
@@ -2335,7 +2349,7 @@ impl RepartitionExec {
             for res in partitioner.partition_iter(batch)? {
                 let (partition, batch) = res?;
 
-                let timer = metrics.send_time[partition].timer();
+                let timer = metrics.send_time(partition).timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
                     output_channel.coalesce(batch, &mut coalesced)?;
@@ -2683,6 +2697,53 @@ mod tests {
         LexOrdering, PhysicalSortExpr, RangePartitioning, SplitPoint,
     };
     use insta::assert_snapshot;
+
+    #[test]
+    fn send_time_metrics_are_registered_on_first_use() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let labels = (0..3)
+            .map(|output_partition| {
+                metrics::Label::new("outputPartition", output_partition.to_string())
+            })
+            .collect::<Arc<[_]>>();
+        let mut repartition_metrics = RepartitionMetrics::new(1, labels, &metrics);
+
+        let stale_metrics = metrics.clone_inner();
+        assert!(
+            stale_metrics
+                .iter()
+                .all(|metric| metric.value().name() != "send_time")
+        );
+
+        repartition_metrics
+            .send_time(2)
+            .add_duration(std::time::Duration::from_nanos(7));
+        repartition_metrics
+            .send_time(2)
+            .add_duration(std::time::Duration::from_nanos(5));
+
+        assert!(
+            stale_metrics
+                .iter()
+                .all(|metric| metric.value().name() != "send_time"),
+            "existing metric snapshots have fixed membership"
+        );
+
+        let fresh_metrics = metrics.clone_inner();
+        let send_time = fresh_metrics
+            .iter()
+            .filter(|metric| metric.value().name() == "send_time")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            send_time.len(),
+            1,
+            "unused output partitions must not register send_time metrics"
+        );
+        assert_eq!(send_time[0].partition(), Some(1));
+        assert_eq!(send_time[0].labels()[0].name(), "outputPartition");
+        assert_eq!(send_time[0].labels()[0].value(), "2");
+        assert_eq!(send_time[0].value().as_usize(), 12);
+    }
 
     #[test]
     fn grouping_is_cleared_only_when_input_partitions_are_merged() -> Result<()> {
