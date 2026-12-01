@@ -11,18 +11,21 @@ alternates single iterations between them, in ABBA order:
 
     pair 0: A B    pair 1: B A    pair 2: A B ...
 
-It stops a query only at a pair boundary, so both sides always have the same
-number of iterations. A query stops once it has at least `--iterations` pairs
-and one of these holds:
+It stops a query only after an even number of pairs, so both sides have the same
+number of iterations. An iteration that follows one of the same side can be
+faster than one that follows the other side. Each ABBA block has the same number
+of both kinds for each side. An odd number of pairs shifts the medians apart.
+
+A query stops once it has at least `--iterations` pairs and one of these holds:
 
 * both sides together used `--max-time` seconds on it,
 * the 95% CI of the median per-pair ratio (B / A) is within
   `--target-precision` of the median,
-* it reached `--max-iterations` pairs.
+* the next even number of pairs would exceed `--max-iterations`.
 
-Without `--max-time`, each query runs exactly `--iterations` pairs. A single
-iteration longer than `--max-time` thus gives one iteration per side when
-`--iterations` is 1.
+Without `--max-time`, each query runs `--iterations` pairs, rounded up to an even
+number. The exception is `--iterations 1`: a query can stop after its first pair,
+so a single iteration longer than `--max-time` gives one iteration per side.
 
 If a query fails on one side, the script ends that query on both sides and
 moves on, like a sequential run does.
@@ -160,11 +163,11 @@ class Side:
 
 
 def should_stop(args, pairs, spent, ratios):
-    if pairs < args.iterations:
+    if pairs < args.iterations or (pairs % 2 and pairs != 1):
         return False
     if args.max_time is None:
         return True
-    if pairs >= args.max_iterations or spent >= args.max_time:
+    if pairs + 2 - pairs % 2 > args.max_iterations or spent >= args.max_time:
         return True
     width = median_ci_rel_half_width(ratios)
     return width is not None and width <= args.target_precision
@@ -221,7 +224,8 @@ def main():
     parser.add_argument("--baseline", required=True, help="baseline command")
     parser.add_argument("--branch", required=True, help="branch command")
     parser.add_argument("--iterations", type=int, default=3,
-                        help="minimum iterations per side (default: 3)")
+                        help="minimum iterations per side, rounded up to an "
+                             "even number unless it is 1 (default: 3)")
     parser.add_argument("--max-time", type=float, default=None,
                         help="seconds per query, summed over both sides")
     parser.add_argument("--target-precision", type=float, default=0.02,
