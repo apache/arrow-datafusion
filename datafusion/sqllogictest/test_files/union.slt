@@ -1450,3 +1450,96 @@ SELECT CAST(NULL AS SMALLINT) AS x WHERE false
 UNION ALL
 SELECT CAST(NULL AS BIGINT) AS x WHERE false;
 ----
+
+# Right branch of set operations can reference its own SELECT aliases in GROUP BY / HAVING / QUALIFY / DISTINCT ON.
+statement ok
+CREATE TABLE set_alias_t(b INT) AS VALUES (1), (2);
+
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION ALL
+SELECT b AS m, count(*) FROM set_alias_t GROUP BY m;
+----
+1 1
+1 2
+2 1
+
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION
+SELECT b AS m, count(*) FROM set_alias_t GROUP BY m;
+----
+1 1
+1 2
+2 1
+
+query II rowsort
+SELECT 1 AS c1, 1 AS c2
+INTERSECT
+SELECT b AS m, count(*) FROM set_alias_t GROUP BY m;
+----
+1 1
+
+query II rowsort
+SELECT 1 AS c1, 1 AS c2
+EXCEPT
+SELECT b AS m, count(*) FROM set_alias_t GROUP BY m;
+----
+
+# Swapped alias names between left and right branches: HAVING must resolve right branch's alias.
+query II rowsort
+SELECT 1 AS p, 2 AS q
+UNION ALL
+SELECT count(*) AS q, sum(b) AS p FROM set_alias_t HAVING p > 2;
+----
+1 2
+2 3
+
+# QUALIFY referencing right branch's own alias.
+query II rowsort
+SELECT 1 AS c1, CAST(1 AS BIGINT UNSIGNED) AS c2
+UNION ALL
+SELECT b AS m, row_number() OVER (ORDER BY b) AS rn FROM set_alias_t QUALIFY rn > 1;
+----
+1 1
+2 2
+
+# DISTINCT ON referencing right branch's own alias.
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION ALL
+SELECT DISTINCT ON (m) b AS m, b + 10 FROM set_alias_t;
+----
+1 11
+1 2
+2 12
+
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION ALL
+(SELECT DISTINCT ON (m) b AS m, b + 10 FROM set_alias_t ORDER BY m);
+----
+1 11
+1 2
+2 12
+
+# Right branch unique alias matching another position's left-branch field name alongside unaliased / duplicate expressions.
+query III rowsort
+SELECT 1 AS a, 2 AS b, 3 AS c
+UNION ALL
+SELECT 10 AS b, 20, 20;
+----
+1 2 3
+10 20 20
+
+query III rowsort
+SELECT 1 AS a, 2 AS b, 3 AS c
+UNION ALL
+SELECT 10 AS x, 20 AS x, b AS a FROM set_alias_t GROUP BY a;
+----
+1 2 3
+10 20 1
+10 20 2
+
+statement ok
+DROP TABLE set_alias_t;
