@@ -2779,6 +2779,7 @@ fn roundtrip_binary_op() {
     test(Operator::NotILikeMatch);
     test(Operator::BitwiseShiftRight);
     test(Operator::BitwiseShiftLeft);
+    test(Operator::Overlap);
     test(Operator::BitwiseAnd);
     test(Operator::BitwiseOr);
     test(Operator::BitwiseXor);

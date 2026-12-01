@@ -24,11 +24,16 @@ use std::sync::Arc;
 
 use crate::map::map_udf;
 use crate::{
-    array_has::array_has_all,
+    array_has::{array_has_all, array_has_any},
     expr_fn::{array_append, array_concat, array_prepend},
     extract::{array_element, array_slice},
     make_array::make_array,
 };
+
+#[cfg(feature = "sql")]
+const OVERLAP: BinaryOperator = BinaryOperator::PGOverlap;
+#[cfg(not(feature = "sql"))]
+const OVERLAP: BinaryOperator = BinaryOperator::Overlap;
 
 #[derive(Debug)]
 pub struct NestedFunctionPlanner;
@@ -65,33 +70,21 @@ impl ExprPlanner for NestedFunctionPlanner {
             } else if left_list_ndims < right_list_ndims {
                 return Ok(PlannerResult::Planned(array_prepend(left, right)));
             }
-        } else if matches!(op, BinaryOperator::AtArrow | BinaryOperator::ArrowAt) {
+        } else if matches!(op, BinaryOperator::AtArrow | BinaryOperator::ArrowAt)
+            || op == OVERLAP
+        {
             let left_type = left.get_type(schema)?;
             let right_type = right.get_type(schema)?;
-            let left_list_ndims = list_ndims(&left_type);
-            let right_list_ndims = list_ndims(&right_type);
             // if both are list
-            if left_list_ndims > 0 && right_list_ndims > 0 {
-                if op == BinaryOperator::AtArrow {
-                    // array1 @> array2 -> array_has_all(array1, array2)
-                    return Ok(PlannerResult::Planned(array_has_all(left, right)));
-                } else {
-                    // array1 <@ array2 -> array_has_all(array2, array1)
-                    return Ok(PlannerResult::Planned(array_has_all(right, left)));
-                }
-            }
-        }
-
-        // `Operator` has no overlap variant, so `&&` only reaches this planner via sqlparser
-        #[cfg(feature = "sql")]
-        if op == BinaryOperator::PGOverlap {
-            let left_type = left.get_type(schema)?;
-            let right_type = right.get_type(schema)?;
             if list_ndims(&left_type) > 0 && list_ndims(&right_type) > 0 {
-                // array1 && array2 -> array_has_any(array1, array2)
-                return Ok(PlannerResult::Planned(crate::array_has::array_has_any(
-                    left, right,
-                )));
+                return Ok(PlannerResult::Planned(match op {
+                    // array1 @> array2 -> array_has_all(array1, array2)
+                    BinaryOperator::AtArrow => array_has_all(left, right),
+                    // array1 <@ array2 -> array_has_all(array2, array1)
+                    BinaryOperator::ArrowAt => array_has_all(right, left),
+                    // array1 && array2 -> array_has_any(array1, array2)
+                    _ => array_has_any(left, right),
+                }));
             }
         }
 
