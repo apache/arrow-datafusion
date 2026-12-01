@@ -35,8 +35,10 @@ use datafusion_physical_plan::{
 /// OptimizerRule that preserves the final query output ordering and
 /// distribution requirements across physical plan rewrites.
 ///
-/// This rule is needed because the optimizer may rewrite the plan in ways that lose
-/// the original ordering and distribution requirements.
+/// This rule is needed because global ordering (and distribution) requirements
+/// are not explicitly represented in an [`ExecutionPlan`]. Thus, the optimizer
+/// may rewrite the plan in ways that break the global ordering (e.g. gets wrong
+/// results).
 ///
 /// # Example
 ///
@@ -51,18 +53,21 @@ use datafusion_physical_plan::{
 ///   DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
 /// ```
 ///
-/// The optimizer can remove the redundant sort because the scan already
+/// The optimizer then removes the redundant sort because the scan already
 /// produces the requested order.
+///
 /// ```text
 /// DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
 /// ```
 ///
-/// However, a later rewrite may split the scan into several partitions to read
-/// it in parallel, and the split plan is no longer globally sorted. So this rule
-/// adds an [`OutputRequirementExec`] above the original sort. It reports the
-/// query's requirements as its required input ordering and distribution, so
-/// after the sort is removed, [`EnsureRequirements`] still adds a
-/// [`SortPreservingMergeExec`] above a split scan.
+/// However, a later rewrite could split the scan into several partitions to read
+/// it in parallel, but that split plan would no longer be globally sorted (aka would produce the
+/// wrong answer).
+///
+/// To ensure the output is sorted correctly, this rule adds an
+/// [`OutputRequirementExec`] above the original sort. It reports the overall
+/// query's requirements as its required input ordering and distribution, which
+/// are ensured by [`EnsureRequirements`].
 ///
 /// [`EnsureRequirements`]: crate::ensure_requirements::EnsureRequirements
 ///
