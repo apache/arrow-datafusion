@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod guarantee;
-pub use guarantee::{Guarantee, LiteralGuarantee};
+pub use guarantee::{ExprLiteralGuarantee, Guarantee, LiteralGuarantee};
 
 use std::borrow::Borrow;
 use std::sync::Arc;
