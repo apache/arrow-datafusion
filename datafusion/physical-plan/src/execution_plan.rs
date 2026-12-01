@@ -2063,6 +2063,12 @@ pub fn check_not_null_constraints(
 ///
 /// See [`ExecutionPlan::reset_state`] for more details.
 ///
+/// # Serializing an executed plan
+///
+/// Serialization (for example with `datafusion-proto`) keeps runtime state that is
+/// stored in the plan, such as dynamic filters. To run a decoded plan from the start,
+/// call this function before you serialize a plan that already executed.
+///
 /// # Limitations
 ///
 /// Resetting an entire recursive query is currently unsupported. Resetting its
