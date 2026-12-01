@@ -125,6 +125,7 @@ mod test {
         // Int32 is 4 bytes per row
         let int32_byte_size = num_rows * 4;
         let mut column_stats = vec![ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(0),
             max_value: Precision::Exact(ScalarValue::Int32(Some(max_value))),
             min_value: Precision::Exact(ScalarValue::Int32(Some(min_value))),
@@ -143,6 +144,7 @@ mod test {
             let date32_byte_size = num_rows * 4;
             let distinct_dates = (max_date - min_date + 1) as usize;
             column_stats.push(ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Date32(Some(max_date))),
                 min_value: Precision::Exact(ScalarValue::Date32(Some(min_date))),
@@ -395,6 +397,7 @@ mod test {
             total_byte_size: Precision::Inexact(0),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(None)),
                     min_value: Precision::Exact(ScalarValue::Int32(None)),
@@ -403,6 +406,7 @@ mod test {
                     byte_size: Precision::Exact(0),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(None)),
                     min_value: Precision::Exact(ScalarValue::Date32(None)),
@@ -428,6 +432,7 @@ mod test {
             total_byte_size: Precision::Inexact(0),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(None)),
                     min_value: Precision::Exact(ScalarValue::Int32(None)),
@@ -436,6 +441,7 @@ mod test {
                     byte_size: Precision::Exact(0),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(None)),
                     min_value: Precision::Exact(ScalarValue::Date32(None)),
@@ -592,6 +598,7 @@ mod test {
             column_statistics: vec![
                 // column 0: left.id (Int32, file column from t1)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -602,6 +609,7 @@ mod test {
                 // column 1: left.date (Date32, partition column from t1)
                 // Partition column statistics are exact because all rows in a partition share the same value.
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(20151))),
                     min_value: Precision::Exact(ScalarValue::Date32(Some(20148))),
@@ -611,6 +619,7 @@ mod test {
                 },
                 // column 2: right.id (Int32, file column from t2) - right partition 0: ids [3,4]
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
@@ -626,6 +635,7 @@ mod test {
             column_statistics: vec![
                 // column 0: left.id (Int32, file column from t1)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -636,6 +646,7 @@ mod test {
                 // column 1: left.date (Date32, partition column from t1)
                 // Partition column statistics are exact because all rows in a partition share the same value.
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(20151))),
                     min_value: Precision::Exact(ScalarValue::Date32(Some(20148))),
@@ -645,6 +656,7 @@ mod test {
                 },
                 // column 2: right.id (Int32, file column from t2) - right partition 1: ids [1,2]
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(2))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -887,6 +899,7 @@ mod test {
             total_byte_size: Precision::Inexact(16),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
@@ -908,6 +921,7 @@ mod test {
             total_byte_size: Precision::Inexact(16),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(2))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -1405,6 +1419,7 @@ mod test {
             total_byte_size: Precision::Absent,
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
@@ -1413,6 +1428,7 @@ mod test {
                     byte_size: Precision::Exact(8),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
@@ -1433,6 +1449,7 @@ mod test {
             total_byte_size: Precision::Absent,
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(2))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -1441,6 +1458,7 @@ mod test {
                     byte_size: Precision::Exact(8),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
@@ -1592,6 +1610,7 @@ mod test {
             column_statistics: vec![
                 // Left id column: all partitions (id 1..4)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -1602,6 +1621,7 @@ mod test {
                 // Left date column: all partitions (2025-03-01..2025-03-04)
                 // NDV is Inexact(4) derived from the date range via interval analysis
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
@@ -1615,6 +1635,7 @@ mod test {
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
@@ -1625,6 +1646,7 @@ mod test {
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
                 // NDV is Inexact(2) derived from the date range via interval analysis
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
@@ -1673,6 +1695,7 @@ mod test {
             column_statistics: vec![
                 // Left id column: partition 0 only (id 3..4)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
@@ -1682,6 +1705,7 @@ mod test {
                 },
                 // Left date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
@@ -1695,6 +1719,7 @@ mod test {
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
@@ -1704,6 +1729,7 @@ mod test {
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
@@ -1752,6 +1778,7 @@ mod test {
             column_statistics: vec![
                 // Left id column: all partitions (id 1..4)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -1761,6 +1788,7 @@ mod test {
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
@@ -1774,6 +1802,7 @@ mod test {
                 },
                 // Right id column: all partitions (id 1..4)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -1783,6 +1812,7 @@ mod test {
                 },
                 // Right date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,

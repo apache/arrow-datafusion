@@ -183,6 +183,7 @@ impl ExecutionPlan for EmptyExec {
         // Add explicit column stats for each field in schema
         for _ in self.schema.fields() {
             stats = stats.add_column_statistics(ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 distinct_count: Precision::Exact(0),
                 min_value: Precision::<ScalarValue>::Absent,

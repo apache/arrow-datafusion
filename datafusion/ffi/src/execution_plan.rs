@@ -1096,6 +1096,7 @@ pub mod tests {
             num_rows: Precision::Exact(7),
             total_byte_size: Precision::Inexact(128),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(1),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(10))),
                 min_value: Precision::Exact(ScalarValue::Int32(Some(-3))),

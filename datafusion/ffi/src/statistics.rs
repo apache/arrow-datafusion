@@ -60,6 +60,7 @@ mod tests {
             total_byte_size: Precision::Exact(4096),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(2),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(50))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(-10))),
@@ -68,6 +69,7 @@ mod tests {
                     byte_size: Precision::Exact(800),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: Some(128),
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Utf8(Some(
                         "zebra".to_string(),
@@ -94,6 +96,7 @@ mod tests {
             num_rows: Precision::Inexact(42),
             total_byte_size: Precision::Absent,
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Absent,
                 max_value: Precision::Inexact(ScalarValue::Float64(Some(1.5))),
                 min_value: Precision::Absent,

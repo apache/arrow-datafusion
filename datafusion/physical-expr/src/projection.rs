@@ -740,6 +740,7 @@ impl ProjectionExprs {
                     };
 
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         min_value: Precision::Exact(literal.value().clone()),
                         max_value: Precision::Exact(literal.value().clone()),
                         distinct_count: Precision::Exact(0),
@@ -778,6 +779,7 @@ impl ProjectionExprs {
                         .unwrap_or(Precision::Absent);
 
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         min_value: Precision::Exact(value.clone()),
                         max_value: Precision::Exact(value.clone()),
                         distinct_count,
@@ -978,6 +980,7 @@ fn project_column_statistics_through_expr(
     }
 
     ColumnStatistics {
+        distinct_count_upper_bound: inner_stats.distinct_count_upper_bound,
         min_value,
         max_value,
         null_count: inner_stats.null_count,
@@ -2630,7 +2633,12 @@ pub(crate) mod tests {
             (
                 ScalarValue::Utf8(Some(String::new())),
                 ScalarValue::Utf8(Some("🦀".to_string())),
-                vec![DataType::Utf8View],
+                vec![DataType::LargeUtf8, DataType::Utf8View],
+            ),
+            (
+                ScalarValue::Utf8View(Some(String::new())),
+                ScalarValue::Utf8View(Some("🦀".to_string())),
+                vec![DataType::LargeUtf8],
             ),
             (
                 ScalarValue::Binary(Some(vec![])),
@@ -2650,6 +2658,7 @@ pub(crate) mod tests {
                     (Absent, Inexact(upper.clone())),
                 ] {
                     let input = ColumnStatistics {
+                        distinct_count_upper_bound: Some(4),
                         min_value: min_value.clone(),
                         max_value: max_value.clone(),
                         null_count: Exact(1),
@@ -2667,6 +2676,7 @@ pub(crate) mod tests {
                     assert_eq!(
                         output,
                         ColumnStatistics {
+                            distinct_count_upper_bound: Some(4),
                             min_value: min_value.cast_to(&target).unwrap(),
                             max_value: max_value.cast_to(&target).unwrap(),
                             null_count: Exact(1),
@@ -2738,6 +2748,7 @@ pub(crate) mod tests {
             total_byte_size: Precision::Exact(23),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(5),
                     max_value: Precision::Exact(ScalarValue::Int64(Some(21))),
                     min_value: Precision::Exact(ScalarValue::Int64(Some(-4))),
@@ -2746,6 +2757,7 @@ pub(crate) mod tests {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(1),
                     max_value: Precision::Exact(ScalarValue::from("x")),
                     min_value: Precision::Exact(ScalarValue::from("a")),
@@ -2754,6 +2766,7 @@ pub(crate) mod tests {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Absent,
                     max_value: Precision::Exact(ScalarValue::Float32(Some(1.1))),
                     min_value: Precision::Exact(ScalarValue::Float32(Some(0.1))),
@@ -2836,6 +2849,7 @@ pub(crate) mod tests {
             total_byte_size: Precision::Inexact(23),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(1),
                     max_value: Precision::Exact(ScalarValue::from("x")),
                     min_value: Precision::Exact(ScalarValue::from("a")),
@@ -2844,6 +2858,7 @@ pub(crate) mod tests {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(5),
                     max_value: Precision::Exact(ScalarValue::Int64(Some(21))),
                     min_value: Precision::Exact(ScalarValue::Int64(Some(-4))),
@@ -2882,6 +2897,7 @@ pub(crate) mod tests {
             total_byte_size: Precision::Exact(60),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Absent,
                     max_value: Precision::Exact(ScalarValue::Float32(Some(1.1))),
                     min_value: Precision::Exact(ScalarValue::Float32(Some(0.1))),
@@ -2890,6 +2906,7 @@ pub(crate) mod tests {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(5),
                     max_value: Precision::Exact(ScalarValue::Int64(Some(21))),
                     min_value: Precision::Exact(ScalarValue::Int64(Some(-4))),
@@ -3578,6 +3595,7 @@ pub(crate) mod tests {
         assert_eq!(
             output_stats.column_statistics[1],
             ColumnStatistics {
+                distinct_count_upper_bound: None,
                 min_value: Precision::Exact(ScalarValue::Int32(Some(-4))),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(21))),
                 distinct_count: Precision::Exact(5),

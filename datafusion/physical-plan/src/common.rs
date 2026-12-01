@@ -355,6 +355,7 @@ mod tests {
             total_byte_size: Precision::Exact(byte_size),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Absent,
                     max_value: Precision::Absent,
                     min_value: Precision::Absent,
@@ -363,6 +364,7 @@ mod tests {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Absent,
                     max_value: Precision::Absent,
                     min_value: Precision::Absent,
@@ -397,6 +399,7 @@ mod tests {
             num_rows: Precision::Exact(6),
             total_byte_size: Precision::Exact(byte_size),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 distinct_count: Precision::Absent,
                 max_value: Precision::Absent,
                 min_value: Precision::Absent,

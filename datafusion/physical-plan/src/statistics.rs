@@ -821,6 +821,7 @@ mod tests {
     fn make_stats_leaf(num_rows: usize) -> Arc<dyn ExecutionPlan> {
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let col_stats = vec![ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(0),
             max_value: Precision::Absent,
             min_value: Precision::Absent,

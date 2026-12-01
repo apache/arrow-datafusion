@@ -212,6 +212,7 @@ fn fully_defined() -> (Statistics, Schema) {
             total_byte_size: Precision::Absent, // ignore byte size for now
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(2),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(1023))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(-24))),
@@ -220,6 +221,7 @@ fn fully_defined() -> (Statistics, Schema) {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     distinct_count: Precision::Exact(13),
                     max_value: Precision::Exact(ScalarValue::Int64(Some(5486))),
                     min_value: Precision::Exact(ScalarValue::Int64(Some(-6783))),

@@ -808,6 +808,9 @@ impl From<&ColumnStatistics> for protobuf::ColumnStats {
             sum_value: Some(protobuf::Precision::from(&s.sum_value)),
             null_count: Some(protobuf::Precision::from(&s.null_count)),
             distinct_count: Some(protobuf::Precision::from(&s.distinct_count)),
+            distinct_count_upper_bound: s
+                .distinct_count_upper_bound
+                .map(|bound| bound as u64),
             byte_size: Some(protobuf::Precision::from(&s.byte_size)),
         }
     }

@@ -354,6 +354,7 @@ impl PartitionedFile {
                     )
                 };
                 let col_stats = ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count,
                     max_value: min_max.clone(),
                     min_value: min_max,
@@ -490,6 +491,7 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
                 num_rows: Precision::Exact(100),
                 total_byte_size: Precision::Exact(1000),
                 column_statistics: vec![ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
                     min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
@@ -655,6 +657,7 @@ mod tests {
             num_rows: Precision::Exact(2),
             total_byte_size: Precision::Exact(16),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
                 min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
