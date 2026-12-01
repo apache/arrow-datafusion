@@ -8,6 +8,7 @@
 //! projection reaches a source, it can even disappear from the plan entirely.
 
 use crate::PhysicalOptimizerRule;
+use crate::output_requirements::OutputRequirementExec;
 use arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion_common::alias::AliasGenerator;
 use std::collections::HashSet;
@@ -24,12 +25,18 @@ use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
-use datafusion_physical_plan::joins::NestedLoopJoinExec;
+use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
+use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
 use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::sort::SortExec;
+use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     ReplaceChildrenOptions,
@@ -76,13 +83,10 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // narrows and holds a computed one. `RepartitionExec` declines both, it
         // is not removable because it renames, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
-        plan.transform_down(|plan| {
-            Ok(match try_split_leaf_projection(&plan)? {
-                Some(new_plan) => Transformed::yes(new_plan),
-                None => Transformed::no(plan),
-            })
-        })
-        .data()
+        // `OutputRequirementExec` declares the ordering that the query needs. Without
+        // one at the root, the caller may rely on any ordering of the output.
+        let order_matters = !plan.is::<OutputRequirementExec>();
+        split_projections(plan, order_matters)
     }
 
     fn name(&self) -> &str {
@@ -509,6 +513,66 @@ fn leaf_column_name(index: usize) -> String {
     format!("{LEAF_COLUMN_PREFIX}_{index}")
 }
 
+/// Calls [`try_split_leaf_projection`] on each node of `plan`, from the root down.
+///
+/// `order_matters` is true if something above `plan` can rely on its ordering.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn split_projections(
+    plan: Arc<dyn ExecutionPlan>,
+    order_matters: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let plan = try_split_leaf_projection(&plan, order_matters)?.unwrap_or(plan);
+
+    let required = plan.required_input_ordering();
+    let only_declared = relies_only_on_declared_ordering(&plan);
+    let mut changed = false;
+    let mut children = vec![];
+    for (child, required) in plan.children().into_iter().zip(required) {
+        let order_matters = order_matters || required.is_some() || !only_declared;
+        // A sort replaces the ordering of its input, unless the input is sorted.
+        let order_matters = match plan.downcast_ref::<SortExec>() {
+            Some(sort) => {
+                order_matters
+                    && child
+                        .equivalence_properties()
+                        .ordering_satisfy(sort.expr().clone())?
+            }
+            None => order_matters,
+        };
+        let new_child = split_projections(Arc::clone(child), order_matters)?;
+        changed |= !Arc::ptr_eq(child, &new_child);
+        children.push(new_child);
+    }
+    if !changed {
+        return Ok(plan);
+    }
+    plan.replace_children(
+        children,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+}
+
+/// Returns true for operators known to need no ordering of their input beyond
+/// `required_input_ordering`.
+///
+/// Any other operator can need one that it does not declare. `PartialSortExec`
+/// does, and `AggregateExec` chooses its mode from the ordering of its input.
+/// Nothing detects the wrong rows that a lost ordering then gives.
+fn relies_only_on_declared_ordering(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<OutputRequirementExec>()
+        || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<SortExec>()
+        || plan.is::<ProjectionExec>()
+        || plan.is::<FilterExec>()
+        || plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<GlobalLimitExec>()
+        || plan.is::<LocalLimitExec>()
+        || plan.is::<UnionExec>()
+        || plan.is::<HashJoinExec>()
+        || plan.is::<NestedLoopJoinExec>()
+}
+
 /// Splits a `ProjectionExec` that mixes leaf expressions with ones that must
 /// stay in place, moving the leaves into a projection the source absorbs.
 ///
@@ -519,6 +583,7 @@ fn leaf_column_name(index: usize) -> String {
 /// computation above the repartition, still parallelised.
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
+    order_matters: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(None);
@@ -539,7 +604,8 @@ fn try_split_leaf_projection(
     }
 
     let child = repartition.input();
-    let passthrough_indices = choose_passthrough(plan, projection, child, &leaves)?;
+    let passthrough_indices =
+        choose_passthrough(plan, projection, child, &leaves, order_matters)?;
     let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
     // Only commit the split if the child really absorbs the leaf projection.
@@ -552,10 +618,9 @@ fn try_split_leaf_projection(
         rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
     // The columns were chosen before the lower projection moved, and the operator
     // that absorbs it recomputes its own properties.
-    Ok(
-        (keeps_equivalences(plan, &split)? && keeps_orderings(plan, &split)?)
-            .then_some(split),
-    )
+    Ok((keeps_equivalences(plan, &split)?
+        && (!order_matters || keeps_orderings(plan, &split)?))
+    .then_some(split))
 }
 
 /// Returns the sorted indices of the `child` columns that a split passes through.
@@ -564,6 +629,7 @@ fn choose_passthrough(
     projection: &ProjectionExec,
     child: &Arc<dyn ExecutionPlan>,
     leaves: &[Arc<dyn PhysicalExpr>],
+    order_matters: bool,
 ) -> Result<Vec<usize>> {
     // Pass through only the child columns the outer expressions still need. A
     // column used *only* inside an extracted leaf must be dropped, otherwise the
@@ -571,7 +637,8 @@ fn choose_passthrough(
     // alongside the extracted field, which is worse than not splitting at all.
     let mut indices = collect_outer_columns(projection.expr(), leaves)?;
     let properties = plan.equivalence_properties();
-    if properties.oeq_class().is_empty() && properties.eq_group().is_empty() {
+    let has_ordering = order_matters && !properties.oeq_class().is_empty();
+    if !has_ordering && properties.eq_group().is_empty() {
         return Ok(indices);
     }
     let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
@@ -590,7 +657,7 @@ fn choose_passthrough(
             class.iter().for_each(&mut add_columns);
         }
     }
-    if !keeps_orderings(plan, &split)? {
+    if order_matters && !keeps_orderings(plan, &split)? {
         for ordering in child_properties.oeq_class().iter() {
             for sort_expr in ordering.iter() {
                 add_columns(&sort_expr.expr);
@@ -825,14 +892,81 @@ mod test {
     use super::*;
     use arrow::datatypes::{DataType, Field, FieldRef, Schema};
     use datafusion_expr_common::operator::Operator;
+    use datafusion_functions::core::get_field;
     use datafusion_functions::math::random;
-    use datafusion_physical_expr::ScalarFunctionExpr;
     use datafusion_physical_expr::expressions::{binary, lit};
+    use datafusion_physical_expr::{Distribution, ScalarFunctionExpr};
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
     use datafusion_physical_plan::displayable;
     use datafusion_physical_plan::empty::EmptyExec;
+    use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
     use insta::assert_snapshot;
     use std::sync::Arc;
+
+    /// `PartialSortExec` relies on the order of its input, but does not declare it.
+    #[test]
+    fn split_keeps_undeclared_ordering() -> Result<()> {
+        let v = Field::new("v", DataType::Int32, false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new_struct("s", vec![v], false),
+        ]));
+        let column = |name: &str, index| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(name, index))
+        };
+        let sum = binary(column("a", 1), Operator::Plus, column("b", 2), &schema)?;
+        let predicate = binary(column("c", 0), Operator::Eq, Arc::clone(&sum), &schema)?;
+        let get_v = Arc::new(ScalarFunctionExpr::try_new(
+            get_field(),
+            vec![column("s", 3), lit("v")],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let leaf = binary(get_v, Operator::Plus, lit(1), &schema)?;
+
+        let sort_c = [PhysicalSortExpr::new_default(column("c", 0))].into();
+        let plan = Arc::new(SortExec::new(sort_c, Arc::new(EmptyExec::new(schema))));
+        let plan = Arc::new(FilterExec::try_new(predicate, plan)?);
+        // Absorbs the lower part of the split. The rename keeps it from being removed.
+        let exprs = [("c", "c2"), ("a", "a"), ("b", "b"), ("s", "s")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, alias))| (column(name, index), alias.to_string()));
+        let plan = Arc::new(ProjectionExec::try_new(exprs, plan)?);
+        let partitioning = Partitioning::RoundRobinBatch(4);
+        let plan = Arc::new(RepartitionExec::try_new(plan, partitioning)?);
+        let exprs = [(sum, "k"), (column("a", 1), "a"), (leaf, "v")]
+            .map(|(expr, alias)| (expr, alias.to_string()));
+        let plan = Arc::new(ProjectionExec::try_new(exprs, plan)?);
+        let sort_k = [("k", 0), ("a", 1)]
+            .map(|(name, index)| PhysicalSortExpr::new_default(column(name, index)));
+        let plan =
+            PartialSortExec::new(sort_k.into(), plan, 1).with_preserve_partitioning(true);
+
+        // The query needs no ordering, so only the `PartialSortExec` can protect it.
+        let plan = OutputRequirementExec::new(
+            Arc::new(plan),
+            None,
+            Distribution::UnspecifiedDistribution,
+            None,
+        );
+        let plan = ProjectionPushdown::new()
+            .optimize(Arc::new(plan), &ConfigOptions::default())?;
+        assert_snapshot!(displayable(plan.as_ref()).indent(false), @r"
+        OutputRequirementExec: order_by=[], dist_by=Unspecified
+          PartialSortExec: expr=[k@0 ASC, a@1 ASC], common_prefix_length=[1]
+            ProjectionExec: expr=[a@1 + b@2 as k, a@1 as a, __datafusion_leaf_0@3 + 1 as v]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+                ProjectionExec: expr=[c@0 as c2, a@1 as a, b@2 as b, get_field(s@3, v) as __datafusion_leaf_0]
+                  FilterExec: c@0 = a@1 + b@2
+                    SortExec: expr=[c@0 ASC], preserve_partitioning=[false]
+                      EmptyExec
+        ");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn no_computation_does_not_project() -> Result<()> {
