@@ -18,11 +18,14 @@ use datafusion::logical_expr::expr::WindowFunctionParams;
 use datafusion::logical_expr::{
     Expr, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, expr,
 };
+use substrait::proto::Expression;
 use substrait::proto::aggregate_function::AggregationInvocation;
 use substrait::proto::expression::WindowFunction;
+use substrait::proto::expression::literal::LiteralType;
 use substrait::proto::expression::window_function::{Bound, BoundsType};
 use substrait::proto::expression::{
-    window_function::bound as SubstraitBound, window_function::bound::Kind as BoundKind,
+    Literal, RexType, window_function::bound as SubstraitBound,
+    window_function::bound::Kind as BoundKind,
 };
 
 pub async fn from_window_function(
@@ -78,8 +81,8 @@ pub async fn from_window_function(
     };
     let window_frame = datafusion::logical_expr::WindowFrame::new_bounds(
         bound_units,
-        from_substrait_bound(window.lower_bound.as_ref(), true)?,
-        from_substrait_bound(window.upper_bound.as_ref(), false)?,
+        from_substrait_bound(window.lower_bound.as_deref(), true)?,
+        from_substrait_bound(window.upper_bound.as_deref(), false)?,
     );
 
     window_frame.regularize_order_bys(&mut order_by)?;
@@ -138,20 +141,32 @@ fn from_substrait_bound(
                 BoundKind::CurrentRow(SubstraitBound::CurrentRow {}) => {
                     Ok(WindowFrameBound::CurrentRow)
                 }
-                BoundKind::Preceding(SubstraitBound::Preceding { offset }) => {
-                    if *offset <= 0 {
+                BoundKind::Preceding(bound) => {
+                    #[expect(deprecated)]
+                    let offset =
+                        bound_offset(bound.offset, bound.offset_expr.as_deref())?;
+                    let Some(offset) = offset else {
+                        return Ok(WindowFrameBound::CurrentRow);
+                    };
+                    if offset <= 0 {
                         return plan_err!("Preceding bound must be positive");
                     }
                     Ok(WindowFrameBound::Preceding(ScalarValue::UInt64(Some(
-                        *offset as u64,
+                        offset as u64,
                     ))))
                 }
-                BoundKind::Following(SubstraitBound::Following { offset }) => {
-                    if *offset <= 0 {
+                BoundKind::Following(bound) => {
+                    #[expect(deprecated)]
+                    let offset =
+                        bound_offset(bound.offset, bound.offset_expr.as_deref())?;
+                    let Some(offset) = offset else {
+                        return Ok(WindowFrameBound::CurrentRow);
+                    };
+                    if offset <= 0 {
                         return plan_err!("Following bound must be positive");
                     }
                     Ok(WindowFrameBound::Following(ScalarValue::UInt64(Some(
-                        *offset as u64,
+                        offset as u64,
                     ))))
                 }
                 BoundKind::Unbounded(SubstraitBound::Unbounded {}) => {
@@ -171,5 +186,117 @@ fn from_substrait_bound(
                 Ok(WindowFrameBound::Following(ScalarValue::Null))
             }
         }
+    }
+}
+
+/// Reads the distance of a window frame bound.
+///
+/// The specification requires a consumer to use `offset_expr` when it is set and
+/// to ignore `offset`, and defines a zero `offset_expr` as equivalent to
+/// CurrentRow, which `None` reports here. DataFusion frame bounds hold a
+/// literal, so an expression that is not an int64 literal cannot be
+/// represented.
+fn bound_offset(
+    offset: i64,
+    offset_expr: Option<&Expression>,
+) -> datafusion::common::Result<Option<i64>> {
+    match offset_expr {
+        Some(Expression {
+            rex_type:
+                Some(RexType::Literal(Literal {
+                    literal_type: Some(LiteralType::I64(value)),
+                    ..
+                })),
+        }) => Ok((*value != 0).then_some(*value)),
+        Some(_) => not_impl_err!(
+            "Window frame bound offsets other than int64 literals are not supported"
+        ),
+        None => Ok(Some(offset)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn i64_literal(value: i64) -> Expression {
+        Expression {
+            rex_type: Some(RexType::Literal(Literal {
+                literal_type: Some(LiteralType::I64(value)),
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// A zero `offset_expr` is defined as equivalent to CurrentRow, so it is
+    /// read as such rather than rejected as a non-positive distance.
+    #[test]
+    fn zero_offset_expression_reads_as_current_row() {
+        #[expect(deprecated)]
+        let bound = Bound {
+            kind: Some(BoundKind::Preceding(Box::new(SubstraitBound::Preceding {
+                offset: 0,
+                offset_expr: Some(Box::new(i64_literal(0))),
+            }))),
+        };
+        assert_eq!(
+            from_substrait_bound(Some(&bound), true).unwrap(),
+            WindowFrameBound::CurrentRow
+        );
+    }
+
+    /// When `offset_expr` is set the consumer must use it and ignore `offset`.
+    #[test]
+    fn offset_expression_wins_over_the_deprecated_offset() {
+        #[expect(deprecated)]
+        let bound = Bound {
+            kind: Some(BoundKind::Preceding(Box::new(SubstraitBound::Preceding {
+                offset: 7,
+                offset_expr: Some(Box::new(i64_literal(3))),
+            }))),
+        };
+        assert_eq!(
+            from_substrait_bound(Some(&bound), true).unwrap(),
+            WindowFrameBound::Preceding(ScalarValue::UInt64(Some(3)))
+        );
+    }
+
+    #[test]
+    fn following_offset_expression_overrides_the_legacy_distance() {
+        for (distance, expected) in [
+            (0, WindowFrameBound::CurrentRow),
+            (3, WindowFrameBound::Following(ScalarValue::UInt64(Some(3)))),
+        ] {
+            #[expect(deprecated)]
+            let bound = Bound {
+                kind: Some(BoundKind::Following(Box::new(SubstraitBound::Following {
+                    offset: 7,
+                    offset_expr: Some(Box::new(i64_literal(distance))),
+                }))),
+            };
+            assert_eq!(from_substrait_bound(Some(&bound), false).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn non_int64_offset_expression_is_rejected() {
+        #[expect(deprecated)]
+        let bound = Bound {
+            kind: Some(BoundKind::Preceding(Box::new(SubstraitBound::Preceding {
+                offset: 7,
+                offset_expr: Some(Box::new(Expression {
+                    rex_type: Some(RexType::Literal(Literal {
+                        literal_type: Some(LiteralType::I32(3)),
+                        ..Default::default()
+                    })),
+                })),
+            }))),
+        };
+        let error = from_substrait_bound(Some(&bound), true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("offsets other than int64 literals")
+        );
     }
 }

@@ -523,10 +523,6 @@ async fn aggregate_duplicate_group_by_key_roundtrip() -> Result<()> {
         vec![0],
         "producer should not repeat the grouping expression reference"
     );
-    #[expect(deprecated)]
-    {
-        assert_eq!(aggregate.groupings[0].grouping_expressions.len(), 1);
-    }
 
     let plan2 = from_substrait_plan(&ctx.state(), &proto).await?;
     let expected = DataFrame::new(ctx.state(), plan.clone()).collect().await?;
