@@ -1660,9 +1660,10 @@ pub trait PhysicalProtoConverterExtension {
 }
 
 /// DataEncoderTuple captures the position of the encoder
-/// in the codec list that was used to encode the data and actual encoded data
+/// in the codec list that was used to encode the data and actual encoded data.
+/// Both composed codecs write it, so their payloads share one layout.
 #[derive(Clone, PartialEq, prost::Message)]
-struct DataEncoderTuple {
+pub(crate) struct DataEncoderTuple {
     /// The position of encoder used to encode data
     /// (to be used for decoding)
     #[prost(uint32, tag = 1)]
