@@ -513,7 +513,7 @@ fn leaf_column_name(index: usize) -> String {
     format!("{LEAF_COLUMN_PREFIX}_{index}")
 }
 
-/// Calls [`try_split_leaf_projection`] on each node of `plan`, from the root down.
+/// Calls [`try_split_projection`] on each node of `plan`, from the root down.
 ///
 /// `order_matters` is true if something above `plan` can rely on its ordering.
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
@@ -521,7 +521,7 @@ fn split_projections(
     plan: Arc<dyn ExecutionPlan>,
     order_matters: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let plan = try_split_leaf_projection(&plan, order_matters)?.unwrap_or(plan);
+    let plan = try_split_projection(&plan, order_matters)?.unwrap_or(plan);
 
     let required = plan.required_input_ordering();
     let only_declared = relies_only_on_declared_ordering(&plan);
@@ -581,7 +581,7 @@ fn relies_only_on_declared_ordering(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// and stops that projection descending past it, so a `MoveTowardsLeafNodes`
 /// expression sharing it never reaches the source. Splitting leaves the
 /// computation above the repartition, still parallelised.
-fn try_split_leaf_projection(
+fn try_split_projection(
     plan: &Arc<dyn ExecutionPlan>,
     order_matters: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {

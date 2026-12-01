@@ -2676,7 +2676,7 @@ statement ok
 DROP TABLE duplicate_alias;
 
 # A leaf expression must still reach the scan when its projection also holds a
-# `KeepInPlace` expression. See `try_split_leaf_projection` in
+# `KeepInPlace` expression. See `try_split_projection` in
 # `datafusion/physical-optimizer/src/projection_pushdown.rs` for why that used
 # to be impossible.
 #
