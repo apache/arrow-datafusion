@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -37,7 +37,7 @@ use crate::{
 };
 
 use arrow::compute::filter_record_batch;
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
@@ -57,7 +57,7 @@ use datafusion_physical_expr::intervals::utils::check_statistics_support;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
     AcrossPartitions, AnalysisContext, ConstExpr, ExprBoundaries, PhysicalExpr, analyze,
-    conjunction, split_conjunction,
+    conjunction, conjunction_opt, split_conjunction,
 };
 
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -390,14 +390,32 @@ impl FilterExec {
         } else {
             let null_rejecting_columns = collect_null_rejecting_columns(predicate);
 
-            let analysis_ctx = if check_statistics_support(predicate, schema)
-                && !has_decimal_equality(predicate, schema)
+            let supports_intervals = |expr: &Arc<dyn PhysicalExpr>| {
+                check_statistics_support(expr, schema)
+                    && !has_decimal_equality(expr, schema)
+            };
+            let (interval_predicate, residual) = if supports_intervals(predicate) {
+                (Some(Arc::clone(predicate)), vec![])
+            } else if predicate
+                .downcast_ref::<BinaryExpr>()
+                .is_some_and(|binary| *binary.op() == Operator::And)
             {
+                // Analyze the supported conjuncts together so that constraints
+                // on the same column intersect before estimating selectivity.
+                let (supported, residual): (Vec<_>, Vec<_>) =
+                    split_conjunction(predicate)
+                        .into_iter()
+                        .partition(|expr| supports_intervals(expr));
+                (conjunction_opt(supported.into_iter().cloned()), residual)
+            } else {
+                (None, vec![])
+            };
+            let analysis_ctx = if let Some(interval_predicate) = interval_predicate {
                 let input_analysis_ctx = AnalysisContext::try_from_statistics(
                     schema,
                     &input_stats.column_statistics,
                 )?;
-                Some(analyze(predicate, input_analysis_ctx, schema)?)
+                Some(analyze(&interval_predicate, input_analysis_ctx, schema)?)
             } else {
                 None
             };
@@ -407,39 +425,22 @@ impl FilterExec {
             // aggregate output without min/max, as in `HAVING sum(l_quantity)
             // > 300` in TPC-H Q18. The heuristic estimate below is used then,
             // while the analyzed bounds still narrow the column statistics.
-            let selectivity = analysis_ctx
+            let (interval_selectivity, unestimated_conjuncts) = match analysis_ctx
                 .as_ref()
                 .and_then(|analysis_ctx| analysis_ctx.selectivity)
-                .unwrap_or_else(|| {
-                    // String predicates and `IN` lists cannot use interval analysis.
-                    // Estimate a string comparison from distinct counts and pattern
-                    // form, and an `IN` list from the share of the column's distinct
-                    // values it names, when possible. Then apply the row-count
-                    // constraints implied by the predicate.
-                    //
-                    // Without interval boundaries, attempt a heuristic fallback for selectivities.
-                    // For instance, an equality filter against an unresolved scalar subquery will
-                    // fail `check_support`, but we can still estimate selectivity as `1.0 / NDV`.
-                    let default_selectivity_f64 = default_selectivity as f64 / 100.0;
-                    string_selectivity(
-                        predicate,
-                        schema,
-                        &input_stats,
-                        default_selectivity_f64,
-                    )
-                    .or_else(|| {
-                        predicate.downcast_ref::<InListExpr>().and_then(|in_list| {
-                            in_list_selectivity(in_list, &input_stats)
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        compute_fallback_selectivity(
-                            predicate,
-                            &input_stats.column_statistics,
-                            default_selectivity,
-                        )
-                    })
-                });
+            {
+                Some(selectivity) => (selectivity, residual),
+                None => (1.0, split_conjunction(predicate)),
+            };
+            // Treat interval and residual estimates as independent even when
+            // both constrain the same column.
+            let selectivity = interval_selectivity
+                * compute_fallback_selectivity(
+                    &unestimated_conjuncts,
+                    schema,
+                    &input_stats,
+                    default_selectivity,
+                );
             let filtered_num_rows =
                 input_num_rows.with_estimated_selectivity(selectivity);
 
@@ -449,6 +450,7 @@ impl FilterExec {
                     &input_stats.column_statistics,
                     analysis_ctx.boundaries,
                     selectivity,
+                    &eq_columns,
                     &null_rejecting_columns,
                     filtered_num_rows,
                 );
@@ -1233,57 +1235,56 @@ fn holds_each_value_once(column: &ColumnStatistics, num_rows: &Precision<usize>)
     distinct.saturating_add(*nulls) >= *rows
 }
 
-/// Heuristic selectivity for predicates that fail interval analysis.
+/// Heuristic selectivity for conjuncts without an interval estimate.
 ///
-/// Splits the predicate into AND conjuncts. For each equality (`col = expr`)
-/// where at least one side is a [`Column`] with a known NDV, the selectivity
-/// contribution is `1 / NDV`. When both sides are columns with known NDV,
-/// `1 / max(left_NDV, right_NDV)` is used. All remaining conjuncts that
-/// cannot be estimated are covered by a single application of
-/// `default_selectivity`, preserving the pre-existing estimate for predicates
-/// that contain no recognizable equality.
+/// For string comparisons and `IN` lists on the same column, conservatively
+/// use the smallest estimate so their shared NULL rejection is counted once.
+/// For other equalities with a known column NDV, use `1 / NDV`, taking the
+/// larger NDV when both sides have one. Apply the default selectivity once
+/// for all conjuncts without an estimate.
 fn compute_fallback_selectivity(
-    predicate: &Arc<dyn PhysicalExpr>,
-    column_statistics: &[ColumnStatistics],
+    conjuncts: &[&Arc<dyn PhysicalExpr>],
+    schema: &Schema,
+    input_stats: &Statistics,
     default_selectivity: u8,
 ) -> f64 {
-    let conjuncts = split_conjunction(predicate);
+    let default_selectivity = default_selectivity as f64 / 100.0;
+    // Multiply column estimates in a stable order for reproducible rounding.
+    let mut column_selectivities = BTreeMap::<usize, f64>::new();
     let mut selectivity = 1.0;
     let mut has_unhandled = false;
 
     for expr in conjuncts {
-        let mut handled = false;
+        if let Some((column, estimate)) =
+            string_selectivity(expr, schema, input_stats, default_selectivity).or_else(
+                || in_list_selectivity(expr.downcast_ref::<InListExpr>()?, input_stats),
+            )
+        {
+            column_selectivities
+                .entry(column)
+                .and_modify(|current| *current = current.min(estimate))
+                .or_insert(estimate);
+            continue;
+        }
 
         if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
             && *binary.op() == Operator::Eq
+            && let Some(ndv) = [binary.left(), binary.right()]
+                .into_iter()
+                .filter_map(|operand| column_ndv(operand, &input_stats.column_statistics))
+                .max()
         {
-            let left_ndv = column_ndv(binary.left(), column_statistics);
-            let right_ndv = column_ndv(binary.right(), column_statistics);
-
-            let ndv = match (left_ndv, right_ndv) {
-                (Some(l), Some(r)) => Some(l.max(r)),
-                (Some(n), None) | (None, Some(n)) => Some(n),
-                (None, None) => None,
-            };
-
-            if let Some(n) = ndv {
-                selectivity *= 1.0 / (n as f64);
-                handled = true;
-            }
-        }
-
-        if !handled {
+            selectivity *= 1.0 / ndv as f64;
+        } else {
             has_unhandled = true;
         }
     }
 
-    // Apply the default selectivity at most once for all unhandled conjuncts,
-    // so that a predicate with no handled equalities returns the default estimate.
     if has_unhandled {
-        selectivity *= default_selectivity as f64 / 100.0;
+        selectivity *= default_selectivity;
     }
 
-    selectivity
+    selectivity * column_selectivities.into_values().product::<f64>()
 }
 
 /// Returns true if `predicate` compares a decimal value with `=`.
@@ -1444,15 +1445,13 @@ fn collect_null_rejecting_columns(predicate: &Arc<dyn PhysicalExpr>) -> HashSet<
     columns
 }
 
-/// Estimates a single string comparison against a literal. Compound predicates
-/// retain the fallback: multiplying estimates for predicates on the same column
-/// would count null rejection (and possibly the same restriction) repeatedly.
+/// Returns the column index and selectivity for a string comparison with a literal.
 fn string_selectivity(
     predicate: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
+    schema: &Schema,
     input_stats: &Statistics,
     default_selectivity: f64,
-) -> Option<f64> {
+) -> Option<(usize, f64)> {
     let (column, literal, negated, like) =
         if let Some(binary) = predicate.downcast_ref::<BinaryExpr>() {
             if !matches!(binary.op(), Operator::Eq | Operator::NotEq) {
@@ -1479,17 +1478,18 @@ fn string_selectivity(
             )
         };
 
+    let index = column.index();
     if !matches!(
-        schema.field(column.index()).data_type(),
+        schema.field(index).data_type(),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     ) {
         return None;
     }
     let Some(value) = literal.value().try_as_str()? else {
         // Both a comparison and its negation evaluate to NULL here.
-        return Some(0.0);
+        return Some((index, 0.0));
     };
-    let column_stats = &input_stats.column_statistics[column.index()];
+    let column_stats = input_stats.column_statistics.get(index)?;
     let equality_selectivity = column_stats
         .distinct_count
         .get_value()
@@ -1509,10 +1509,13 @@ fn string_selectivity(
     } else {
         positive_selectivity
     };
-    Some(scale_to_non_null_rows(
-        selectivity,
-        &input_stats.num_rows,
-        &column_stats.null_count,
+    Some((
+        index,
+        scale_to_non_null_rows(
+            selectivity,
+            &input_stats.num_rows,
+            &column_stats.null_count,
+        ),
     ))
 }
 
@@ -1582,21 +1585,23 @@ fn like_selectivity(
     }
 }
 
-/// Estimates `col [NOT] IN (literals)` as the share of the column's distinct
-/// values that the list names, within the non-null rows. Returns `None`, so
-/// that the default applies, for other lists and when the column has no
-/// usable statistics.
+/// Returns the column index and selectivity for `col [NOT] IN (literals)`.
+/// The estimate uses the share of distinct values named by the list among
+/// non-null rows. Lists without an estimate use the default.
 ///
 /// Like an equality, each distinct value is assumed to hold the same number of
 /// rows, and a listed value between the column's min and max is assumed to
 /// occur in the column.
-fn in_list_selectivity(in_list: &InListExpr, statistics: &Statistics) -> Option<f64> {
+fn in_list_selectivity(
+    in_list: &InListExpr,
+    statistics: &Statistics,
+) -> Option<(usize, f64)> {
     let (index, values, has_null) = literal_in_list(in_list)?;
     let column = statistics.column_statistics.get(index)?;
     // `col NOT IN (.., NULL)` is never TRUE: it is FALSE when `col` is listed
     // and NULL otherwise. A list of only NULLs matches nothing either.
     if has_null && (in_list.negated() || values.len() == 0) {
-        return Some(0.0);
+        return Some((index, 0.0));
     }
     let distinct = estimated_distinct_count(column, &statistics.num_rows)?;
     let listed = values.filter(|value| may_hold(column, value)).count();
@@ -1606,10 +1611,9 @@ fn in_list_selectivity(in_list: &InListExpr, statistics: &Statistics) -> Option<
     } else {
         matched
     };
-    Some(scale_to_non_null_rows(
-        selectivity,
-        &statistics.num_rows,
-        &column.null_count,
+    Some((
+        index,
+        scale_to_non_null_rows(selectivity, &statistics.num_rows, &column.null_count),
     ))
 }
 
@@ -1853,6 +1857,7 @@ fn collect_new_statistics(
     input_column_stats: &[ColumnStatistics],
     analysis_boundaries: Vec<ExprBoundaries>,
     selectivity: f64,
+    eq_columns: &HashSet<usize>,
     null_rejecting_columns: &HashSet<usize>,
     filtered_num_rows: Precision<usize>,
 ) -> Vec<ColumnStatistics> {
@@ -1893,11 +1898,12 @@ fn collect_new_statistics(
                 // Distinct and null counts cannot exceed the number of rows
                 // that survive the filter. Singleton intervals and
                 // null-rejecting predicates provide tighter bounds.
-                let capped_distinct_count = if is_single_value {
-                    distinct_count_for_singleton_domain(filtered_num_rows)
-                } else {
-                    cap_at_rows(distinct_count, filtered_num_rows)
-                };
+                let capped_distinct_count =
+                    if is_single_value || eq_columns.contains(&idx) {
+                        distinct_count_for_singleton_domain(filtered_num_rows)
+                    } else {
+                        cap_at_rows(distinct_count, filtered_num_rows)
+                    };
                 let capped_null_count = if null_rejecting_columns.contains(&idx) {
                     Precision::Exact(0)
                 } else {
@@ -2148,7 +2154,7 @@ mod tests {
     use crate::test;
     use crate::test::exec::StatisticsExec;
     use arrow::array::Int32Array;
-    use arrow::datatypes::{Field, Schema, UnionFields, UnionMode};
+    use arrow::datatypes::{Field, UnionFields, UnionMode};
 
     #[tokio::test]
     async fn test_filter_exec_fetch_truncates_within_selected_rows() -> Result<()> {
@@ -5639,9 +5645,8 @@ mod tests {
         Ok(())
     }
 
-    /// Only a predicate that is one `IN` list of literals gets an estimate.
     #[test]
-    fn test_filter_statistics_in_list_keeps_the_default_otherwise() -> Result<()> {
+    fn test_filter_statistics_in_list_with_fallback() -> Result<()> {
         use datafusion_physical_expr::expressions::in_list;
 
         let schema = Schema::new(vec![
@@ -5650,29 +5655,41 @@ mod tests {
         ]);
         let a = col("a", &schema)?;
         let b = col("b", &schema)?;
-        let predicates = [
+        let literal_list = in_list(Arc::clone(&a), vec![lit(1i32)], &false, &schema)?;
+        let cases = [
             // A list item that is not a literal.
-            in_list(
-                Arc::clone(&a),
-                vec![lit(1i32), Arc::clone(&b)],
-                &false,
-                &schema,
-            )?,
-            // An `IN` list inside an AND.
-            binary(
-                in_list(Arc::clone(&a), vec![lit(1i32), lit(2i32)], &false, &schema)?,
-                Operator::And,
-                binary(b, Operator::Gt, lit(5i32), &schema)?,
-                &schema,
-            )?,
+            (
+                in_list(
+                    Arc::clone(&a),
+                    vec![lit(1i32), Arc::clone(&b)],
+                    &false,
+                    &schema,
+                )?,
+                200,
+            ),
+            (Arc::clone(&literal_list), 10),
+            (
+                conjunction([
+                    Arc::clone(&literal_list),
+                    binary(Arc::clone(&b), Operator::Gt, lit(5i32), &schema)?,
+                ]),
+                5,
+            ),
+            (
+                conjunction([
+                    literal_list,
+                    binary(b, Operator::NotEq, lit(5i32), &schema)?,
+                ]),
+                2,
+            ),
         ];
-        for predicate in predicates {
+        for (predicate, expected_rows) in cases {
             let input = Arc::new(StatisticsExec::new(
                 Statistics {
                     num_rows: Precision::Exact(1000),
                     total_byte_size: Precision::Absent,
                     column_statistics: vec![
-                        int32_column(1, 10, Precision::Exact(0)),
+                        int32_column(1, 100, Precision::Exact(0)),
                         int32_column(1, 10, Precision::Exact(0)),
                     ],
                 },
@@ -5683,10 +5700,93 @@ mod tests {
                 StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
             assert_eq!(
                 statistics.num_rows,
-                Precision::Inexact(200),
+                Precision::Inexact(expected_rows),
                 "predicate={predicate}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_statistics_mixed_conjunction_string_equality_ndv() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("size", DataType::Int32, false),
+            Field::new("kind", DataType::Utf8, true),
+        ]);
+        let input = Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Exact(1000),
+                column_statistics: vec![
+                    int32_column(1, 20, Precision::Exact(0)),
+                    ColumnStatistics {
+                        null_count: Precision::Exact(500),
+                        distinct_count: Precision::Exact(10),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            schema.clone(),
+        ));
+        let predicate = conjunction([
+            binary(col("size", &schema)?, Operator::Gt, lit(10i32), &schema)?,
+            binary(col("kind", &schema)?, Operator::Eq, lit("STEEL"), &schema)?,
+        ]);
+        let filter = FilterExec::try_new(predicate, input)?;
+        let statistics =
+            StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
+        assert_eq!(statistics.num_rows, Precision::Inexact(25));
+        assert_eq!(
+            statistics.column_statistics[1].distinct_count,
+            Precision::Inexact(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_statistics_same_column_residuals() -> Result<()> {
+        use datafusion_physical_expr::expressions::in_list;
+
+        let schema = Schema::new(vec![
+            Field::new("kind", DataType::Utf8, true),
+            Field::new("color", DataType::Utf8, true),
+        ]);
+        let column = ColumnStatistics {
+            null_count: Precision::Exact(500),
+            distinct_count: Precision::Exact(10),
+            ..Default::default()
+        };
+        let input: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Exact(1000),
+                column_statistics: vec![column; 2],
+                ..Default::default()
+            },
+            schema.clone(),
+        ));
+        let kind = col("kind", &schema)?;
+        let comparisons = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .map(|value| binary(Arc::clone(&kind), Operator::NotEq, lit(value), &schema))
+            .collect::<Result<Vec<_>>>()?;
+        let not_in = in_list(kind, vec![lit("B"), lit("C")], &true, &schema)?;
+        let color_ne =
+            binary(col("color", &schema)?, Operator::NotEq, lit("A"), &schema)?;
+        let mut estimates = Vec::new();
+        for predicate in [
+            Arc::clone(&comparisons[0]),
+            conjunction(comparisons[..3].iter().cloned()),
+            conjunction(comparisons.iter().cloned()),
+            conjunction([Arc::clone(&comparisons[0]), not_in]),
+            conjunction([Arc::clone(&comparisons[0]), color_ne]),
+        ] {
+            let filter = FilterExec::try_new(predicate, Arc::clone(&input))?;
+            let stats =
+                StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
+            estimates.push(stats.num_rows);
+        }
+        // The strongest estimate on `kind` accounts for its NULLs once.
+        assert_eq!(estimates, [450, 450, 450, 400, 203].map(Precision::Inexact));
         Ok(())
     }
 
@@ -5970,6 +6070,18 @@ mod tests {
     // Unit tests for compute_fallback_selectivity
     // ---------------------------------------------------------------
 
+    fn fallback_selectivity_for_columns(
+        conjuncts: &[&Arc<dyn PhysicalExpr>],
+        schema: &Schema,
+        column_statistics: Vec<ColumnStatistics>,
+    ) -> f64 {
+        let stats = Statistics {
+            column_statistics,
+            ..Default::default()
+        };
+        compute_fallback_selectivity(conjuncts, schema, &stats, 20)
+    }
+
     #[test]
     fn test_fallback_selectivity_single_handled_equality() {
         // col_0 = <expr>, NDV(col_0) = 100 → selectivity = 1/100
@@ -5985,7 +6097,7 @@ mod tests {
             distinct_count: Precision::Inexact(100),
             ..Default::default()
         }];
-        let result = compute_fallback_selectivity(&predicate, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
         assert!(
             (result - 0.01).abs() < 1e-12,
             "expected 1/100 = 0.01, got {result}"
@@ -6005,7 +6117,7 @@ mod tests {
         .unwrap();
         // Empty column statistics, so getting index 0 will return None
         let col_stats = vec![];
-        let result = compute_fallback_selectivity(&predicate, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
         assert!(
             (result - 0.2).abs() < 1e-12,
             "expected default selectivity 0.2, got {result}"
@@ -6014,32 +6126,32 @@ mod tests {
 
     #[test]
     fn test_fallback_selectivity_multiple_unhandled_conjuncts() {
-        // s <> 'abc' AND t <> 'x' AND u <> 'p'
-        // None are handled equalities → selectivity = default once = 0.2
+        // s <> 1 AND t <> 2 AND u <> 3
+        // All three selectivities are unknown → selectivity = default once = 0.2
         let schema = Schema::new(vec![
-            Field::new("s", DataType::Utf8, false),
-            Field::new("t", DataType::Utf8, false),
-            Field::new("u", DataType::Utf8, false),
+            Field::new("s", DataType::Int32, false),
+            Field::new("t", DataType::Int32, false),
+            Field::new("u", DataType::Int32, false),
         ]);
         // Simulate three non-equality conjuncts via NotEq operators
         let pred1 = binary(
             col("s", &schema).unwrap(),
             Operator::NotEq,
-            lit("abc"),
+            lit(1i32),
             &schema,
         )
         .unwrap();
         let pred2 = binary(
             col("t", &schema).unwrap(),
             Operator::NotEq,
-            lit("x"),
+            lit(2i32),
             &schema,
         )
         .unwrap();
         let pred3 = binary(
             col("u", &schema).unwrap(),
             Operator::NotEq,
-            lit("p"),
+            lit(3i32),
             &schema,
         )
         .unwrap();
@@ -6049,19 +6161,23 @@ mod tests {
             ColumnStatistics::new_unknown(),
             ColumnStatistics::new_unknown(),
         ];
-        let result = compute_fallback_selectivity(&combined, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(
+            &split_conjunction(&combined),
+            &schema,
+            col_stats,
+        );
         // default_selectivity applied exactly once: 0.2
         assert!((result - 0.2).abs() < 1e-12, "expected 0.2, got {result}");
     }
 
     #[test]
     fn test_fallback_selectivity_mixed_handled_and_unhandled() {
-        // col_a = 42 AND col_b <> 'x'
+        // col_a = 42 AND col_b <> 2
         // col_a has NDV=50, col_b is unhandled
         // selectivity = (1/50) * 0.2 = 0.004
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int32, false),
-            Field::new("b", DataType::Utf8, false),
+            Field::new("b", DataType::Int32, false),
         ]);
         let eq_pred = binary(
             col("a", &schema).unwrap(),
@@ -6073,7 +6189,7 @@ mod tests {
         let neq_pred = binary(
             col("b", &schema).unwrap(),
             Operator::NotEq,
-            lit("x"),
+            lit(2i32),
             &schema,
         )
         .unwrap();
@@ -6085,7 +6201,11 @@ mod tests {
             },
             ColumnStatistics::new_unknown(),
         ];
-        let result = compute_fallback_selectivity(&combined, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(
+            &split_conjunction(&combined),
+            &schema,
+            col_stats,
+        );
         let expected = (1.0 / 50.0) * 0.2;
         assert!(
             (result - expected).abs() < 1e-12,
@@ -6120,7 +6240,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let result_ab = compute_fallback_selectivity(&pred_ab, &stats_ab, 20);
+        let result_ab = fallback_selectivity_for_columns(&[&pred_ab], &schema, stats_ab);
         assert!(
             (result_ab - 1.0 / 200.0).abs() < 1e-12,
             "expected 1/200 (right NDV dominates), got {result_ab}"
@@ -6144,7 +6264,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let result_ba = compute_fallback_selectivity(&pred_ba, &stats_ba, 20);
+        let result_ba = fallback_selectivity_for_columns(&[&pred_ba], &schema, stats_ba);
         assert!(
             (result_ba - 1.0 / 500.0).abs() < 1e-12,
             "expected 1/500 (left NDV dominates), got {result_ba}"
@@ -6311,7 +6431,7 @@ mod tests {
             distinct_count: Precision::Inexact(80),
             ..Default::default()
         }];
-        let result = compute_fallback_selectivity(&predicate, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
         let expected = 1.0 / 80.0;
         assert!(
             (result - expected).abs() < 1e-12,
@@ -6331,7 +6451,7 @@ mod tests {
             distinct_count: Precision::Exact(0), // ndv == 0 → column_ndv returns None
             ..Default::default()
         }];
-        let result = compute_fallback_selectivity(&predicate, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
         assert!(
             (result - 0.2).abs() < 1e-12,
             "expected default 0.2 when ndv=0, got {result}"
@@ -6358,7 +6478,7 @@ mod tests {
             ColumnStatistics::new_unknown(), // no NDV
             ColumnStatistics::new_unknown(), // no NDV
         ];
-        let result = compute_fallback_selectivity(&predicate, &col_stats, 20);
+        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
         assert!(
             (result - 0.2).abs() < 1e-12,
             "expected default 0.2 when both columns lack NDV, got {result}"
