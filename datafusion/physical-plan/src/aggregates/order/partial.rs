@@ -93,11 +93,12 @@ impl State {
             State::Taken | State::Start | State::Complete => 0,
             State::InProgress { group_key, .. } => {
                 // Charge every slot (including spare capacity) and the extra
-                // heap each scalar owns.  ScalarValue::size_of_vec already
+                // heap each scalar owns. ScalarValue::size_of_vec already
                 // accounts for capacity * size_of::<ScalarValue>() plus the
                 // per-scalar payload, but it also adds size_of::<Vec<_>>()
                 // for the Vec descriptor; that descriptor is already counted
                 // by the containing enum variant, so subtract it here.
+                // TODO: switch to DFHeapSize once #27885 is fixed.
                 ScalarValue::size_of_vec(group_key) - size_of::<Vec<ScalarValue>>()
             }
         }
