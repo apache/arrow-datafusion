@@ -16,9 +16,10 @@ program compiled by a different Rust compiler, there is no guarantee that you
 can access the data structures. In order to share code between libraries loaded
 at runtime, you need to use Rust's [FFI] (Foreign Function Interface (FFI)).
 
-The purpose of this crate is to pass DataFusion runtime structures between libraries
-running in the same process without being compiled into a single executable, such
-as in different Python modules in different dynamically loaded libraries.
+The purpose of this crate is to pass DataFusion runtime structures between
+libraries running in the same process without being compiled into a single
+executable, such as Python modules that are each a separate dynamically loaded
+library.
 
 Both sides of the [FFI] boundary must use the same major version of this crate.
 See [Version Compatibility](#version-compatibility) for details.
@@ -27,22 +28,22 @@ See [API Docs] for details and examples.
 
 ## Version Compatibility
 
-The interfaces in this crate are **not** stable across major versions of DataFusion,
-though they are stable across Rust compiler versions. Both the producer and
-consumer of any struct shared across the [FFI] boundary must be built against
-the same major version of `datafusion-ffi`.
+The interfaces in this crate are **not** stable across major versions of
+DataFusion, though they are stable across Rust compiler versions. Both the
+producer and consumer of any struct shared across the [FFI] boundary must be
+built against the same major version of `datafusion-ffi`.
 
 The `FFI_*` structs can and do change between major versions. Nothing checks the
 layout at runtime, so exchanging these structs between libraries built against
-different major versions is undefined behavior and can result in a crash
-or incorrect results.
+different major versions is undefined behavior and can result in a crash or
+incorrect results.
 
 When you upgrade DataFusion to a new major version, rebuild every library that
 shares structs across the [FFI] boundary against that version.
 
 To detect a mismatch, it is recommended that libraries expose a way to get the
 [`datafusion_ffi::version`], and applications that load the library compare the
-result with its own.
+result with their own.
 
 ## Use Cases
 
@@ -51,9 +52,9 @@ be all inclusive.
 
 1. [`datafusion-python`] which uses FFI to provide external services such
    as a `TableProvider` without needing to re-export the entire `datafusion-python`
-   code base. 
-2. Create a modular interface for dynamically loading runtime 
-   libraries. For example, you may wish to design a program that only uses the
+   code base.
+2. Users may want to create a modular interface that loads libraries at
+   runtime. For example, you may wish to design a program that only uses the
    built in table sources, but also allows for extension from the community led
    [datafusion-contrib] repositories. You could enable module loading so that
    users could at runtime load a library to access additional data sources.
