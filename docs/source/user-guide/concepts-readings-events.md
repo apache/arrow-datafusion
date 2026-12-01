@@ -24,6 +24,8 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 This is a list of DataFusion related blog posts, articles, and other resources. Please open a PR to add any new resources you create or find
 
+- **2026-11-30** [Blog: Scaling metrics queries for AI workloads with Distributed DataFusion](https://www.datadoghq.com/blog/engineering/distributed-datafusion-metrics-queries/)
+
 - **2026-10-24** [Blog: Best Practices for Single Row Lookups (Point Queries)](https://datafusion.apache.org/blog/2026/10/24/point-queries/)
 
 - **2026-10-01** [Blog: How we extended Apache DataFusion to execute one query across many machines](https://www.datadoghq.com/blog/engineering/distributed-datafusion/)
@@ -222,7 +224,7 @@ regular virtual event where community members share what they are building with 
 See the [Apache DataFusion Luma calendar](https://luma.com/datafusion) for upcoming events.
 
 - **2027-03-18** [London Apache DataFusion Meetup](https://github.com/apache/datafusion/discussions/27385) - [RSVP](https://luma.com/rub2nj6m)
-- **2026-11-12** [San Francisco Apache DataFusion Meetup](https://github.com/apache/datafusion/discussions/25665) - [RSVP](https://luma.com/k04h0om1)
+- **2026-11-10** [San Francisco Apache DataFusion Meetup](https://github.com/apache/datafusion/discussions/25665) - [RSVP](https://luma.com/k04h0om1), [Slides](https://docs.google.com/presentation/d/1ZPqxBBhGj9RVQjpXTSoGmsNstaWB2iDbEuP-mVA9OMM), [Recording](https://www.youtube.com/playlist?list=PLXu9CuRHfyg0)
 - **2026-09-30** [London Apache DataFusion Meetup](https://github.com/apache/datafusion/discussions/24512) - [RSVP](https://luma.com/r12f1t5o)
 - **2026-09-03** [Boston Apache DataFusion Meetup](https://github.com/apache/datafusion/discussions/21541) - [RSVP](https://luma.com/yexgqifv)
 - **2026-08-13** [San Francisco Apache DataFusion Meetup](https://github.com/apache/datafusion/discussions/24013) - [RSVP](https://luma.com/gk3s2vib)

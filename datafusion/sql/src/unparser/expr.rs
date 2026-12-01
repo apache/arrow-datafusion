@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::vec;
 
 use super::Unparser;
-use super::dialect::{DistinctFromStyle, IntervalStyle};
+use super::dialect::{ArrayTypeStyle, DistinctFromStyle, IntervalStyle};
 use arrow::array::{
     ArrayRef, Date32Array, Date64Array, PrimitiveArray,
     types::{
@@ -344,16 +344,24 @@ impl Unparser<'_> {
                 expr,
                 pattern,
                 escape_char,
-                case_insensitive: _,
-            }) => Ok(ast::Expr::Like {
-                negated: *negated,
-                expr: Box::new(self.expr_to_sql_inner(expr)?),
-                pattern: Box::new(self.expr_to_sql_inner(pattern)?),
-                escape_char: escape_char.map(|c| {
-                    Box::new(ast::Expr::Value(SingleQuotedString(c.to_string()).into()))
-                }),
-                any: false,
-            }),
+                case_insensitive,
+            }) => {
+                if *case_insensitive {
+                    return not_impl_err!(
+                        "Unsupported expression: case-insensitive SIMILAR TO has no SQL syntax"
+                    );
+                }
+                Ok(ast::Expr::SimilarTo {
+                    negated: *negated,
+                    expr: Box::new(self.expr_to_sql_inner(expr)?),
+                    pattern: Box::new(self.expr_to_sql_inner(pattern)?),
+                    escape_char: escape_char.map(|c| {
+                        Box::new(ast::Expr::Value(
+                            SingleQuotedString(c.to_string()).into(),
+                        ))
+                    }),
+                })
+            }
             Expr::Like(Like {
                 negated,
                 expr,
@@ -1848,6 +1856,37 @@ impl Unparser<'_> {
         }))
     }
 
+    fn array_to_ast_dtype(
+        &self,
+        data_type: &DataType,
+        inner: &FieldRef,
+        size: Option<i32>,
+    ) -> Result<ast::DataType> {
+        let elem = Box::new(self.arrow_dtype_to_ast_dtype(inner)?);
+        if !self.dialect.supports_nested_arrays()
+            && matches!(*elem, ast::DataType::Array(_))
+        {
+            return not_impl_err!(
+                "Unsupported DataType for this dialect: conversion: {data_type}"
+            );
+        }
+        let elem_def = match (self.dialect.array_type_style(), size) {
+            (ArrayTypeStyle::SquareBracket, size) => {
+                ast::ArrayElemTypeDef::SquareBracket(elem, size.map(|s| s as u64))
+            }
+            (ArrayTypeStyle::AngleBracket, None) => {
+                ast::ArrayElemTypeDef::AngleBracket(elem)
+            }
+            (ArrayTypeStyle::AngleBracket, Some(_))
+            | (ArrayTypeStyle::Unsupported, _) => {
+                return not_impl_err!(
+                    "Unsupported DataType for this dialect: conversion: {data_type}"
+                );
+            }
+        };
+        Ok(ast::DataType::Array(elem_def))
+    }
+
     fn arrow_dtype_to_ast_dtype(&self, field: &FieldRef) -> Result<ast::DataType> {
         let data_type = field.data_type();
         match data_type {
@@ -1901,20 +1940,14 @@ impl Unparser<'_> {
             DataType::Utf8 => Ok(self.dialect.utf8_cast_dtype()),
             DataType::LargeUtf8 => Ok(self.dialect.large_utf8_cast_dtype()),
             DataType::Utf8View => Ok(self.dialect.utf8_cast_dtype()),
-            DataType::List(_) => {
-                not_impl_err!("Unsupported DataType: conversion: {data_type}")
+            DataType::List(inner)
+            | DataType::LargeList(inner)
+            | DataType::ListView(inner)
+            | DataType::LargeListView(inner) => {
+                self.array_to_ast_dtype(data_type, inner, None)
             }
-            DataType::FixedSizeList(_, _) => {
-                not_impl_err!("Unsupported DataType: conversion: {data_type}")
-            }
-            DataType::LargeList(_) => {
-                not_impl_err!("Unsupported DataType: conversion: {data_type}")
-            }
-            DataType::ListView(_) => {
-                not_impl_err!("Unsupported DataType: conversion: {data_type}")
-            }
-            DataType::LargeListView(_) => {
-                not_impl_err!("Unsupported DataType: conversion: {data_type}")
+            DataType::FixedSizeList(inner, size) => {
+                self.array_to_ast_dtype(data_type, inner, Some(*size))
             }
             DataType::Struct(_) => {
                 not_impl_err!("Unsupported DataType: conversion: {data_type}")
@@ -1983,12 +2016,13 @@ mod tests {
     use sqlparser::ast::ExactNumberInfo;
 
     use crate::unparser::dialect::{
-        BigQueryDialect, CharacterLengthStyle, CustomDialect, CustomDialectBuilder,
-        DateFieldExtractStyle, DefaultDialect, Dialect, DuckDBDialect, PostgreSqlDialect,
-        ScalarFnToSqlHandler,
+        ArrayTypeStyle, BigQueryDialect, CharacterLengthStyle, CustomDialect,
+        CustomDialectBuilder, DateFieldExtractStyle, DefaultDialect, Dialect,
+        DuckDBDialect, PostgreSqlDialect, ScalarFnToSqlHandler,
     };
 
     use super::*;
+    use datafusion_common::assert_contains;
 
     /// Mocked UDF
     #[derive(Debug, PartialEq, Eq, Hash)]
@@ -2171,9 +2205,19 @@ mod tests {
                     expr: Box::new(col("a")),
                     pattern: Box::new(lit("foo")),
                     escape_char: Some('o'),
-                    case_insensitive: true,
+                    case_insensitive: false,
                 }),
-                r#"a LIKE 'foo' ESCAPE 'o'"#,
+                r#"a SIMILAR TO 'foo' ESCAPE 'o'"#,
+            ),
+            (
+                Expr::SimilarTo(Like {
+                    negated: true,
+                    expr: Box::new(col("a")),
+                    pattern: Box::new(lit("foo")),
+                    escape_char: None,
+                    case_insensitive: false,
+                }),
+                r#"a NOT SIMILAR TO 'foo'"#,
             ),
             (
                 Expr::Literal(ScalarValue::Date64(Some(0)), None),
@@ -3667,6 +3711,25 @@ mod tests {
     }
 
     #[test]
+    fn case_insensitive_similar_to_is_not_supported() {
+        let expr = Expr::SimilarTo(Like {
+            negated: false,
+            expr: Box::new(col("a")),
+            pattern: Box::new(lit("foo")),
+            escape_char: None,
+            case_insensitive: true,
+        });
+
+        let error = expr_to_sql(&expr).expect_err("case-insensitive SIMILAR TO");
+        assert!(
+            error
+                .to_string()
+                .contains("case-insensitive SIMILAR TO has no SQL syntax"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_window_func_support_window_frame() -> Result<()> {
         let default_dialect: Arc<dyn Dialect> =
             Arc::new(CustomDialectBuilder::new().build());
@@ -3842,6 +3905,72 @@ mod tests {
 
         assert_eq!(ast_dtype, ast::DataType::Varchar(None));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_to_ast_dtype() -> Result<()> {
+        let utf8 = Arc::new(Field::new_list_field(DataType::Utf8, true));
+        let list = DataType::List(Arc::clone(&utf8));
+        let large_list = DataType::LargeList(Arc::clone(&utf8));
+        let fixed_list = DataType::FixedSizeList(Arc::clone(&utf8), 3);
+        let list_view = DataType::ListView(Arc::clone(&utf8));
+        let large_list_view = DataType::LargeListView(Arc::clone(&utf8));
+        let nested = DataType::List(Arc::new(Field::new_list_field(list.clone(), true)));
+        let dict_nested = DataType::List(Arc::new(Field::new_list_field(
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(list.clone())),
+            true,
+        )));
+
+        let square: &dyn Dialect = &DefaultDialect {};
+        let angle: &dyn Dialect = &BigQueryDialect {};
+        let none: &dyn Dialect = &MySqlDialect {};
+        let duckdb = DuckDBDialect::new();
+        let custom_default = CustomDialect::default();
+        let custom_no_nested = CustomDialectBuilder::new()
+            .with_array_type_style(ArrayTypeStyle::SquareBracket)
+            .with_supports_nested_arrays(false)
+            .build();
+        let custom_angle = CustomDialectBuilder::new()
+            .with_array_type_style(ArrayTypeStyle::AngleBracket)
+            .build();
+
+        let cases: Vec<(&dyn Dialect, &DataType, Option<&str>)> = vec![
+            (square, &list, Some("VARCHAR[]")),
+            (square, &large_list, Some("VARCHAR[]")),
+            (square, &list_view, Some("VARCHAR[]")),
+            (square, &large_list_view, Some("VARCHAR[]")),
+            (square, &fixed_list, Some("VARCHAR[3]")),
+            (square, &nested, Some("VARCHAR[][]")),
+            (&PostgreSqlDialect {}, &list, Some("VARCHAR[]")),
+            (&duckdb, &list, Some("VARCHAR[]")),
+            (angle, &list, Some("ARRAY<STRING>")),
+            (angle, &nested, None),
+            (angle, &dict_nested, None),
+            (angle, &fixed_list, None),
+            (&custom_angle, &list, Some("ARRAY<VARCHAR>")),
+            (&custom_angle, &nested, Some("ARRAY<ARRAY<VARCHAR>>")),
+            (&custom_no_nested, &nested, None),
+            (none, &list, None),
+            (&SqliteDialect {}, &list, None),
+            (&SnowflakeDialect {}, &list, None),
+            (&custom_default, &list, None),
+        ];
+
+        for (dialect, data_type, expected) in cases {
+            let unparser = Unparser::new(dialect);
+            let field = Arc::new(Field::new("a", data_type.clone(), true));
+            let result = unparser.arrow_dtype_to_ast_dtype(&field);
+            match expected {
+                Some(expected) => assert_eq!(result?.to_string(), expected),
+                None => {
+                    assert_contains!(
+                        result.unwrap_err().to_string(),
+                        "Unsupported DataType for this dialect"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

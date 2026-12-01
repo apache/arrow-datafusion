@@ -202,6 +202,8 @@ impl RunOpt {
         query_id: usize,
         benchmark_run: &mut BenchmarkRun,
     ) -> Result<Vec<QueryResult>> {
+        // Before the setup, so that a setup error reports `failed` in lockstep mode.
+        let mut sampler = self.common.sampler();
         let config = self.common.config()?;
         let rt = self.common.build_runtime()?;
         let state = SessionStateBuilder::new()
@@ -218,7 +220,7 @@ impl RunOpt {
         let mut millis = vec![];
         // run benchmark
         let mut query_results = vec![];
-        for i in 0..self.iterations() {
+        while let Some(i) = sampler.next_iteration() {
             let start = Instant::now();
 
             let query_idx = query_id - 1; // 1-indexed -> 0-indexed
@@ -232,6 +234,7 @@ impl RunOpt {
             let row_count = self.execute_query(&ctx, sql.as_str()).await?;
 
             let elapsed = start.elapsed(); //.as_secs_f64() * 1000.0;
+            sampler.record(elapsed);
             let ms = elapsed.as_secs_f64() * 1000.0;
             millis.push(ms);
 
@@ -347,10 +350,6 @@ impl RunOpt {
         Ok(Arc::new(ListingTable::try_new(config)?.with_cache(
             ctx.runtime_env().cache_manager.get_file_statistic_cache(),
         )))
-    }
-
-    fn iterations(&self) -> usize {
-        self.common.iterations
     }
 
     fn partitions(&self) -> usize {

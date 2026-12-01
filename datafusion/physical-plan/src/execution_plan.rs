@@ -732,6 +732,8 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// (the default), not an error.
     /// If `args.partition()` is `None`, it returns statistics for all partitions.
     ///
+    /// The result must hold one [`ColumnStatistics`] per field of [`Self::schema`].
+    ///
     /// Implementations should not call [`StatisticsContext::compute`] from within
     /// this method; child statistics are provided via `input_stats`.
     ///
@@ -2009,6 +2011,12 @@ pub fn check_not_null_constraints(
 /// An example is `CrossJoinExec`, which loads the left table into memory and stores it in the plan.
 /// However, if the data of the left table is derived from the work table, it will become outdated
 /// as the work table changes. When the next iteration executes this plan again, we must clear the left table.
+///
+/// # Serializing an executed plan
+///
+/// Serialization (for example with `datafusion-proto`) keeps runtime state that is
+/// stored in the plan, such as dynamic filters. To run a decoded plan from the start,
+/// call this function before you serialize a plan that already executed.
 ///
 /// # Limitations
 ///

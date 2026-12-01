@@ -169,6 +169,14 @@ enum Step {
 fn step(plan: &Arc<dyn ExecutionPlan>) -> Step {
     match plan.limit_behavior() {
         LimitBehavior::Limit { skip, fetch } => Step::Limit(RowBound { skip, fetch }),
+        // A leaf has no input to pass the bound to, e.g. a custom scan that
+        // reports the deprecated `supports_limit_pushdown`. Passing it would
+        // drop the limit.
+        LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput
+            if plan.children().is_empty() =>
+        {
+            Step::Stop
+        }
         // Below a node whose children have more partitions than it outputs,
         // the bound would apply to each of them and keep too many rows. The
         // node takes the bound like a merge: it stays above, and each child

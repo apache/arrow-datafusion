@@ -174,7 +174,7 @@ recursive = { workspace = true }
 regex = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
-sysinfo = "0.39.3"
+sysinfo = "0.40.3"
 test-utils = { path = "../../test-utils" }
 tokio = { workspace = true, features = ["rt-multi-thread", "parking_lot", "fs"] }
 unicode-width = "0.2"
@@ -183,7 +183,7 @@ unicode-width = "0.2"
 ignored = ["datafusion-doc", "datafusion-macros", "dashmap"]
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
-nix = { version = "0.31.3", features = ["fs"] }
+nix = { version = "0.32.0", features = ["fs"] }
 
 [[test]]
 name = "extended_tests"
@@ -264,6 +264,11 @@ name = "physical_plan"
 [[bench]]
 harness = false
 name = "parquet_query_sql"
+required-features = ["parquet"]
+
+[[bench]]
+harness = false
+name = "integer_statistics_ordering"
 required-features = ["parquet"]
 
 [[bench]]
