@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
 use crate::metadata::has_untrusted_min_max_order;
-use crate::pruning::build_inverted_predicate;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 use arrow::array::BooleanArray;
@@ -254,7 +253,12 @@ impl PagePruningAccessPlanFilter {
                 self.predicates
                     .iter()
                     .map(|predicate| {
-                        let inverted = build_inverted_predicate(predicate, arrow_schema)?;
+                        let inverted = PruningPredicateBuilder::new()
+                            .with_file_schema(Arc::clone(predicate.schema()))
+                            .with_max_in_list_size(predicate.max_in_list_size())
+                            .try_build_inverse(Arc::clone(predicate.orig_expr()))
+                            .ok()
+                            .flatten()?;
                         single_column(&inverted).is_some().then_some(inverted)
                     })
                     .collect()
