@@ -1226,6 +1226,73 @@ SELECT * FROM smj_self_eq_cd x JOIN smj_self_eq_cd y ON x.a = y.a AND x.b = y.b 
 statement ok
 DROP TABLE smj_self_eq_cd;
 
+# Filtered semi/anti joins over key groups of a few rows, as in the correlated
+# subqueries of TPC-H q21 (https://github.com/apache/datafusion/issues/25923).
+# The filter is evaluated over row pairs collected from many key groups; a
+# NULL comparison is not a match. A batch size of 2 makes key groups reach
+# and cross batch boundaries.
+statement ok
+CREATE TABLE smj_small_group_l(k INT, s INT) AS VALUES
+  (1, 10), (1, 11), (2, 20), (3, 30), (3, NULL), (4, 40), (5, 50), (5, 50), (6, 60);
+
+statement ok
+CREATE TABLE smj_small_group_r(k INT, s INT) AS VALUES
+  (1, 10), (1, 10), (2, 21), (3, NULL), (4, 40), (4, 41), (5, 50), (7, 70);
+
+query II
+SELECT l.k, l.s FROM smj_small_group_l l
+WHERE EXISTS (SELECT 1 FROM smj_small_group_r r WHERE r.k = l.k AND r.s <> l.s)
+ORDER BY l.k, l.s;
+----
+1 11
+2 20
+4 40
+
+query II
+SELECT l.k, l.s FROM smj_small_group_l l
+WHERE NOT EXISTS (SELECT 1 FROM smj_small_group_r r WHERE r.k = l.k AND r.s <> l.s)
+ORDER BY l.k, l.s;
+----
+1 10
+3 30
+3 NULL
+5 50
+5 50
+6 60
+
+statement ok
+set datafusion.execution.batch_size = 2;
+
+query II
+SELECT l.k, l.s FROM smj_small_group_l l
+WHERE EXISTS (SELECT 1 FROM smj_small_group_r r WHERE r.k = l.k AND r.s <> l.s)
+ORDER BY l.k, l.s;
+----
+1 11
+2 20
+4 40
+
+query II
+SELECT l.k, l.s FROM smj_small_group_l l
+WHERE NOT EXISTS (SELECT 1 FROM smj_small_group_r r WHERE r.k = l.k AND r.s <> l.s)
+ORDER BY l.k, l.s;
+----
+1 10
+3 30
+3 NULL
+5 50
+5 50
+6 60
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE smj_small_group_l;
+
+statement ok
+DROP TABLE smj_small_group_r;
+
 # Config reset
 statement ok
 RESET datafusion.optimizer.prefer_hash_join;

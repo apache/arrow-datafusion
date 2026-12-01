@@ -57,6 +57,16 @@
 //! outer key group as a batch. Results are OR'd into the matched bitset. A
 //! short-circuit exits early when all outer rows in the group are matched.
 //!
+//! **With filter, small key groups**: Evaluating the filter has a fixed cost
+//! per call (building the input batch, expression dispatch) that dwarfs the
+//! comparison itself when a key group holds only a few rows. When both key
+//! groups end inside their current batches and together form at most
+//! [`MAX_DEFERRED_PAIRS_PER_GROUP`] `(outer, inner)` row pairs, the pairs are
+//! queued instead, without buffering the inner rows. The filter then runs
+//! once over the queued pairs of many key groups — when about a batch of
+//! pairs has been queued, or before either current batch is replaced — and
+//! every passing pair sets the matched bit of its outer row.
+//!
 //! ```text
 //!   matched bitset:  [0, 0, 1, 0, 0, ...]
 //!                     ▲── one bit per outer row ──▲
@@ -85,6 +95,10 @@
 //! - Inner key group buffer: only for filtered joins, one key group at a time.
 //!   Tracked via `MemoryReservation`; spilled to disk when the memory pool
 //!   limit is exceeded.
+//! - Deferred filter pairs: two `u32` row indices per pair, evaluated once
+//!   about a batch of pairs is queued (not tracked by reservation). The
+//!   pairs index the current outer and inner batches, so no rows are copied
+//!   until the filter input is built for one evaluation.
 //! - `BatchCoalescer`: output buffering to target batch size
 //!
 //! # Degenerate cases
@@ -111,7 +125,7 @@ use std::sync::Arc;
 
 use crate::EmptyRecordBatchStream;
 use crate::joins::sort_merge_join::exec::NullAwareMode;
-use crate::joins::utils::{JoinFilter, JoinKeyComparator};
+use crate::joins::utils::{JoinFilter, JoinKeyComparator, boolean_mask_from_filter};
 use crate::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, Time,
 };
@@ -120,11 +134,13 @@ use crate::spill::spill_manager::SpillManager;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
+    UInt32Array,
 };
-use arrow::compute::{BatchCoalescer, SortOptions, and, filter_record_batch, not};
+use arrow::compute::{BatchCoalescer, SortOptions, and, filter_record_batch, not, take};
 use arrow::datatypes::SchemaRef;
 use arrow::util::bit_chunk_iterator::UnalignedBitChunk;
 use arrow::util::bit_util::apply_bitwise_binary_op;
+use datafusion_common::cast::as_boolean_array;
 use datafusion_common::instant::Instant;
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, internal_err,
@@ -136,6 +152,17 @@ use datafusion_execution::{
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 
 use futures::StreamExt;
+
+/// Largest number of `(outer, inner)` row pairs a single key group may add to
+/// the deferred filter evaluation (see "With filter, small key groups" in the
+/// module docs).
+///
+/// Deferred pairs are all evaluated, while the buffered path stops at the
+/// first inner row that matches every outer row of the group. The limit keeps
+/// the deferred work of one group near the cost of a single filter call on
+/// the buffered path, so a group that would have stopped after its first
+/// inner row does not get slower.
+pub(super) const MAX_DEFERRED_PAIRS_PER_GROUP: usize = 64;
 
 /// Evaluates join key expressions against a batch, returning one array per key.
 fn evaluate_join_keys(
@@ -271,6 +298,16 @@ pub(crate) struct BitwiseSortMergeJoinStream {
     // per-group spill file (see [`Self::buffer_inner_key_group`]).
     inner_key_buffer: Vec<RecordBatch>,
 
+    // Deferred filter evaluation for small key groups: row `i` of the two
+    // vectors is one `(outer, inner)` pair, indexing `outer_batch` and
+    // `inner_batch`. Only populated when a filter is present. The pairs are
+    // evaluated by [`Self::evaluate_deferred_pairs`] once `deferred_pair_limit`
+    // of them are queued, and always before either batch is replaced.
+    deferred_outer_rows: Vec<u32>,
+    deferred_inner_rows: Vec<u32>,
+    /// Number of queued pairs that triggers an evaluation (the batch size).
+    deferred_pair_limit: usize,
+
     // Join ON expressions, evaluated against each new batch to produce
     // the key arrays used for sorted key comparisons.
     on_outer: Vec<PhysicalExprRef>,
@@ -383,6 +420,9 @@ impl BitwiseSortMergeJoinStream {
             inner_key_arrays: vec![],
             matched: BooleanBufferBuilder::new(0),
             inner_key_buffer: vec![],
+            deferred_outer_rows: vec![],
+            deferred_inner_rows: vec![],
+            deferred_pair_limit: batch_size.max(1),
             on_outer,
             on_inner,
             filter,
@@ -566,6 +606,8 @@ impl BitwiseSortMergeJoinStream {
 
     /// Fetch the next inner batch. Returns true if a batch was loaded.
     async fn next_inner_batch(&mut self) -> Result<bool> {
+        // Deferred pairs index the current inner batch.
+        self.evaluate_deferred_pairs()?;
         loop {
             // The child's execution time is its own, not join_time.
             self.stop_join_time();
@@ -602,6 +644,8 @@ impl BitwiseSortMergeJoinStream {
     /// bitset as a selection mask. Consumes the batch (`outer_batch` becomes
     /// `None`).
     fn emit_outer_batch(&mut self) -> Result<()> {
+        // Deferred pairs index this batch and set bits in its matched bitset.
+        self.evaluate_deferred_pairs()?;
         let batch = self.outer_batch.take().unwrap();
 
         // finish() converts the bit-packed builder directly to a
@@ -1018,18 +1062,20 @@ impl BitwiseSortMergeJoinStream {
         Ok(true)
     }
 
-    /// Sync fast path for `Ordering::Equal` without a filter: when both key
-    /// groups end within their current batches (the common case — a group
-    /// only reaches a batch boundary once per batch), mark the outer group
-    /// matched and advance both cursors without any async machinery.
-    /// Returns false — leaving all state unchanged — when a filter is
-    /// present or either group reaches a batch boundary, in which case the
-    /// caller must take [`Self::process_key_match`].
+    /// Sync fast path for `Ordering::Equal`: when both key groups end within
+    /// their current batches (the common case — a group only reaches a batch
+    /// boundary once per batch), settle the outer group and advance both
+    /// cursors without any async machinery.
+    ///
+    /// Without a filter the outer group is marked matched. With a filter the
+    /// `(outer, inner)` row pairs of the two groups are queued for
+    /// [`Self::evaluate_deferred_pairs`], provided there are at most
+    /// [`MAX_DEFERRED_PAIRS_PER_GROUP`] of them.
+    ///
+    /// Returns false — leaving all state unchanged — when either group
+    /// reaches a batch boundary or a filtered group forms too many pairs, in
+    /// which case the caller must take [`Self::process_key_match`].
     fn try_process_key_match(&mut self) -> Result<bool> {
-        if self.filter.is_some() {
-            return Ok(false);
-        }
-
         let num_inner = self.inner_batch.as_ref().unwrap().num_rows();
         let inner_from = self.inner_offset;
         let inner_group_end =
@@ -1046,12 +1092,94 @@ impl BitwiseSortMergeJoinStream {
             return Ok(false);
         }
 
-        for i in outer_from..outer_group_end {
-            self.matched.set_bit(i, true);
+        if self.filter.is_some() {
+            let outer_len = outer_group_end - outer_from;
+            let inner_len = inner_group_end - inner_from;
+            // Both lengths are at least 1, so comparing the quotient avoids
+            // overflowing the product.
+            if inner_len > MAX_DEFERRED_PAIRS_PER_GROUP / outer_len {
+                return Ok(false);
+            }
+            // Batches hold far fewer than `u32::MAX` rows; the hash join
+            // indexes its probe batches with `u32` in the same way.
+            debug_assert!(u32::try_from(num_outer.max(num_inner)).is_ok());
+            for outer_row in outer_from..outer_group_end {
+                for inner_row in inner_from..inner_group_end {
+                    self.deferred_outer_rows.push(outer_row as u32);
+                    self.deferred_inner_rows.push(inner_row as u32);
+                }
+            }
+            if self.deferred_outer_rows.len() >= self.deferred_pair_limit {
+                self.evaluate_deferred_pairs()?;
+            }
+        } else {
+            for i in outer_from..outer_group_end {
+                self.matched.set_bit(i, true);
+            }
         }
         self.outer_offset = outer_group_end;
         self.inner_offset = inner_group_end;
         Ok(true)
+    }
+
+    /// Evaluate the join filter once over all queued `(outer, inner)` row
+    /// pairs and set the matched bit of every outer row with a passing pair.
+    ///
+    /// Must run before `outer_batch` or `inner_batch` is replaced, because
+    /// the queued pairs index those batches, and before the matched bitset
+    /// is emitted.
+    fn evaluate_deferred_pairs(&mut self) -> Result<()> {
+        if self.deferred_outer_rows.is_empty() {
+            return Ok(());
+        }
+        let (Some(filter), Some(outer_batch), Some(inner_batch)) =
+            (&self.filter, &self.outer_batch, &self.inner_batch)
+        else {
+            return internal_err!(
+                "Deferred filter pairs require a filter and both current batches"
+            );
+        };
+
+        let num_pairs = self.deferred_outer_rows.len();
+        let outer_rows = UInt32Array::from(std::mem::take(&mut self.deferred_outer_rows));
+        let inner_rows = UInt32Array::from(std::mem::take(&mut self.deferred_inner_rows));
+
+        // Build the filter input columns in the order the filter expects.
+        let mut columns: Vec<ArrayRef> =
+            Vec::with_capacity(filter.column_indices().len());
+        for col_idx in filter.column_indices() {
+            let from_outer = match col_idx.side {
+                JoinSide::Left => self.outer_is_left,
+                JoinSide::Right => !self.outer_is_left,
+                JoinSide::None => {
+                    return internal_err!("Unexpected JoinSide::None in filter");
+                }
+            };
+            let (batch, rows) = if from_outer {
+                (outer_batch, &outer_rows)
+            } else {
+                (inner_batch, &inner_rows)
+            };
+            columns.push(take(batch.column(col_idx.index).as_ref(), rows, None)?);
+        }
+
+        let filter_batch = RecordBatch::try_new_with_options(
+            Arc::clone(filter.schema()),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(num_pairs)),
+        )?;
+        let result = filter
+            .expression()
+            .evaluate(&filter_batch)?
+            .into_array(num_pairs)?;
+        // A NULL filter result counts as false.
+        let passed = boolean_mask_from_filter(as_boolean_array(&result)?);
+
+        let outer_rows = outer_rows.values();
+        for pair in passed.values().set_indices() {
+            self.matched.set_bit(outer_rows[pair] as usize, true);
+        }
+        Ok(())
     }
 
     /// True when the outer cursor already points at an unprocessed row: the
