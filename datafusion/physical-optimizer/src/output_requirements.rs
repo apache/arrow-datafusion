@@ -57,11 +57,14 @@ use datafusion_physical_plan::{
 /// DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
 /// ```
 ///
-/// However, other rewrites might split the scan across multiple partitions,
-/// which could produce a final output that is not globally sorted. In order to
-/// prevent such a rewrite, this rule adds a [`OutputRequirementExec`] above the
-/// original sort to record the output requirements. The optimizer can then
-/// remove the sort, and the output requirements remain encoded in the plan.
+/// However, a later rewrite may split the scan into several partitions to read
+/// it in parallel, and the split plan is no longer globally sorted. So this rule
+/// adds an [`OutputRequirementExec`] above the original sort. It reports the
+/// query's requirements as its required input ordering and distribution, so
+/// after the sort is removed, [`EnsureRequirements`] still adds a
+/// [`SortPreservingMergeExec`] above a split scan.
+///
+/// [`EnsureRequirements`]: crate::ensure_requirements::EnsureRequirements
 ///
 /// ```text
 /// OutputRequirementExec: order_by=[(a@0, asc)], dist_by=SinglePartition
@@ -71,11 +74,15 @@ use datafusion_physical_plan::{
 ///
 /// # Add and Remove Modes
 ///
-/// At the start of physical optimization, the rule runs in **add** mode to
-/// place the [`OutputRequirementExec`] if needed.
+/// At the start of physical optimization, the rule runs in **add** mode and
+/// always places an [`OutputRequirementExec`]. Without a `SortExec` or
+/// `SortPreservingMergeExec` to take requirements from, it goes at the root
+/// with no ordering and an unspecified distribution.
 ///
-/// At the end of optimization, the rule runs in **remove** mode to remove the
-/// [`OutputRequirementExec`] before execution.
+/// After [`EnsureRequirements`] has made the plan satisfy the requirements, the
+/// rule runs in **remove** mode to take the [`OutputRequirementExec`] out. Rules
+/// that run after remove mode can no longer see the requirements, so they must
+/// keep the plan's output ordering and partitioning themselves.
 #[derive(Debug)]
 pub struct OutputRequirements {
     mode: RuleMode,
@@ -83,6 +90,9 @@ pub struct OutputRequirements {
 
 impl OutputRequirements {
     /// Creates an [`OutputRequirements`] rule in add mode.
+    ///
+    /// Idempotent: on a plan that already contains an [`OutputRequirementExec`]
+    /// (at the root or below it), it returns the plan unchanged.
     pub fn new_add_mode() -> Self {
         Self {
             mode: RuleMode::Add,
