@@ -230,6 +230,73 @@ let statistics = Statistics::new_unknown(&self.schema())
     .with_num_rows(Precision::Exact(num_rows));
 ```
 
+### Materialized CTE scans have a projection
+
+`MaterializedCteScan` and `MaterializedCteScanExec` have a `projection`. It gives
+the indexes of the columns of the CTE body that the scan outputs. `None` means all
+the columns. `OptimizeProjections` uses it to remove from the body the columns
+that no scan reads.
+
+A custom optimizer rule that changes the schema of the body of a
+`MaterializedCte` must also change the `projection` of every scan of that CTE,
+because a scan reads the columns of the body by position. Use the methods of
+`MaterializedCte` below, which change the body and the scans together.
+
+The `schema` and `projection` fields of `MaterializedCteScan` are private, so
+that the two always match. Read them with `MaterializedCteScan::schema` and
+`MaterializedCteScan::projection`. Narrow a scan with
+`MaterializedCteScan::with_projection`. To build a physical scan with a
+projection, use `MaterializedCteScanExec::with_body_projection`. It returns an
+error if the projection does not have one index for each column of the scan
+schema.
+
+The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
+56.0.0, are private. Replace the 56.0.0 API as follows:
+
+| 56.0.0                                                                            | 57.0.0                                         |
+| --------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Read a field of `MaterializedCte`                                                 | `id()`, `name()`, `body()`, `continuation()`   |
+| Read a field of `MaterializedCteScan`                                             | `id()`, `name()`, `schema()`                   |
+| `MaterializedCteId::next`, `MaterializedCteScan::new`, `MaterializedCte::try_new` | `MaterializedCteBuilder::new`, `scan`, `build` |
+| `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
+
+`MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
+
+Build a node with
+`MaterializedCteBuilder`, which allocates the id that binds the scans to the
+node:
+
+```rust,ignore
+let builder = MaterializedCteBuilder::new("c", body);
+// One scan for each reference to the CTE.
+let continuation = LogicalPlan::from(builder.scan());
+let plan = LogicalPlan::from(builder.build(continuation)?);
+```
+
+Use these methods to change a node:
+
+| API                                   | What it does                                                                         |
+| ------------------------------------- | ------------------------------------------------------------------------------------ |
+| `MaterializedCte::map_continuation`   | Replaces the continuation with the result of a closure.                              |
+| `MaterializedCte::map_body`           | Replaces the body with the result of a closure. The scans do not change.             |
+| `MaterializedCte::coerce_inputs`      | Replaces the body, gives its new types to the scans, then replaces the continuation. |
+| `MaterializedCte::prune_body_columns` | Removes the body columns that no scan reads. The scans read the new positions.       |
+| `MaterializedCte::map_inputs_mut`     | Calls a closure that changes the body, then the continuation, in place.              |
+| `renumber_materialized_ctes`          | Gives each `MaterializedCte` in a plan, and its scans, a new id.                     |
+
+Each method except `renumber_materialized_ctes` checks that the scans have
+the names and types of the columns that they read from the body.
+`map_inputs_mut` does this check after both calls of the closure, so a rule
+can remove a column of the body that no scan reads. A new id does not change
+a schema.
+
+`LogicalPlan::with_new_exprs` and `TreeNode::map_children` replace the inputs
+of a `MaterializedCte` without these checks. `LogicalPlan::check_invariants`
+checks that each scan of a `MaterializedCte` has the names and types of the
+columns that it reads from the body. The optimizer runs this check before and
+after the rules, and after each rule in debug builds, so a custom rule that does not remap the scans fails with an
+error.
+
 ### Null-aware sort-merge joins add a protobuf field
 
 `SortMergeJoinExec` now supports null-aware (`NOT IN`) semantics for
