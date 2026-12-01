@@ -44,12 +44,14 @@ use parquet::arrow::push_decoder::{
 };
 use parquet::file::metadata::ParquetMetaData;
 
+use crate::pruning::ParquetPruningPredicate;
+use crate::statistics_expr::ParquetStatisticsResolver;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
-use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
+use datafusion_pruning::PruningPredicateBuilder;
 
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
@@ -147,7 +149,7 @@ pub(crate) struct InitialDecoderState {
 /// the row-group level: subscribes once to every still-incomplete dynamic
 /// filter inside the predicate via
 /// [`DynamicFilterTracker`](datafusion_physical_expr::expressions::DynamicFilterTracker)
-/// and only rebuilds the [`PruningPredicate`] when one of those
+/// and only rebuilds the [`ParquetPruningPredicate`] when one of those
 /// subscriptions reports an update, then evaluates the cached predicate
 /// against the statistics of the requested row groups.
 pub(crate) struct RowGroupPruner {
@@ -165,7 +167,7 @@ pub(crate) struct RowGroupPruner {
     /// Cached pruning predicate. `None` means we couldn't build one for the
     /// current generation (e.g. the predicate has no analyzable bounds);
     /// in that case we conservatively don't prune.
-    pruning_predicate: Option<Arc<PruningPredicate>>,
+    pruning_predicate: Option<Arc<ParquetPruningPredicate>>,
     /// Metric for `build_pruning_predicate` failures (predicate creation).
     predicate_creation_errors: Count,
     /// Metric for `PruningPredicate::prune` failures (evaluating an
@@ -221,9 +223,14 @@ impl RowGroupPruner {
             .tracking
             .watcher()
             .is_some_and(|tracker| tracker.changed());
+        let file_metadata = self.parquet_metadata.file_metadata();
         if self.needs_initial_build || dynamic_changed {
             self.pruning_predicate = PruningPredicateBuilder::new()
                 .with_file_schema(Arc::clone(&self.arrow_schema))
+                .with_resolver(ParquetStatisticsResolver::new(
+                    &self.arrow_schema,
+                    file_metadata.schema_descr(),
+                ))
                 .with_error_counter(&self.predicate_creation_errors)
                 .with_max_in_list_size(self.max_in_list_size)
                 .build(Arc::clone(&self.predicate));
@@ -239,12 +246,8 @@ impl RowGroupPruner {
             .map(|&i| self.parquet_metadata.row_group(i))
             .collect::<Vec<_>>();
         let stats = RowGroupPruningStatistics {
-            parquet_schema: self.parquet_metadata.file_metadata().schema_descr(),
-            column_orders: self
-                .parquet_metadata
-                .file_metadata()
-                .column_orders()
-                .map(Vec::as_slice),
+            parquet_schema: file_metadata.schema_descr(),
+            column_orders: file_metadata.column_orders().map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
             missing_null_counts_as_zero: missing_null_counts_are_zero(
