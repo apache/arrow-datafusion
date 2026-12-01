@@ -8567,6 +8567,8 @@ fn early_filtering_inputs()
 /// join without it followed by the projection, for every join type that
 /// materializes pairs, with and without a filter, and for projections that
 /// reorder the columns, repeat one, drop the filter's columns, or keep none.
+/// The projections drop the buffered key, so the buffered batches that spill
+/// are reduced to the columns that the join emits or the filter reads.
 #[tokio::test]
 async fn join_with_projection_matches_projected_join() -> Result<()> {
     let ((left_batches, left_schema), (right_batches, right_schema)) =
@@ -8578,6 +8580,12 @@ async fn join_with_projection_matches_projected_join() -> Result<()> {
     ];
     // Columns of the join schema `a1, b1, c1, a2, b2, c2`
     let projections: [&[usize]; 4] = [&[5, 1], &[2, 2, 4], &[0, 3], &[]];
+    let spilling = RuntimeEnvBuilder::new()
+        .with_memory_limit(100, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
     for join_type in [Inner, Left, Right, Full] {
         for filter in &filters {
             let join = SortMergeJoinExec::try_new(
@@ -8605,17 +8613,27 @@ async fn join_with_projection_matches_projected_join() -> Result<()> {
                     ],
                     "which sides of the {join_type} join emit rows without a match"
                 );
+                let spilling_ctx = Arc::new(
+                    TaskContext::default()
+                        .with_session_config(
+                            SessionConfig::new().with_batch_size(batch_size),
+                        )
+                        .with_runtime(Arc::clone(&spilling)),
+                );
                 for projection in projections {
                     let projected = join.with_projection(Some(projection.to_vec()))?;
-                    let output =
-                        common::collect(projected.execute(0, Arc::clone(&task_ctx))?)
-                            .await?;
-                    assert_eq!(
-                        arrow::compute::concat_batches(&projected.schema(), &output)?,
-                        unprojected.project(projection)?,
-                        "{join_type} join, filter {filter:?}, projection {projection:?}, \
-                         batch_size {batch_size}"
-                    );
+                    for ctx in [&task_ctx, &spilling_ctx] {
+                        let output =
+                            common::collect(projected.execute(0, Arc::clone(ctx))?)
+                                .await?;
+                        assert_eq!(
+                            arrow::compute::concat_batches(&projected.schema(), &output)?,
+                            unprojected.project(projection)?,
+                            "{join_type} join, filter {filter:?}, projection \
+                             {projection:?}, batch_size {batch_size}"
+                        );
+                    }
+                    assert!(projected.metrics().unwrap().spill_count().unwrap() > 0);
                 }
             }
         }
