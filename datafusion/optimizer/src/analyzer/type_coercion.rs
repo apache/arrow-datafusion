@@ -127,15 +127,8 @@ fn coerce_plan_and_subqueries(
             // of a `NULL` column of a `UNION`. Coerce the body first, and give
             // its new schema to the scans before the continuation is coerced.
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                let body =
-                    coerce_plan_and_subqueries(LogicalPlan::clone(cte.body()), config)?;
-                let cte = cte
-                    .with_coerced_body(body)?
-                    .map_continuation(|continuation| {
-                        coerce_plan_and_subqueries(continuation, config)
-                            .map(Transformed::yes)
-                    })?
-                    .data;
+                let cte =
+                    cte.coerce_inputs(|plan| coerce_plan_and_subqueries(plan, config))?;
                 Ok(Transformed::new(cte.into(), true, TreeNodeRecursion::Jump))
             }
             _ => Ok(Transformed::no(plan)),

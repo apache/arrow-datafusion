@@ -306,30 +306,36 @@ impl MaterializedCte {
             .map_data(|cte| Self::try_new(id, name, Arc::new(cte), continuation))
     }
 
-    /// Replace the body with `body`, which has the column names of the
-    /// current body and maybe other types, for example after type coercion.
-    /// Each scan gets the new types of the columns that it reads, and keeps
-    /// its qualifiers.
+    /// Replace the body with the result of `f`, give each scan the new types
+    /// of the columns that it reads, then replace the continuation with the
+    /// result of `f`. A scan keeps its qualifiers. Type coercion uses this.
     ///
-    /// Returns an error if `body` does not have the column names of the
-    /// current body that the scans read.
-    pub fn with_coerced_body(self, body: LogicalPlan) -> Result<Self> {
-        let body_schema = Arc::clone(body.schema());
-        let continuation = Self::map_scans(self.id, self.continuation, |scan| {
-            let new_scan = scan.with_body_schema(&body_schema)?;
+    /// `f` must recompute the schemas of the continuation from its leaves,
+    /// because the new types of the scans can change the schemas above them.
+    ///
+    /// Returns an error if `f` changes a column name that a scan reads, or if
+    /// a scan in the new continuation does not match the new body.
+    pub fn coerce_inputs(
+        self,
+        mut f: impl FnMut(LogicalPlan) -> Result<LogicalPlan>,
+    ) -> Result<Self> {
+        let Self {
+            id,
+            name,
+            cte,
+            continuation,
+        } = self;
+        let body = f(Arc::unwrap_or_clone(cte))?;
+        let continuation = Self::map_scans(id, continuation, |scan| {
+            let new_scan = scan.with_body_schema(body.schema())?;
             Ok(if new_scan.schema().inner() == scan.schema().inner() {
                 Transformed::no(scan)
             } else {
                 Transformed::yes(new_scan)
             })
         })?;
-        // `with_body_schema` checked the names, and the scans have the types
-        // of `body`.
-        Ok(Self {
-            cte: Arc::new(body),
-            continuation,
-            ..self
-        })
+        let continuation = f(Arc::unwrap_or_clone(continuation))?;
+        Self::try_new(id, name, Arc::new(body), Arc::new(continuation))
     }
 
     /// Remove from the body the columns that no scan of this CTE reads. The
@@ -1182,6 +1188,67 @@ mod tests {
             ),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn coerce_inputs_updates_the_continuation_and_dependent_ctes() -> Result<()> {
+        use datafusion_common::tree_node::{TransformedResult, TreeNode};
+        // c AS (a Int32), d AS (SELECT * FROM c) SELECT a FROM d
+        let c =
+            MaterializedCteBuilder::new("c", LogicalPlan::clone(&body(DataType::Int32)));
+        let d = MaterializedCteBuilder::new("d", c.scan().into());
+        let project = LogicalPlanBuilder::from(LogicalPlan::from(d.scan()))
+            .project(vec![Expr::Column(Column::from(
+                d.scan().schema().qualified_field(0),
+            ))])?
+            .build()?;
+        let cte = c.build(d.build(project)?.into())?;
+
+        fn coerce(plan: LogicalPlan) -> Result<LogicalPlan> {
+            plan.transform_down_up(
+                |node| match node {
+                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                        Ok(Transformed::new(
+                            cte.coerce_inputs(coerce)?.into(),
+                            true,
+                            TreeNodeRecursion::Jump,
+                        ))
+                    }
+                    LogicalPlan::EmptyRelation(_) => {
+                        Ok(Transformed::yes(LogicalPlan::clone(&body(DataType::Int64))))
+                    }
+                    node => Ok(Transformed::no(node)),
+                },
+                |node| node.recompute_schema().map(Transformed::yes),
+            )
+            .data()
+        }
+        let plan = LogicalPlan::from(cte.coerce_inputs(coerce)?);
+        plan.check_invariants(InvariantLevel::Executable)?;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
+        Ok(())
+    }
+
+    #[test]
+    fn coerce_inputs_consumes_a_uniquely_owned_body() -> Result<()> {
+        let c = MaterializedCteBuilder::new(
+            "c",
+            LogicalPlanBuilder::from(LogicalPlan::clone(&body(DataType::Int32)))
+                .limit(0, Some(1))?
+                .build()?,
+        );
+        let scan = c.scan();
+        let mut is_body = true;
+        c.build(scan.into())?.coerce_inputs(|plan| {
+            if std::mem::take(&mut is_body) {
+                let LogicalPlan::Limit(limit) = &plan else {
+                    panic!("expected a limit: {plan}")
+                };
+                assert_eq!(Arc::strong_count(&limit.input), 1);
+            }
+            Ok(plan)
+        })?;
         Ok(())
     }
 
