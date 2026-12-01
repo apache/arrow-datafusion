@@ -106,12 +106,10 @@ If you review PRs with the help of an AI tool, read all comments first, remove
 detail that is unnecessary or you don't understand, and explain the rest in your
 own words so that each comment makes a clear, specific request.
 
-A review is more than a check that the code does what the PR description says.
-As the reviewer, you should understand how the change affects the subsystem it
-modifies, and evaluate whether the change is a good and useful one for the
-project. If you do not understand the affected code well enough to make that
-judgment, say so in your review rather than relying on the AI tool's
-assessment.
+An AI-assisted review is held to the same standard as any other review,
+described in [Reviewing Pull Requests](pr_review.md). In particular, see
+[Review the Change as a Whole](pr_review.md#review-the-change-as-a-whole): make
+that judgment yourself rather than relying on the AI tool's assessment.
 
 ## Better ways to contribute than an "AI dump"
 
