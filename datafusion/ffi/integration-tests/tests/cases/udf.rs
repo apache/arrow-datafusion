@@ -12,6 +12,7 @@ mod tests {
     use datafusion::logical_expr::{ExpressionPlacement, ScalarUDF, ScalarUDFImpl};
     use datafusion::prelude::{SessionContext, col};
     use datafusion_execution::config::SessionConfig;
+    use datafusion_expr::interval_arithmetic::Interval;
     use datafusion_expr::lit;
     use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
     use datafusion_ffi::tests::create_record_batch;
@@ -122,6 +123,38 @@ mod tests {
         assert_contains!(
             err.to_string(),
             "output_ordering requires exactly one input"
+        );
+
+        let parent = Interval::make(Some(2_i64), Some(8_i64))?;
+        let input_a = Interval::make(Some(0_i64), Some(5_i64))?;
+        let input_b = Interval::make(Some(4_i64), Some(10_i64))?;
+        let expected_a = Interval::make(Some(2_i64), Some(5_i64))?;
+        let expected_b = Interval::make(Some(4_i64), Some(8_i64))?;
+
+        assert_eq!(
+            foreign_func.propagate_constraints(&parent, &[&input_a, &input_b])?,
+            Some(vec![expected_a, expected_b])
+        );
+
+        let upper_only = Interval::make(None, Some(8_i64))?;
+        let lower_only = Interval::make(Some(2_i64), None)?;
+        assert_eq!(
+            foreign_func.propagate_constraints(&upper_only, &[&lower_only])?,
+            Some(vec![parent.clone()])
+        );
+
+        let disjoint_parent = Interval::make(Some(10_i64), Some(20_i64))?;
+        assert_eq!(
+            foreign_func.propagate_constraints(&disjoint_parent, &[&input_a])?,
+            None
+        );
+        assert!(foreign_func.propagate_constraints(&parent, &[]).is_err());
+
+        let ffi_abs_func = (module.create_scalar_udf)();
+        let foreign_abs_func: Arc<dyn ScalarUDFImpl> = (&ffi_abs_func).into();
+        assert_eq!(
+            foreign_abs_func.propagate_constraints(&parent, &[&input_a])?,
+            Some(vec![])
         );
 
         Ok(())
