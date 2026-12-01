@@ -156,8 +156,14 @@ fn evaluate_join_keys(
 /// zero-alloc ordinal comparison without per-row type dispatch.
 ///
 /// Optimized for join workloads: checks adjacent and boundary keys before
-/// falling back to binary search, since most key groups are small (often 1).
-fn find_key_group_end(cmp: &JoinKeyComparator, from: usize, len: usize) -> usize {
+/// galloping to the end of the group, since most key groups are small (often
+/// 1). The search then costs a number of comparisons that grows with the
+/// size of the group rather than with the size of the batch.
+pub(super) fn find_key_group_end(
+    cmp: &JoinKeyComparator,
+    from: usize,
+    len: usize,
+) -> usize {
     let next = from + 1;
     if next >= len {
         return len;
@@ -174,9 +180,22 @@ fn find_key_group_end(cmp: &JoinKeyComparator, from: usize, len: usize) -> usize
         return len;
     }
 
-    // Binary search the interior: key at `next` matches, key at `last` doesn't.
+    // The key at `next` matches and the key at `last` doesn't: rows before
+    // `lo` match and the row at `hi` doesn't. Gallop from the start of the
+    // group in doubling steps, then binary search the step that overshot.
     let mut lo = next + 1;
     let mut hi = last;
+    let mut step = 1;
+    while lo + step - 1 < hi {
+        let probe = lo + step - 1;
+        if cmp.compare(from, probe) == Ordering::Equal {
+            lo = probe + 1;
+            step *= 2;
+        } else {
+            hi = probe;
+            break;
+        }
+    }
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if cmp.compare(from, mid) == Ordering::Equal {

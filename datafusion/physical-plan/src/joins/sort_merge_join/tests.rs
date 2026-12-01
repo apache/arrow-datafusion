@@ -8395,3 +8395,45 @@ async fn left_join_with_partial_filter_preserves_streamed_order() -> Result<()> 
     );
     Ok(())
 }
+
+/// `find_key_group_end` returns the end of the run of rows sharing the key
+/// at `from`, for every run length, every start row (a key group that
+/// continues from the previous batch is entered mid-run) and every batch
+/// length.
+#[test]
+fn bitwise_find_key_group_end_matches_linear_scan() -> Result<()> {
+    use super::bitwise_stream::find_key_group_end;
+    use crate::joins::utils::JoinKeyComparator;
+
+    // Short runs next to long ones, on both sides of the powers of two the
+    // search doubles through.
+    let run_lengths = [
+        1, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 1, 31, 32, 33, 64, 100, 2, 130, 1, 6,
+    ];
+    let keys: Vec<i32> = run_lengths
+        .iter()
+        .enumerate()
+        .flat_map(|(key, &len)| std::iter::repeat_n(key as i32, len))
+        .collect();
+    let key_arrays = [Arc::new(Int32Array::from(keys.clone())) as ArrayRef];
+    let cmp = JoinKeyComparator::new(
+        &key_arrays,
+        &key_arrays,
+        &[SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    for len in 1..=keys.len() {
+        for from in 0..len {
+            let expected = (from..len)
+                .find(|&row| keys[row] != keys[from])
+                .unwrap_or(len);
+            assert_eq!(
+                find_key_group_end(&cmp, from, len),
+                expected,
+                "from={from}, len={len}"
+            );
+        }
+    }
+    Ok(())
+}
