@@ -7,8 +7,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 # Apache DataFusion Foreign Function Interface
 
 This crate contains code to allow interoperability of [Apache DataFusion] with
-functions from other libraries and/or DataFusion versions using a stable
-interface.
+functions from other libraries using a stable interface.
 
 One of the limitations of the Rust programming language is that there is no
 stable [Rust ABI] (Application Binary Interface). If a library is compiled with
@@ -18,15 +17,39 @@ can access the data structures. In order to share code between libraries loaded
 at runtime, you need to use Rust's [FFI] (Foreign Function Interface (FFI)).
 
 The purpose of this crate is to define interfaces between DataFusion libraries
-that will remain stable across different versions of DataFusion. This allows
-users to write libraries that can interface between each other at runtime rather
-than require compiling all of the code into a single executable.
+that do not depend on the Rust compiler version or compiler settings. This
+allows users to write libraries that can interface between each other at runtime
+rather than require compiling all of the code into a single executable.
 
-In general, it is recommended to run the same version of DataFusion by both the
-producer and consumer of the data and functions shared across the [FFI], but
-this is not strictly required.
+Both sides of the [FFI] boundary must use the same major version of this crate.
+See [Version Compatibility](#version-compatibility) for details.
 
 See [API Docs] for details and examples.
+
+## Version Compatibility
+
+The interfaces in this crate are stable across Rust compiler versions, but they
+are **not** stable across major versions of DataFusion. The producer and the
+consumer of any struct shared across the [FFI] boundary must be built against
+the same major version of `datafusion-ffi`.
+
+The `FFI_*` structs are `#[repr(C)]` structs made of function pointers and
+data. Their layout changes whenever a DataFusion release adds, removes, or
+changes the signature of one of those function pointers, which happens
+regularly as the underlying traits such as `TableProvider` and `ExecutionPlan`
+evolve. Nothing checks the layout at runtime, so exchanging these structs
+between libraries built against different major versions is undefined behavior
+and typically results in a crash or incorrect results rather than an error.
+
+When you upgrade DataFusion to a new major version, rebuild every library that
+shares structs across the [FFI] boundary against that version.
+
+To detect a mismatch, a library can expose the `datafusion_ffi::version`
+function, which returns the major version of this crate, and the application
+that loads the library can compare the result with its own before using
+anything else from the library. Because the layout of the `FFI_*` structs is
+not guaranteed to match, perform this check through a plain `extern "C"`
+function rather than through a field of one of those structs.
 
 ## Use Cases
 
