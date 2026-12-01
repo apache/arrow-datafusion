@@ -121,7 +121,7 @@ semantics.
 When a change requires DataFusion users to modify their code as part of an
 upgrade, please consider documenting it in the version-specific [Upgrade Guide].
 
-[upgrade guide]: ../library-user-guide/upgrading/index.rst
+[upgrade guide]: ../library-user-guide/upgrading/index.md
 
 ## Deprecation Guidelines
 
