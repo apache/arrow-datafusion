@@ -541,8 +541,26 @@ fn try_split_leaf_projection(
     // source keeps reading it: for `s['a'] + 1` that would read the whole struct
     // alongside the extracted field, which is worse than not splitting at all.
     let child = repartition.input();
-    let child_schema = child.schema();
     let passthrough_indices = collect_outer_columns(projection.expr(), &leaves)?;
+    let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
+
+    // Only commit the split if the child really absorbs the leaf projection.
+    // Otherwise this would just add a projection that helps nobody.
+    let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
+        return Ok(None);
+    };
+
+    rebuild_split(projection, &leaves, &passthrough_indices, child, new_child).map(Some)
+}
+
+/// Returns the lower part of a split, which outputs the `child` columns at
+/// `passthrough_indices` and then `leaves`.
+fn lower_projection(
+    child: &Arc<dyn ExecutionPlan>,
+    leaves: &[Arc<dyn PhysicalExpr>],
+    passthrough_indices: &[usize],
+) -> Result<ProjectionExec> {
+    let child_schema = child.schema();
     let mut lower_exprs = passthrough_indices
         .iter()
         .map(|&idx| {
@@ -559,14 +577,19 @@ fn try_split_leaf_projection(
             alias: leaf_column_name(index),
         });
     }
-    let lower_projection = ProjectionExec::try_new(lower_exprs, Arc::clone(child))?;
+    ProjectionExec::try_new(lower_exprs, Arc::clone(child))
+}
 
-    // Only commit the split if the child really absorbs the leaf projection.
-    // Otherwise this would just add a projection that helps nobody.
-    let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
-        return Ok(None);
-    };
-
+/// Returns `projection` over its repartition of `new_child`, which outputs what
+/// [`lower_projection`] of `child` does.
+fn rebuild_split(
+    projection: &ProjectionExec,
+    leaves: &[Arc<dyn PhysicalExpr>],
+    passthrough_indices: &[usize],
+    child: &Arc<dyn ExecutionPlan>,
+    new_child: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let child_schema = child.schema();
     let new_exprs = projection
         .expr()
         .iter()
@@ -574,8 +597,8 @@ fn try_split_leaf_projection(
             Ok(ProjectionExpr {
                 expr: rewrite_outer_expr(
                     Arc::clone(&proj_expr.expr),
-                    &leaves,
-                    &passthrough_indices,
+                    leaves,
+                    passthrough_indices,
                     child_schema.fields().len(),
                 )?,
                 alias: proj_expr.alias.clone(),
@@ -591,13 +614,11 @@ fn try_split_leaf_projection(
     )?;
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.
-    Ok(Some(Arc::new(
-        ProjectionExec::try_new_with_schema_metadata(
-            new_exprs,
-            new_repartition,
-            projection.schema().as_ref(),
-        )?,
-    )))
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        new_exprs,
+        new_repartition,
+        projection.schema().as_ref(),
+    )?))
 }
 
 /// Collects the distinct outermost [`ExpressionPlacement::MoveTowardsLeafNodes`]
