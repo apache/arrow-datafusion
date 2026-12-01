@@ -9,8 +9,8 @@
 //! # Version Compatibility
 //!
 //! The `FFI_*` structs in this crate are **not** stable across major versions
-//! of DataFusion. Both sides of FFI boundary must be built against the same
-//! major version of this crate.
+//! of DataFusion. Both sides of the FFI boundary must be built against the
+//! same major version of this crate.
 //!
 //! You can use [`version`] to determine if a loaded library is compatible. See
 //! the [README] for more details.
