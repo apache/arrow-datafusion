@@ -8457,10 +8457,18 @@ fn early_filtering_batches(
 /// buffered rows, which the 250-row buffered batches split, so that a freeze
 /// gathers its pairs from several buffered batches. The other keys have groups of
 /// one or two buffered rows. Keys repeat up to four times on the streamed side.
+/// Only the left side has keys 40 to 43, which follow the right side's last key,
+/// and only the right side has every seventh key from 3, so that outer joins also
+/// emit rows without a match.
 fn early_filtering_inputs()
 -> ((Vec<RecordBatch>, SchemaRef), (Vec<RecordBatch>, SchemaRef)) {
-    let left =
-        early_filtering_batches(["a1", "b1", "c1"], 40, |k| 1 + (k % 4) as usize, 1, 7);
+    let left = early_filtering_batches(
+        ["a1", "b1", "c1"],
+        44,
+        |k| if k % 7 == 3 { 0 } else { 1 + (k % 4) as usize },
+        1,
+        7,
+    );
     let right = early_filtering_batches(
         ["a2", "b2", "c2"],
         40,
@@ -8506,6 +8514,14 @@ async fn join_with_projection_matches_projected_join() -> Result<()> {
                     common::collect(join.execute(0, Arc::clone(&task_ctx))?).await?;
                 let unprojected =
                     arrow::compute::concat_batches(&join.schema(), &unprojected)?;
+                assert_eq!(
+                    [0, 3].map(|c| unprojected.column(c).null_count() > 0),
+                    [
+                        matches!(join_type, Right | Full),
+                        matches!(join_type, Left | Full)
+                    ],
+                    "which sides of the {join_type} join emit rows without a match"
+                );
                 for projection in projections {
                     let projected = join.with_projection(Some(projection.to_vec()))?;
                     let output =
