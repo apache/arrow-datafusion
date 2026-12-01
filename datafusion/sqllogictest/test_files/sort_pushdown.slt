@@ -1421,10 +1421,10 @@ SELECT * FROM reversed_parquet ORDER BY id ASC;
 8 800
 9 900
 
-# Test 4.3: A repeated expression leaves a ProjectionExec above the scan: the
-# scan absorbs the common subexpression, but not the wider projection that
-# uses it. After the sort is removed, its limit must pass the projection and
-# reach the scan.
+# Test 4.3: A repeated expression leaves a ProjectionExec above the scan. The
+# scan absorbs the common subexpression, but not the projection that uses it
+# twice, since that would compute it twice. After the sort is removed, its
+# limit must pass the projection and reach the scan.
 statement ok
 SET datafusion.explain.physical_plan_only = true;
 
