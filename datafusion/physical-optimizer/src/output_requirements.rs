@@ -37,8 +37,8 @@ use datafusion_physical_plan::{
 ///
 /// This rule is needed because global ordering (and distribution) requirements
 /// are not explicitly represented in an [`ExecutionPlan`]. Thus, the optimizer
-/// may rewrite the plan in ways that break the global ordering (e.g. gets wrong
-/// results).
+/// may rewrite the plan in ways that break the global ordering (and thus
+/// produce wrong results).
 ///
 /// # Example
 ///
@@ -49,7 +49,7 @@ use datafusion_physical_plan::{
 /// physical plan starts with a sort above the scan:
 ///
 /// ```text
-/// SortExec: expr=[a@0 ASC NULLS LAST]
+/// SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
 ///   DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
 /// ```
 ///
@@ -60,9 +60,9 @@ use datafusion_physical_plan::{
 /// DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
 /// ```
 ///
-/// However, a later rewrite could split the scan into several partitions to read
-/// it in parallel, but that split plan would no longer be globally sorted (aka would produce the
-/// wrong answer).
+/// However, a later rewrite could split the scan into several partitions to
+/// read it in parallel, and the resulting plan would no longer be globally
+/// sorted (and thus would produce wrong results).
 ///
 /// To ensure the output is sorted correctly, this rule adds an
 /// [`OutputRequirementExec`] above the original sort. It reports the overall
@@ -80,9 +80,9 @@ use datafusion_physical_plan::{
 /// # Add and Remove Modes
 ///
 /// At the start of physical optimization, the rule runs in **add** mode and
-/// always places an [`OutputRequirementExec`]. Without a `SortExec` or
-/// `SortPreservingMergeExec` to take requirements from, it goes at the root
-/// with no ordering and an unspecified distribution.
+/// always places an [`OutputRequirementExec`]. If there is no `SortExec` or
+/// `SortPreservingMergeExec` to take the requirements from, it is placed at the
+/// root with no ordering requirement and an unspecified distribution.
 ///
 /// After [`EnsureRequirements`] has made the plan satisfy the requirements, the
 /// rule runs in **remove** mode to take the [`OutputRequirementExec`] out. Rules
