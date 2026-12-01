@@ -89,6 +89,13 @@ cargo update --workspace       # updates Cargo.lock
 ./ci/scripts/doc_prettier_check.sh --write --allow-dirty
 ```
 
+In the same PR, start the upgrade guide for the next version by adding a
+`## DataFusion 58.0.0` section to
+`docs/source/library-user-guide/upgrading/index.md`, above the
+`## DataFusion 57.0.0` section. Leave the `57.0.0` section in place until
+`57.0.0` is released, see
+[Update the upgrade guide](#update-the-upgrade-guide).
+
 ### 3. Prepare PR to Update the Release Version
 
 On the release branch, update the DataFusion version using the following
@@ -345,6 +352,34 @@ python3 -m http.server --directory build/html 8000
 ```
 
 Then open http://localhost:8000/ and check the version picker in the navigation bar.
+
+#### Update the upgrade guide
+
+The [upgrade guide](../../docs/source/library-user-guide/upgrading/index.md) on
+`main` only has the content for versions that are not yet released. The guides
+for released versions are in the versioned documentation, which is built from
+the release tag, and are linked from the "Past Upgrade Guides" section.
+
+For a major release (e.g. `57.0.0`), in the same PR that updates
+`versions.json`:
+
+- Remove the `## DataFusion 57.0.0` section from the upgrade guide. Upgrade
+  notes for `57.0.0` that are written after `branch-57` was created must be
+  backported to `branch-57`, as the copy on `main` is not published for the
+  release.
+- Add a link to the top of the "Past Upgrade Guides" list:
+
+  ```markdown
+  - [DataFusion 57.0.0](https://datafusion.apache.org/versions/57.0.0/library-user-guide/upgrading/index.html#datafusion-57-0-0)
+  ```
+
+- If `redirects` in `docs/source/conf.py` has an entry for the released
+  version (such as `library-user-guide/upgrading/57.0.0`), point it to the same URL.
+
+For a minor or patch release (e.g. `55.3.0`), change the "Past Upgrade Guides"
+link and the `redirects` entry for that major version to the new release
+(`/versions/55.3.0/`), which has any upgrade notes added since the previous
+release.
 
 ### 11. Publish on Crates.io
 
