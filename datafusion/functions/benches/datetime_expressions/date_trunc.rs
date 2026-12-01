@@ -94,6 +94,33 @@ fn criterion_benchmark(c: &mut Criterion) {
             Arc::clone(&nanos),
         );
     }
+
+    // Timezone-aware coarse granularities truncate in local time. Sorted input
+    // stays within one UTC offset span for long runs; random input does not.
+    let random_nanos = nanosecond_timestamps();
+    let mut sorted_values = random_nanos.values().to_vec();
+    sorted_values.sort_unstable();
+    let sorted_nanos = TimestampNanosecondArray::from(sorted_values);
+    for (tz, label, granularities) in [
+        (
+            "America/New_York",
+            "new_york",
+            &["hour", "day", "month", "year"][..],
+        ),
+        ("UTC", "utc", &["hour", "day"][..]),
+    ] {
+        for (order, array) in [("random", &random_nanos), ("sorted", &sorted_nanos)] {
+            let array: ArrayRef = Arc::new(array.clone().with_timezone(tz));
+            for granularity in granularities {
+                run_benchmark(
+                    c,
+                    &format!("date_trunc_{granularity}_{label}_{order}_nanos_1000"),
+                    granularity,
+                    Arc::clone(&array),
+                );
+            }
+        }
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);

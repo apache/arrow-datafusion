@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::num::NonZeroI64;
 use std::ops::{Add, Sub};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::datetime::common::parse_tz;
 use arrow::array::temporal_conversions::{
@@ -41,7 +43,7 @@ use datafusion_macros::user_doc;
 
 use chrono::{
     DateTime, Datelike, Duration, LocalResult, Months, NaiveDate, NaiveDateTime, Offset,
-    TimeDelta, Timelike, Weekday,
+    TimeDelta, TimeZone, Timelike, Weekday,
 };
 
 fn parse_granularity(value: &str) -> Result<DatePart> {
@@ -288,6 +290,14 @@ impl ScalarUDFImpl for DateTruncFunc {
                     tz_opt.cloned(),
                 )?;
                 return Ok(ColumnarValue::Array(result));
+            }
+
+            if let (Some(tz_name), Some(tz)) = (tz_opt, parsed_tz)
+                && let Some(spans) = cached_utc_offset_spans(tz_name, tz)
+            {
+                let array = date_trunc_coarse_with_spans(array, granularity, tz, &spans)?
+                    .with_timezone_opt(tz_opt.cloned());
+                return Ok(ColumnarValue::Array(Arc::new(array)));
             }
 
             let array: PrimitiveArray<T> = array
@@ -1145,6 +1155,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// Returns `None` when the truncated timestamp is no longer representable as
 /// nanoseconds since the epoch, which the caller reports as an out of range
 /// error.
+#[inline]
 fn _date_trunc_coarse_without_tz(granularity: DatePart, value: i64) -> Option<i64> {
     let truncate_to = |unit: i64| value.checked_sub(value.rem_euclid(unit));
     let days = || value.div_euclid(NANOS_PER_DAY);
@@ -1262,6 +1273,169 @@ fn truncates_in_input_unit(granularity: DatePart, tz: Option<&Tz>) -> bool {
         || (tz.is_none() && granularity.is_fine_granularity_utc())
 }
 
+/// Truncates `array` to a granularity coarser than minute in the local time of
+/// `tz`, with integer arithmetic between the UTC offset transitions of `tz`.
+///
+/// Like [`general_date_trunc`], it returns the instant that has the truncated
+/// local time and the input's UTC offset, when one exists. If the instant
+/// `truncated local time - offset` lies in the input's offset span, it has that
+/// local time and offset, so it is the result. Otherwise a transition falls
+/// between the bucket start and the input, and the value takes the chrono path.
+/// That result depends only on the offset and the truncated local time, so the
+/// last one is reused, which sorted input hits for the rest of the bucket.
+fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
+    array: &PrimitiveArray<T>,
+    granularity: DatePart,
+    tz: Tz,
+    spans: &UtcOffsetSpans,
+) -> Result<PrimitiveArray<T>> {
+    let scale = match T::UNIT {
+        Second => NANOS_PER_SECOND,
+        Millisecond => NANOS_PER_MILLISECOND,
+        Microsecond => NANOS_PER_MICROSECOND,
+        Nanosecond => 1,
+    };
+    // Sorted input stays in one span for long runs, so look it up only on a change.
+    let span = Cell::new(UtcOffsetSpan::EMPTY);
+    let last_chrono_result = Cell::new(None::<(i32, i64, i64)>);
+    array.try_unary(|value| {
+        let Some(nanos) = value.checked_mul(scale) else {
+            return general_date_trunc(T::UNIT, value, Some(tz), granularity);
+        };
+        let seconds = nanos.div_euclid(NANOS_PER_SECOND);
+        let mut current = span.get();
+        if !current.contains(seconds) {
+            current = spans.span(seconds);
+            span.set(current);
+        }
+        let offset = i64::from(current.offset) * NANOS_PER_SECOND;
+        let Some(local) = nanos
+            .checked_add(offset)
+            .and_then(|local| _date_trunc_coarse_without_tz(granularity, local))
+        else {
+            return general_date_trunc(T::UNIT, value, Some(tz), granularity);
+        };
+        if let Some(truncated) = local.checked_sub(offset)
+            && current.start <= truncated.div_euclid(NANOS_PER_SECOND)
+        {
+            // `truncated` is a whole number of seconds, so dividing is exact.
+            return Ok(truncated / scale);
+        }
+        match last_chrono_result.get() {
+            Some((offset, truncated_local, result))
+                if offset == current.offset && truncated_local == local =>
+            {
+                Ok(result)
+            }
+            _ => {
+                let result = general_date_trunc(T::UNIT, value, Some(tz), granularity)?;
+                last_chrono_result.set(Some((current.offset, local, result)));
+                Ok(result)
+            }
+        }
+    })
+}
+
+/// The UTC offsets of a timezone over time: `offsets[i]` holds from
+/// `transitions[i - 1]` (inclusive) to `transitions[i]` (exclusive), both in
+/// epoch seconds, with the first and last spans unbounded.
+#[derive(Debug)]
+struct UtcOffsetSpans {
+    transitions: Vec<i64>,
+    offsets: Vec<i32>,
+}
+
+/// The epoch seconds `[start, end)` over which a timezone has `offset`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UtcOffsetSpan {
+    start: i64,
+    end: i64,
+    offset: i32,
+}
+
+impl UtcOffsetSpan {
+    const EMPTY: Self = Self {
+        start: i64::MAX,
+        end: i64::MIN,
+        offset: 0,
+    };
+
+    fn contains(&self, seconds: i64) -> bool {
+        self.start <= seconds && seconds < self.end
+    }
+}
+
+impl UtcOffsetSpans {
+    /// Finds every UTC offset transition of `tz` between 1800 and 2200 by
+    /// stepping a day at a time and bisecting to the second. Steps of a day catch
+    /// every transition, since tz database transitions are days apart.
+    fn new(tz: &Tz) -> Option<Self> {
+        let offset_at = |seconds: i64| {
+            let utc = DateTime::from_timestamp(seconds, 0)?.naive_utc();
+            Some(tz.offset_from_utc_datetime(&utc).fix().local_minus_utc())
+        };
+        let mut transitions = vec![];
+        let mut offsets = vec![offset_at(TRANSITION_SCAN_START)?];
+        let mut day = TRANSITION_SCAN_START;
+        let mut offset = offsets[0];
+        while day < TRANSITION_SCAN_END {
+            let next_day = day + SECONDS_PER_DAY;
+            if offset_at(next_day)? == offset {
+                day = next_day;
+                continue;
+            }
+            let (mut before, mut after) = (day, next_day);
+            while after - before > 1 {
+                let middle = before + (after - before) / 2;
+                if offset_at(middle)? == offset {
+                    before = middle;
+                } else {
+                    after = middle;
+                }
+            }
+            // Continue from the transition, so a second one in the same day is
+            // found too.
+            offset = offset_at(after)?;
+            transitions.push(after);
+            offsets.push(offset);
+            day = after;
+        }
+        Some(Self {
+            transitions,
+            offsets,
+        })
+    }
+
+    /// The span that contains `seconds`.
+    fn span(&self, seconds: i64) -> UtcOffsetSpan {
+        let i = self.transitions.partition_point(|&t| t <= seconds);
+        UtcOffsetSpan {
+            start: i.checked_sub(1).map_or(i64::MIN, |i| self.transitions[i]),
+            end: self.transitions.get(i).copied().unwrap_or(i64::MAX),
+            offset: self.offsets[i],
+        }
+    }
+}
+
+/// [`UtcOffsetSpans`] of `tz`, computed once per timezone name.
+fn cached_utc_offset_spans(tz_name: &str, tz: Tz) -> Option<Arc<UtcOffsetSpans>> {
+    static CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<UtcOffsetSpans>>>>> =
+        LazyLock::new(Default::default);
+    let lock = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(spans) = lock().get(tz_name) {
+        return spans.clone();
+    }
+    // Scan without holding the lock, which takes milliseconds.
+    let spans = UtcOffsetSpans::new(&tz).map(Arc::new);
+    lock().entry(tz_name.to_owned()).or_insert(spans).clone()
+}
+
+/// 1800-01-01 and 2200-01-01 in epoch seconds; chrono-tz has no transitions
+/// outside this window.
+const TRANSITION_SCAN_START: i64 = -5_364_662_400;
+const TRANSITION_SCAN_END: i64 = 7_258_118_400;
+const SECONDS_PER_DAY: i64 = 86_400;
+
 /// The length of `granularity` in `tu`, or `None` when `granularity` is no
 /// coarser than `tu`, so a value in `tu` is already truncated to it.
 fn fine_granularity_unit(tu: TimeUnit, granularity: DatePart) -> Option<NonZeroI64> {
@@ -1361,11 +1535,14 @@ mod tests {
     use std::sync::Arc;
 
     use crate::datetime::date_trunc::{
-        DateTruncFunc, NANOS_PER_MICROSECOND, date_trunc_coarse, general_date_trunc,
+        DateTruncFunc, NANOS_PER_MICROSECOND, NANOS_PER_SECOND, SECONDS_PER_DAY,
+        TRANSITION_SCAN_END, TRANSITION_SCAN_START, UtcOffsetSpan, UtcOffsetSpans,
+        date_trunc_coarse, date_trunc_coarse_with_spans, general_date_trunc,
         general_date_trunc_array_fine_granularity, parse_granularity,
     };
 
     use arrow::array::cast::as_primitive_array;
+    use arrow::array::timezone::Tz;
     use arrow::array::types::{
         ArrowTimestampType, TimestampMicrosecondType, TimestampMillisecondType,
         TimestampNanosecondType, TimestampSecondType,
@@ -1383,6 +1560,201 @@ mod tests {
     use datafusion_expr::interval_arithmetic::Interval;
     use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
     use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
+
+    use chrono::{DateTime, Offset, TimeZone};
+
+    fn offset_at(tz: &Tz, seconds: i64) -> i32 {
+        let utc = DateTime::from_timestamp(seconds, 0).unwrap().naive_utc();
+        tz.offset_from_utc_datetime(&utc).fix().local_minus_utc()
+    }
+
+    #[test]
+    fn utc_offset_spans_find_transitions() {
+        let tz: Tz = "America/New_York".parse().unwrap();
+        let spans = UtcOffsetSpans::new(&tz).unwrap();
+        // 2024-03-10T07:00:00Z and 2024-11-03T06:00:00Z
+        for (transition, before, after) in [
+            (1_710_054_000, -5 * 3600, -4 * 3600),
+            (1_730_613_600, -4 * 3600, -5 * 3600),
+        ] {
+            assert_eq!(spans.span(transition - 1).offset, before);
+            assert_eq!(spans.span(transition - 1).end, transition);
+            assert_eq!(spans.span(transition).start, transition);
+            assert_eq!(spans.span(transition).offset, after);
+        }
+        for tz in ["UTC", "+05:30"] {
+            let spans = UtcOffsetSpans::new(&tz.parse().unwrap()).unwrap();
+            assert!(spans.transitions.is_empty(), "{tz}");
+            assert_eq!(
+                spans.span(0),
+                UtcOffsetSpan {
+                    start: i64::MIN,
+                    end: i64::MAX,
+                    offset: if tz == "UTC" { 0 } else { 19_800 },
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn timezone_offsets_are_constant_outside_transition_scan_window() {
+        const HALF_YEAR: i64 = 183 * SECONDS_PER_DAY;
+        for zone in chrono_tz::TZ_VARIANTS {
+            let tz: Tz = zone.name().parse().unwrap();
+            for step in 1..=2_000 {
+                assert_eq!(
+                    offset_at(&tz, TRANSITION_SCAN_START - step * HALF_YEAR),
+                    offset_at(&tz, TRANSITION_SCAN_START),
+                    "{}",
+                    zone.name()
+                );
+                assert_eq!(
+                    offset_at(&tz, TRANSITION_SCAN_END + step * HALF_YEAR),
+                    offset_at(&tz, TRANSITION_SCAN_END),
+                    "{}",
+                    zone.name()
+                );
+            }
+        }
+    }
+
+    /// The arithmetic kernel agrees with the chrono path around every transition,
+    /// for input in ascending and descending order. The zones cover transitions at
+    /// and near midnight, a skipped day, sub-hour and sub-minute offsets and
+    /// closely spaced transitions; scanning every zone takes too long unoptimized.
+    #[test]
+    fn date_trunc_with_spans_matches_chrono_path() {
+        fn check<T: ArrowTimestampType>(
+            zone: &str,
+            tz: Tz,
+            spans: &UtcOffsetSpans,
+            values: &[i64],
+        ) {
+            for granularity in [
+                DatePart::Hour,
+                DatePart::Day,
+                DatePart::Week,
+                DatePart::Month,
+                DatePart::Quarter,
+                DatePart::Year,
+            ] {
+                let expected = values
+                    .iter()
+                    .map(|&value| {
+                        general_date_trunc(T::UNIT, value, Some(tz), granularity).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                for descending in [false, true] {
+                    let mut values = values.to_vec();
+                    let mut expected = expected.clone();
+                    if descending {
+                        values.reverse();
+                        expected.reverse();
+                    }
+                    let array = PrimitiveArray::<T>::from_iter_values(values.clone());
+                    let actual =
+                        date_trunc_coarse_with_spans(&array, granularity, tz, spans)
+                            .unwrap();
+                    if let Some(i) =
+                        (0..values.len()).find(|&i| actual.value(i) != expected[i])
+                    {
+                        panic!(
+                            "{zone} {granularity} {:?} descending={descending}: {} truncated to {} instead of {}",
+                            T::UNIT,
+                            values[i],
+                            actual.value(i),
+                            expected[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        for zone in [
+            "UTC",
+            "+05:30",
+            "-09:30",
+            "+14:00",
+            "Africa/Cairo",
+            "Africa/Casablanca",
+            "America/Asuncion",
+            "America/Caracas",
+            "America/Goose_Bay",
+            "America/Havana",
+            "America/New_York",
+            "America/Santiago",
+            "America/Sao_Paulo",
+            "America/St_Johns",
+            "Antarctica/Troll",
+            "Asia/Gaza",
+            "Asia/Kathmandu",
+            "Asia/Pyongyang",
+            "Asia/Tehran",
+            "Australia/Lord_Howe",
+            "Europe/Dublin",
+            "Europe/London",
+            "Europe/Moscow",
+            "Pacific/Apia",
+            "Pacific/Chatham",
+            "Pacific/Kiritimati",
+        ] {
+            let tz: Tz = zone.parse().unwrap();
+            let spans = UtcOffsetSpans::new(&tz).unwrap();
+            let mut seconds = spans
+                .transitions
+                .iter()
+                .flat_map(|&transition| {
+                    [-SECONDS_PER_DAY, -3600, -1, 0, 1, 3600, SECONDS_PER_DAY]
+                        .map(|delta| transition + delta)
+                })
+                .chain([-1, 0, 1_700_000_000])
+                .collect::<Vec<_>>();
+            seconds.sort_unstable();
+            seconds.dedup();
+            check::<TimestampSecondType>(zone, tz, &spans, &seconds);
+            let nanos = seconds
+                .iter()
+                .map(|&seconds| seconds * NANOS_PER_SECOND + 123_456_789)
+                .collect::<Vec<_>>();
+            check::<TimestampNanosecondType>(zone, tz, &spans, &nanos);
+        }
+    }
+
+    #[test]
+    fn date_trunc_with_spans_reports_out_of_range_like_chrono_path() {
+        let tz: Tz = "America/New_York".parse().unwrap();
+        let spans = UtcOffsetSpans::new(&tz).unwrap();
+        for granularity in [DatePart::Hour, DatePart::Day, DatePart::Year] {
+            // Beyond the nanosecond range, and truncated below it.
+            for value in [i64::MAX / 2, i64::MIN / 1_000_000_000] {
+                let array = PrimitiveArray::<TimestampSecondType>::from(vec![value]);
+                assert_eq!(
+                    date_trunc_coarse_with_spans(&array, granularity, tz, &spans)
+                        .unwrap_err()
+                        .strip_backtrace(),
+                    general_date_trunc(TimeUnit::Second, value, Some(tz), granularity)
+                        .unwrap_err()
+                        .strip_backtrace(),
+                );
+            }
+            let array = PrimitiveArray::<TimestampNanosecondType>::from(vec![
+                Some(i64::MIN + 1),
+                None,
+            ]);
+            assert_eq!(
+                date_trunc_coarse_with_spans(&array, granularity, tz, &spans)
+                    .map_err(|e| e.strip_backtrace()),
+                general_date_trunc(
+                    TimeUnit::Nanosecond,
+                    i64::MIN + 1,
+                    Some(tz),
+                    granularity
+                )
+                .map(|_| array.clone())
+                .map_err(|e| e.strip_backtrace()),
+            );
+        }
+    }
 
     #[test]
     fn output_ordering_respects_timestamp_timezone() {
