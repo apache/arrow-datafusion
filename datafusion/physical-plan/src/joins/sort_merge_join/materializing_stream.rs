@@ -22,7 +22,9 @@ use crate::joins::sort_merge_join::filter::{
     get_filter_columns, needs_deferred_filtering,
 };
 use crate::joins::sort_merge_join::metrics::SortMergeJoinMetrics;
-use crate::joins::utils::{JoinFilter, JoinKeyComparator};
+use crate::joins::utils::{
+    ColumnIndex, JoinFilter, JoinKeyComparator, boolean_mask_from_filter,
+};
 use crate::metrics::Time;
 use crate::spill::spill_manager::SpillManager;
 use crate::stream::{EmptyRecordBatchStream, ObservedStream, RecordBatchStreamAdapter};
@@ -30,15 +32,16 @@ use crate::{PhysicalExpr, SendableRecordBatchStream};
 
 use arrow::array::{types::UInt64Type, *};
 use arrow::compute::{
-    self, BatchCoalescer, SortOptions, concat_batches, filter_record_batch, interleave,
-    take_arrays,
+    self, BatchCoalescer, FilterBuilder, FilterPredicate, SortOptions, concat_batches,
+    filter_record_batch, interleave,
 };
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatchOptions;
-use datafusion_common::cast::as_uint64_array;
+use datafusion_common::cast::{as_boolean_array, as_uint64_array};
 use datafusion_common::instant::Instant;
 use datafusion_common::{
-    DataFusionError, JoinSide, JoinType, NullEquality, Result, exec_err, internal_err,
+    DataFusionError, JoinSide, JoinType, NullEquality, Result, exec_err,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_execution::runtime_env::RuntimeEnv;
@@ -46,6 +49,98 @@ use datafusion_execution::{SpillFile, TryEmitter, async_try_stream};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 
 use futures::StreamExt;
+
+/// The matched pairs of one [`StreamedJoinedChunk`], with the indices finished
+/// into arrays.
+struct MatchedChunk {
+    /// Index of the batch in `buffered_data` that the buffered rows come from
+    buffered_batch_idx: usize,
+    /// The streamed row of each pair
+    streamed_indices: UInt64Array,
+    /// The buffered row of each pair
+    buffered_indices: UInt64Array,
+}
+
+impl MatchedChunk {
+    fn len(&self) -> usize {
+        self.streamed_indices.len()
+    }
+}
+
+/// Where the buffered rows of a freeze's pairs are (see
+/// [`MaterializingSortMergeJoinStream::buffered_rows`]).
+enum BufferedRows<'a> {
+    /// The rows of one buffered batch at these indices
+    Batch(&'a RecordBatch, UInt64Array),
+    /// Rows of several buffered batches, each a `(source, row)` pair for
+    /// `interleave`. When `nulls` is set, source 0 is a null row and the batches
+    /// follow it.
+    Interleaved {
+        batches: Vec<&'a RecordBatch>,
+        nulls: bool,
+        indices: Vec<(usize, usize)>,
+    },
+}
+
+impl BufferedRows<'_> {
+    /// The `columns` of the rows.
+    fn columns(&self, columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        let (batches, nulls, indices) = match self {
+            Self::Batch(batch, indices) => {
+                return materialize_columns(batch, indices, columns);
+            }
+            Self::Interleaved {
+                batches,
+                nulls,
+                indices,
+            } => (batches, *nulls, indices),
+        };
+        // One single-row null array per selected column, built up front so the
+        // per-column `source_arrays` can borrow them.
+        let null_arrays = if nulls {
+            create_unmatched_columns(&batches[0].schema(), columns, 1)
+        } else {
+            vec![]
+        };
+        let mut source_arrays: Vec<&dyn Array> =
+            Vec::with_capacity(batches.len() + usize::from(nulls));
+        let mut arrays = Vec::with_capacity(columns.len());
+        for (position, &column) in columns.iter().enumerate() {
+            source_arrays.clear();
+            source_arrays.extend(null_arrays.get(position).map(|a| a.as_ref()));
+            source_arrays.extend(batches.iter().map(|b| b.column(column).as_ref()));
+            arrays.push(interleave(&source_arrays, indices)?);
+        }
+        Ok(arrays)
+    }
+
+    /// The rows at which `passed` is set. `predicate` is built from `passed`.
+    fn filter(self, predicate: &FilterPredicate, passed: &BooleanArray) -> Result<Self> {
+        Ok(match self {
+            Self::Batch(batch, indices) => Self::Batch(
+                batch,
+                as_uint64_array(&predicate.filter(&indices)?)?.clone(),
+            ),
+            Self::Interleaved {
+                batches,
+                nulls,
+                indices,
+            } if predicate.count() < indices.len() => {
+                // Copy runs of passing pairs, which is cheap when most pass.
+                let mut kept = Vec::with_capacity(predicate.count());
+                for (start, end) in passed.values().set_slices() {
+                    kept.extend_from_slice(&indices[start..end]);
+                }
+                Self::Interleaved {
+                    batches,
+                    nulls,
+                    indices: kept,
+                }
+            }
+            all_passed => all_passed,
+        })
+    }
+}
 
 /// Represents a chunk of joined data from streamed and buffered side
 pub(super) struct StreamedJoinedChunk {
@@ -274,6 +369,16 @@ pub(super) struct BufferedBatch {
 }
 
 impl BufferedBatch {
+    /// The batch, which must be in memory to read its rows
+    fn in_memory(&self) -> Result<&RecordBatch> {
+        match &self.batch {
+            BufferedBatchState::InMemory(batch) => Ok(batch),
+            BufferedBatchState::Spilled(_) => internal_err!(
+                "Buffered batch should have been unspilled before fetching columns"
+            ),
+        }
+    }
+
     fn try_new(
         batch: RecordBatch,
         range: Range<usize>,
@@ -349,7 +454,7 @@ pub(super) struct MaterializingSortMergeJoinStream {
     pub null_equality: NullEquality,
     /// Sort options of join columns used to sort streamed and buffered data stream
     pub sort_options: Vec<SortOptions>,
-    /// optional join filter
+    /// optional join filter, whose column indices address `*_gathered_columns`
     pub filter: Option<JoinFilter>,
     /// How the join is performed
     pub join_type: JoinType,
@@ -360,6 +465,33 @@ pub(super) struct MaterializingSortMergeJoinStream {
     /// since NULL-padded rows reach filter evaluation. `None` unless
     /// `deferred_filtering`.
     pub filter_schema: Option<SchemaRef>,
+    /// The streamed and buffered columns that the join emits, sorted. `schema`
+    /// holds them in the join schema's order.
+    pub streamed_columns: Vec<usize>,
+    pub buffered_columns: Vec<usize>,
+    /// The columns that a freeze materializing whole batches gathers: the
+    /// emitted ones, then the others that the filter reads. `filter` addresses
+    /// them.
+    pub streamed_gathered_columns: Vec<usize>,
+    pub buffered_gathered_columns: Vec<usize>,
+    /// The streamed and buffered columns that the join filter reads, each in the
+    /// filter's order. Empty unless this is an Inner join with a filter (see
+    /// [`Self::freeze_inner_filtered`]).
+    pub streamed_filter_columns: Vec<usize>,
+    pub buffered_filter_columns: Vec<usize>,
+    /// Whether this Inner join filters the pairs of a freeze before it
+    /// materializes them (see [`Self::freeze_inner_filtered`]).
+    ///
+    /// Filtering first gathers the filter's columns for every pair, filters them
+    /// and the pairs' index arrays, and gathers the `u` emitted columns that the
+    /// filter does not read for the share `p` of pairs that pass. The other way
+    /// gathers all of these columns for every pair and copies the share `p` of
+    /// the emitted ones. Counting a gathered value as 1 and a copied one as 1/2,
+    /// filtering first is cheaper while `u·(2 - p) > 2`, which holds for every
+    /// `p < 1` once `u >= 2`. When every pair passes, both ways gather the same
+    /// columns, so `p` drops out and the join filters first when `u >= 2`. The
+    /// model counts columns rather than bytes.
+    pub filter_first: bool,
     /// Target output batch size
     pub batch_size: usize,
 
@@ -591,6 +723,8 @@ impl MaterializingSortMergeJoinStream {
     #[expect(clippy::too_many_arguments)]
     pub fn try_new(
         schema: SchemaRef,
+        streamed_columns: Vec<usize>,
+        buffered_columns: Vec<usize>,
         sort_options: Vec<SortOptions>,
         null_equality: NullEquality,
         streamed: SendableRecordBatchStream,
@@ -622,6 +756,54 @@ impl MaterializingSortMergeJoinStream {
             JoinSide::Right
         };
         let deferred_filtering = needs_deferred_filtering(filter.as_ref(), join_type);
+        let filter_columns = |side| match &filter {
+            Some(f) if join_type == JoinType::Inner => f
+                .column_indices()
+                .iter()
+                .filter(|c| c.side == side)
+                .map(|c| c.index)
+                .collect(),
+            _ => vec![],
+        };
+        let streamed_filter_columns = filter_columns(JoinSide::Left);
+        let buffered_filter_columns = filter_columns(JoinSide::Right);
+        let mut streamed_gathered_columns = streamed_columns.clone();
+        let mut buffered_gathered_columns = buffered_columns.clone();
+        let filter = filter.map(|f| {
+            let column_indices = f
+                .column_indices()
+                .iter()
+                .map(|c| {
+                    let gathered = if c.side == buffered_side {
+                        &mut buffered_gathered_columns
+                    } else {
+                        &mut streamed_gathered_columns
+                    };
+                    let index = gathered.iter().position(|&g| g == c.index);
+                    let index = index.unwrap_or_else(|| {
+                        gathered.push(c.index);
+                        gathered.len() - 1
+                    });
+                    ColumnIndex {
+                        index,
+                        side: c.side,
+                    }
+                })
+                .collect();
+            JoinFilter::new(
+                Arc::clone(f.expression()),
+                column_indices,
+                Arc::clone(f.schema()),
+            )
+        });
+        let unread = |emitted: &[usize], read: &[usize]| {
+            emitted.iter().filter(|c| !read.contains(c)).count()
+        };
+        let filter_first = join_type == JoinType::Inner
+            && filter.is_some()
+            && unread(&streamed_columns, &streamed_filter_columns)
+                + unread(&buffered_columns, &buffered_filter_columns)
+                >= 2;
         let filter_schema = if deferred_filtering && let Some(f) = &filter {
             let mut fields = Vec::with_capacity(f.schema().fields().len());
             for (column_index, field) in
@@ -657,6 +839,13 @@ impl MaterializingSortMergeJoinStream {
             on_buffered,
             deferred_filtering,
             filter_schema,
+            streamed_columns,
+            buffered_columns,
+            streamed_gathered_columns,
+            buffered_gathered_columns,
+            streamed_filter_columns,
+            buffered_filter_columns,
+            filter_first,
             filter,
             joined_record_batches: JoinedRecordBatches {
                 joined_batches: new_output_coalescer(Arc::clone(&schema), batch_size),
@@ -1518,8 +1707,10 @@ impl MaterializingSortMergeJoinStream {
             if let Some(record_batch) = produce_buffered_null_batch(
                 &self.schema,
                 &self.streamed_schema,
+                &self.streamed_columns,
                 &buffered_indices,
                 buffered_batch,
+                &self.buffered_columns,
             )? {
                 self.joined_record_batches
                     .push_batch_with_null_metadata(record_batch, self.join_type);
@@ -1554,8 +1745,10 @@ impl MaterializingSortMergeJoinStream {
         if let Some(record_batch) = produce_buffered_null_batch(
             &self.schema,
             &self.streamed_schema,
+            &self.streamed_columns,
             &buffered_indices,
             buffered_batch,
+            &self.buffered_columns,
         )? {
             self.joined_record_batches
                 .push_batch_with_null_metadata(record_batch, self.join_type);
@@ -1574,7 +1767,7 @@ impl MaterializingSortMergeJoinStream {
     // Matched chunks are collected and processed together in
     // freeze_streamed_matched() to amortize filter evaluation overhead.
     fn freeze_streamed(&mut self) -> Result<()> {
-        let mut matched_chunks: Vec<(usize, UInt64Array, UInt64Array)> =
+        let mut matched_chunks: Vec<MatchedChunk> =
             Vec::with_capacity(self.streamed_batch.output_indices.len());
         let mut total_matched_rows: usize = 0;
 
@@ -1590,17 +1783,23 @@ impl MaterializingSortMergeJoinStream {
             )?;
 
             if chunk.buffered_batch_idx.is_none() {
-                let left_columns =
-                    materialize_left_columns(&self.streamed_batch.batch, &left_indices)?;
-                let right_columns =
-                    create_unmatched_columns(&self.buffered_schema, left_indices.len());
+                let left_columns = materialize_columns(
+                    &self.streamed_batch.batch,
+                    &left_indices,
+                    &self.streamed_columns,
+                )?;
+                let right_columns = create_unmatched_columns(
+                    &self.buffered_schema,
+                    &self.buffered_columns,
+                    left_indices.len(),
+                );
 
                 let columns = if self.join_type != JoinType::Right {
                     [left_columns, right_columns].concat()
                 } else {
                     [right_columns, left_columns].concat()
                 };
-                let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
+                let batch = new_batch(&self.schema, columns, left_indices.len())?;
 
                 // Null-joined rows (no buffered match) need no filter correction,
                 // but must flow through the same pipeline as matched rows to
@@ -1617,11 +1816,11 @@ impl MaterializingSortMergeJoinStream {
             }
 
             total_matched_rows += left_indices.len();
-            matched_chunks.push((
-                chunk.buffered_batch_idx.unwrap(),
-                left_indices,
-                right_indices,
-            ));
+            matched_chunks.push(MatchedChunk {
+                buffered_batch_idx: chunk.buffered_batch_idx.unwrap(),
+                streamed_indices: left_indices,
+                buffered_indices: right_indices,
+            });
         }
 
         if !matched_chunks.is_empty() {
@@ -1639,7 +1838,7 @@ impl MaterializingSortMergeJoinStream {
     /// cost when keys are near-unique (1 row per chunk).
     fn freeze_streamed_matched(
         &mut self,
-        matched_chunks: &[(usize, UInt64Array, UInt64Array)],
+        matched_chunks: &[MatchedChunk],
         total_matched_rows: usize,
     ) -> Result<()> {
         debug_assert!(
@@ -1647,34 +1846,41 @@ impl MaterializingSortMergeJoinStream {
             "caller guards this with an is_empty check before calling"
         );
         debug_assert!(
-            matched_chunks.iter().all(|(idx, left, right)| {
-                left.len() == right.len() && *idx < self.buffered_data.batches.len()
+            matched_chunks.iter().all(|chunk| {
+                chunk.streamed_indices.len() == chunk.buffered_indices.len()
+                    && chunk.buffered_batch_idx < self.buffered_data.batches.len()
             }),
             "left/right indices are built in pairs from the same streamed×buffered cross, \
              and batch_idx comes from iterating buffered_data.batches"
         );
         debug_assert_eq!(
-            matched_chunks
-                .iter()
-                .map(|(_, l, _)| l.len())
-                .sum::<usize>(),
+            matched_chunks.iter().map(MatchedChunk::len).sum::<usize>(),
             total_matched_rows,
             "total_matched_rows is accumulated from the same chunks in freeze_streamed"
         );
 
-        let combined_left_indices = if matched_chunks.len() == 1 {
-            matched_chunks[0].1.clone()
+        let combined_left_indices =
+            concat_indices(matched_chunks.iter().map(|c| &c.streamed_indices))?;
+        if self.freeze_inner_filtered(
+            matched_chunks,
+            total_matched_rows,
+            &combined_left_indices,
+        )? {
+            return Ok(());
+        }
+
+        let mut left_columns = materialize_columns(
+            &self.streamed_batch.batch,
+            &combined_left_indices,
+            &self.streamed_gathered_columns,
+        )?;
+
+        let mut right_columns = if self.buffered_gathered_columns.is_empty() {
+            vec![]
         } else {
-            let refs: Vec<&dyn Array> =
-                matched_chunks.iter().map(|c| &c.1 as &dyn Array).collect();
-            as_uint64_array(&compute::concat(&refs)?)?.clone()
+            self.buffered_rows(matched_chunks, total_matched_rows)?
+                .columns(&self.buffered_gathered_columns)?
         };
-
-        let left_columns =
-            materialize_left_columns(&self.streamed_batch.batch, &combined_left_indices)?;
-
-        let right_columns =
-            self.materialize_right_columns(matched_chunks, total_matched_rows)?;
 
         // `get_filter_columns` takes arrays in join-side order. `left_columns`
         // / `right_columns` here are streamed / buffered, and for a Right join
@@ -1684,38 +1890,22 @@ impl MaterializingSortMergeJoinStream {
         } else {
             get_filter_columns(self.filter.as_ref(), &left_columns, &right_columns)?
         };
+        left_columns.truncate(self.streamed_columns.len());
+        right_columns.truncate(self.buffered_columns.len());
 
         let columns = if self.join_type != JoinType::Right {
             [left_columns, right_columns].concat()
         } else {
             [right_columns, left_columns].concat()
         };
-        let output_batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
+        let output_batch = new_batch(&self.schema, columns, total_matched_rows)?;
 
         // A filter that reads no columns (e.g. a bound parameter or a volatile
         // function) still has to be evaluated, so key on the filter itself.
         if let Some(f) = &self.filter {
             let schema = self.filter_schema.as_ref().unwrap_or_else(|| f.schema());
-            let filter_batch = RecordBatch::try_new_with_options(
-                Arc::clone(schema),
-                filter_columns,
-                &RecordBatchOptions::new().with_row_count(Some(total_matched_rows)),
-            )?;
-            let filter_result = f
-                .expression()
-                .evaluate(&filter_batch)?
-                .into_array(filter_batch.num_rows())?;
-
-            let filter_result_mask =
-                datafusion_common::cast::as_boolean_array(&filter_result)?;
-
-            // Convert NULL filter results to false — NULL means "not satisfied"
-            // per SQL semantics, same as Left/Right outer joins.
-            let mask = if filter_result_mask.null_count() > 0 {
-                compute::prep_null_mask_filter(filter_result_mask)
-            } else {
-                filter_result_mask.clone()
-            };
+            let mask =
+                evaluate_join_filter(f, schema, filter_columns, total_matched_rows)?;
 
             if self.deferred_filtering {
                 self.joined_record_batches.push_batch_with_filter_metadata(
@@ -1735,9 +1925,11 @@ impl MaterializingSortMergeJoinStream {
             // so full join can emit them as null-joined later.
             if self.join_type == JoinType::Full {
                 let mut offset = 0usize;
-                for (batch_idx, _left, right) in matched_chunks {
+                for chunk in matched_chunks {
+                    let right = &chunk.buffered_indices;
                     let chunk_len = right.len();
-                    let buffered_batch = &mut self.buffered_data.batches[*batch_idx];
+                    let buffered_batch =
+                        &mut self.buffered_data.batches[chunk.buffered_batch_idx];
 
                     for i in 0..chunk_len {
                         if right.is_null(i) {
@@ -1771,34 +1963,112 @@ impl MaterializingSortMergeJoinStream {
         Ok(())
     }
 
-    /// Materializes right-side columns across all matched chunks.
+    /// Freezes the matched pairs of an Inner join with a filter, and returns
+    /// whether it did. The filter runs on just the columns it reads, and only the
+    /// pairs that pass are materialized, which saves most of the freeze when the
+    /// filter rejects most pairs of a many-to-many join. Outer joins keep a
+    /// rejected pair for the deferred pipeline, which may null-join its row. Only
+    /// an Inner join filters here, so its streamed side is the left input.
     ///
-    /// When chunks reference a single buffered batch, indices are concatenated
-    /// for a single fetch. When multiple batches are involved, `interleave`
-    /// gathers columns across sources. A null-row sentinel at source index 0
-    /// handles null right indices (unmatched streamed rows).
-    fn materialize_right_columns(
-        &self,
-        matched_chunks: &[(usize, UInt64Array, UInt64Array)],
+    /// Returns false, leaving the caller to materialize the batch whole and filter
+    /// it, when the join does not filter first (see [`Self::filter_first`]), or
+    /// when both sides' indices span ranges, as in a 1:1 join, so that the columns
+    /// materialize as slices.
+    fn freeze_inner_filtered(
+        &mut self,
+        matched_chunks: &[MatchedChunk],
         total_matched_rows: usize,
-    ) -> Result<Vec<ArrayRef>> {
-        let first_batch_idx = matched_chunks[0].0;
-        let single_source = matched_chunks.iter().all(|c| c.0 == first_batch_idx);
+        streamed_indices: &UInt64Array,
+    ) -> Result<bool> {
+        let (true, Some(filter)) = (self.filter_first, &self.filter) else {
+            return Ok(false);
+        };
+        let buffered_rows = self.buffered_rows(matched_chunks, total_matched_rows)?;
+        if let BufferedRows::Batch(_, buffered_indices) = &buffered_rows
+            && spans_range(streamed_indices)
+            && spans_range(buffered_indices)
+        {
+            return Ok(false);
+        }
+
+        let streamed_filter_arrays = materialize_columns(
+            &self.streamed_batch.batch,
+            streamed_indices,
+            &self.streamed_filter_columns,
+        )?;
+        let buffered_filter_arrays =
+            buffered_rows.columns(&self.buffered_filter_columns)?;
+        let mut streamed_arrays = streamed_filter_arrays.iter().cloned();
+        let mut buffered_arrays = buffered_filter_arrays.iter().cloned();
+        let columns = filter
+            .column_indices()
+            .iter()
+            .map(|column_index| match column_index.side {
+                JoinSide::Left => streamed_arrays.next().ok_or_else(|| {
+                    internal_datafusion_err!("missing streamed filter column")
+                }),
+                JoinSide::Right => buffered_arrays.next().ok_or_else(|| {
+                    internal_datafusion_err!("missing buffered filter column")
+                }),
+                JoinSide::None => internal_err!("Unexpected JoinSide::None in filter"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let passed =
+            evaluate_join_filter(filter, filter.schema(), columns, total_matched_rows)?;
+        let kept_rows = passed.true_count();
+        if kept_rows == 0 {
+            return Ok(true);
+        }
+
+        // Filter the pairs once, and gather the columns that the filter did not
+        // read for the pairs that passed.
+        let predicate = FilterBuilder::new(&passed).optimize().build();
+        let streamed_columns = output_columns(
+            &self.streamed_columns,
+            &self.streamed_filter_columns,
+            &streamed_filter_arrays,
+            &predicate,
+            |others| {
+                let kept = as_uint64_array(&predicate.filter(streamed_indices)?)?.clone();
+                materialize_columns(&self.streamed_batch.batch, &kept, others)
+            },
+        )?;
+        let buffered_columns = output_columns(
+            &self.buffered_columns,
+            &self.buffered_filter_columns,
+            &buffered_filter_arrays,
+            &predicate,
+            |others| buffered_rows.filter(&predicate, &passed)?.columns(others),
+        )?;
+        let output_batch = new_batch(
+            &self.schema,
+            [streamed_columns, buffered_columns].concat(),
+            kept_rows,
+        )?;
+        self.joined_record_batches
+            .push_batch_without_metadata(output_batch);
+        Ok(true)
+    }
+
+    /// Where the buffered rows of all matched chunks are: one buffered batch with
+    /// the chunks' indices concatenated, or several batches with a source and a
+    /// row for `interleave` per pair. A null-row sentinel at source index 0
+    /// handles null right indices (unmatched streamed rows).
+    fn buffered_rows(
+        &self,
+        matched_chunks: &[MatchedChunk],
+        total_matched_rows: usize,
+    ) -> Result<BufferedRows<'_>> {
+        let first_batch_idx = matched_chunks[0].buffered_batch_idx;
+        let single_source = matched_chunks
+            .iter()
+            .all(|c| c.buffered_batch_idx == first_batch_idx);
 
         if single_source {
-            let combined_right_indices = if matched_chunks.len() == 1 {
-                matched_chunks[0].2.clone()
-            } else {
-                let refs: Vec<&dyn Array> =
-                    matched_chunks.iter().map(|c| &c.2 as &dyn Array).collect();
-                as_uint64_array(&compute::concat(&refs)?)?.clone()
-            };
-
-            return fetch_right_columns_by_idxs(
-                &self.buffered_data,
-                first_batch_idx,
-                &combined_right_indices,
-            );
+            return Ok(BufferedRows::Batch(
+                self.buffered_data.batches[first_batch_idx].in_memory()?,
+                concat_indices(matched_chunks.iter().map(|c| &c.buffered_indices))?,
+            ));
         }
 
         // Multiple source batches: map each buffered_batch_idx to a
@@ -1810,7 +2080,7 @@ impl MaterializingSortMergeJoinStream {
         // common all-matched case.
         let needs_null_sentinel = matched_chunks
             .iter()
-            .any(|(_, _, right)| right.null_count() > 0);
+            .any(|c| c.buffered_indices.null_count() > 0);
         let source_offset = usize::from(needs_null_sentinel);
 
         // Map each distinct `buffered_batch_idx` to a contiguous source
@@ -1867,8 +2137,8 @@ impl MaterializingSortMergeJoinStream {
         // touches rather than held across freezes.
         let (min_batch_idx, max_batch_idx) = matched_chunks
             .iter()
-            .fold((usize::MAX, 0usize), |(lo, hi), (batch_idx, _, _)| {
-                (lo.min(*batch_idx), hi.max(*batch_idx))
+            .fold((usize::MAX, 0usize), |(lo, hi), c| {
+                (lo.min(c.buffered_batch_idx), hi.max(c.buffered_batch_idx))
             });
         // Every key indexes the live buffered deque -- this is what keeps
         // the key space dense, and what makes `source_data` below safe.
@@ -1883,11 +2153,13 @@ impl MaterializingSortMergeJoinStream {
             Vec::with_capacity(matched_chunks.len().min(source_of_batch.len()));
         let mut interleave_indices: Vec<(usize, usize)> =
             Vec::with_capacity(total_matched_rows);
-        for (batch_idx, _, right) in matched_chunks {
+        for chunk in matched_chunks.iter() {
+            let batch_idx = chunk.buffered_batch_idx;
+            let right = &chunk.buffered_indices;
             let slot = &mut source_of_batch[batch_idx - min_batch_idx];
             if *slot == UNSEEN {
                 *slot = source_batches.len();
-                source_batches.push(*batch_idx);
+                source_batches.push(batch_idx);
             }
             let source = *slot + source_offset;
             if right.null_count() == 0 {
@@ -1906,43 +2178,16 @@ impl MaterializingSortMergeJoinStream {
             }
         }
 
-        let num_right_cols = self.buffered_schema.fields().len();
-
         // Read each source batch once (spilled batches require disk I/O).
-        let source_data: Vec<&RecordBatch> = source_batches
+        let source_data = source_batches
             .iter()
-            .map(|&idx| match &self.buffered_data.batches[idx].batch {
-                BufferedBatchState::InMemory(batch) => Ok(batch),
-                BufferedBatchState::Spilled(_) => internal_err!(
-                    "Buffered batch should have been unspilled before fetching columns"
-                ),
-            })
+            .map(|&idx| self.buffered_data.batches[idx].in_memory())
             .collect::<Result<_>>()?;
-
-        // One single-row null array per column, built up front so the
-        // per-column `source_arrays` can borrow them.
-        let null_arrays: Vec<ArrayRef> = if needs_null_sentinel {
-            self.buffered_schema
-                .fields()
-                .iter()
-                .map(|f| new_null_array(f.data_type(), 1))
-                .collect()
-        } else {
-            vec![]
-        };
-
-        let mut source_arrays: Vec<&dyn Array> =
-            Vec::with_capacity(source_data.len() + source_offset);
-        let mut right_columns = Vec::with_capacity(num_right_cols);
-        for col_idx in 0..num_right_cols {
-            source_arrays.clear();
-            source_arrays.extend(null_arrays.get(col_idx).map(|a| a.as_ref()));
-            source_arrays.extend(source_data.iter().map(|d| d.column(col_idx).as_ref()));
-
-            right_columns.push(interleave(&source_arrays, &interleave_indices)?);
-        }
-
-        Ok(right_columns)
+        Ok(BufferedRows::Interleaved {
+            batches: source_data,
+            nulls: needs_null_sentinel,
+            indices: interleave_indices,
+        })
     }
 
     fn filter_joined_batch(&mut self) -> Result<RecordBatch> {
@@ -2030,7 +2275,7 @@ impl MaterializingSortMergeJoinStream {
             corrected_mask,
             self.join_type,
             &self.schema,
-            &self.buffered_schema,
+            self.buffered_columns.len(),
         )?;
 
         self.joined_record_batches
@@ -2040,52 +2285,83 @@ impl MaterializingSortMergeJoinStream {
     }
 }
 
-/// Materialize left (streamed) columns using slice or take.
-fn materialize_left_columns(
+/// Materializes the `columns` of `batch` at `indices`, as slices when the
+/// indices form a range.
+fn materialize_columns(
     batch: &RecordBatch,
     indices: &UInt64Array,
+    columns: &[usize],
 ) -> Result<Vec<ArrayRef>> {
+    if columns.is_empty() {
+        return Ok(vec![]);
+    }
+    let arrays = columns.iter().map(|&c| batch.column(c));
     if let Some(range) = is_contiguous_range(indices) {
-        Ok(batch.slice(range.start, range.len()).columns().to_vec())
+        Ok(arrays.map(|a| a.slice(range.start, range.len())).collect())
     } else {
-        Ok(take_arrays(batch.columns(), indices, None)?)
+        arrays
+            .map(|a| Ok(compute::take(a.as_ref(), indices, None)?))
+            .collect()
     }
 }
 
-fn create_unmatched_columns(schema: &SchemaRef, size: usize) -> Vec<ArrayRef> {
-    schema
-        .fields()
+/// Null `columns` of `schema`, `size` rows long.
+fn create_unmatched_columns(
+    schema: &Schema,
+    columns: &[usize],
+    size: usize,
+) -> Vec<ArrayRef> {
+    columns
         .iter()
-        .map(|f| new_null_array(f.data_type(), size))
-        .collect::<Vec<_>>()
+        .map(|&c| new_null_array(schema.field(c).data_type(), size))
+        .collect()
+}
+
+/// A batch of `num_rows` rows, which may have no columns.
+fn new_batch(
+    schema: &SchemaRef,
+    columns: Vec<ArrayRef>,
+    num_rows: usize,
+) -> Result<RecordBatch> {
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )?)
 }
 
 fn produce_buffered_null_batch(
     schema: &SchemaRef,
     streamed_schema: &SchemaRef,
+    streamed_columns: &[usize],
     buffered_indices: &PrimitiveArray<UInt64Type>,
     buffered_batch: &BufferedBatch,
+    buffered_columns: &[usize],
 ) -> Result<Option<RecordBatch>> {
     if buffered_indices.is_empty() {
         return Ok(None);
     }
 
     // Take buffered (right) columns
-    let right_columns =
-        fetch_right_columns_from_batch_by_idxs(buffered_batch, buffered_indices)?;
+    let right_columns = materialize_columns(
+        buffered_batch.in_memory()?,
+        buffered_indices,
+        buffered_columns,
+    )?;
 
     // Create null streamed (left) columns
-    let mut left_columns = streamed_schema
-        .fields()
-        .iter()
-        .map(|f| new_null_array(f.data_type(), buffered_indices.len()))
-        .collect::<Vec<_>>();
+    let mut left_columns = create_unmatched_columns(
+        streamed_schema,
+        streamed_columns,
+        buffered_indices.len(),
+    );
 
     left_columns.extend(right_columns);
 
-    Ok(Some(RecordBatch::try_new(
-        Arc::clone(schema),
+    Ok(Some(new_batch(
+        schema,
         left_columns,
+        buffered_indices.len(),
     )?))
 }
 
@@ -2094,16 +2370,12 @@ fn produce_buffered_null_batch(
 /// This allows replacing an O(n) `take` with an O(1) `slice`.
 #[inline]
 fn is_contiguous_range(indices: &UInt64Array) -> Option<Range<usize>> {
-    if indices.is_empty() || indices.null_count() > 0 {
+    if !spans_range(indices) {
         return None;
     }
     let values = indices.values();
     let start = values[0];
     let len = values.len() as u64;
-    // Quick rejection: if last element doesn't match expected, not contiguous
-    if values[values.len() - 1] != start + len - 1 {
-        return None;
-    }
     // Verify every element is sequential (handles duplicates and gaps)
     for i in 1..values.len() {
         if values[i] != start + i as u64 {
@@ -2113,38 +2385,73 @@ fn is_contiguous_range(indices: &UInt64Array) -> Option<Range<usize>> {
     Some(start as usize..(start + len) as usize)
 }
 
-/// Get `buffered_indices` rows for `buffered_data[buffered_batch_idx]` by specific column indices
-#[inline(always)]
-fn fetch_right_columns_by_idxs(
-    buffered_data: &BufferedData,
-    buffered_batch_idx: usize,
-    buffered_indices: &UInt64Array,
-) -> Result<Vec<ArrayRef>> {
-    fetch_right_columns_from_batch_by_idxs(
-        &buffered_data.batches[buffered_batch_idx],
-        buffered_indices,
-    )
+/// Whether `indices` may form a range, judging by their ends only. A freeze uses
+/// it to choose its path, and the path checks the range before it slices.
+fn spans_range(indices: &UInt64Array) -> bool {
+    let values = indices.values();
+    !values.is_empty()
+        && indices.null_count() == 0
+        && values[values.len() - 1].checked_sub(values[0])
+            == Some(values.len() as u64 - 1)
 }
 
-#[inline(always)]
-fn fetch_right_columns_from_batch_by_idxs(
-    buffered_batch: &BufferedBatch,
-    buffered_indices: &UInt64Array,
+/// One side's emitted `columns` for the pairs that passed the filter. The
+/// filter's columns are already gathered for every pair in `filter_arrays`, so
+/// `predicate` filters them, and `gather` materializes the other columns.
+fn output_columns(
+    columns: &[usize],
+    filter_columns: &[usize],
+    filter_arrays: &[ArrayRef],
+    predicate: &FilterPredicate,
+    gather: impl FnOnce(&[usize]) -> Result<Vec<ArrayRef>>,
 ) -> Result<Vec<ArrayRef>> {
-    match &buffered_batch.batch {
-        BufferedBatchState::InMemory(batch) => {
-            if let Some(range) = is_contiguous_range(buffered_indices) {
-                Ok(batch.slice(range.start, range.len()).columns().to_vec())
-            } else {
-                Ok(take_arrays(batch.columns(), buffered_indices, None)?)
-            }
-        }
-        BufferedBatchState::Spilled(_) => {
-            internal_err!(
-                "Buffered batch should have been unspilled before fetching columns"
-            )
-        }
+    let others: Vec<usize> = columns
+        .iter()
+        .copied()
+        .filter(|c| !filter_columns.contains(c))
+        .collect();
+    let mut gathered = if others.is_empty() {
+        vec![]
+    } else {
+        gather(&others)?
     }
+    .into_iter();
+    columns
+        .iter()
+        .map(|&c| match filter_columns.iter().position(|&f| f == c) {
+            Some(i) => Ok(predicate.filter(filter_arrays[i].as_ref())?),
+            None => gathered
+                .next()
+                .ok_or_else(|| internal_datafusion_err!("missing output column")),
+        })
+        .collect()
+}
+
+/// Concatenates the index arrays of several chunks into one.
+fn concat_indices<'a>(
+    indices: impl Iterator<Item = &'a UInt64Array>,
+) -> Result<UInt64Array> {
+    let arrays: Vec<&dyn Array> = indices.map(|a| a as &dyn Array).collect();
+    match arrays.as_slice() {
+        [single] => Ok(as_uint64_array(*single)?.clone()),
+        _ => Ok(as_uint64_array(&compute::concat(&arrays)?)?.clone()),
+    }
+}
+
+/// Evaluates `filter` over `num_rows` pairs whose `columns` follow the filter's
+/// intermediate `schema`, and returns which pairs pass. A NULL result does not
+/// pass, as in SQL.
+fn evaluate_join_filter(
+    filter: &JoinFilter,
+    schema: &SchemaRef,
+    columns: Vec<ArrayRef>,
+    num_rows: usize,
+) -> Result<BooleanArray> {
+    // A filter that reads no columns (e.g. a bound parameter or a volatile
+    // function) still has to be evaluated, so the batch carries its row count.
+    let batch = new_batch(schema, columns, num_rows)?;
+    let result = filter.expression().evaluate(&batch)?.into_array(num_rows)?;
+    Ok(boolean_mask_from_filter(as_boolean_array(&result)?))
 }
 
 /// Buffered data contains all buffered batches with one unique join key

@@ -5676,7 +5676,7 @@ fn test_no_functions_registered() {
 
     assert_contains!(
         err.unwrap_err().to_string(),
-        "Internal error: No functions registered with this context."
+        "Error during planning: No functions registered with this context."
     );
 }
 
