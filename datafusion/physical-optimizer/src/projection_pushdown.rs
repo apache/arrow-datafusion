@@ -77,11 +77,11 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
             .map(|t| t.data)?;
 
         // Push what can already descend, then split the projections that are
-        // stuck above a `RepartitionExec`. The split needs no cleanup pass of
-        // its own: the outer projection it leaves either keeps every expression
-        // a plain column, and is then no narrower than the widened child, or it
-        // narrows and holds a computed one. `RepartitionExec` declines both, it
-        // is not removable because it renames, and nothing else moved.
+        // stuck above a `RepartitionExec`. This needs no cleanup pass
+        // after it: a split that only prunes settles the subtree it changes. The
+        // outer projection that a split leaves either keeps every expression a
+        // plain column, and is then no narrower than the new child, or it narrows
+        // and holds a computed one. `RepartitionExec` declines both.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         // `OutputRequirementExec` declares the ordering that the query needs. Without
         // one at the root, the caller may rely on any ordering of the output.
@@ -573,14 +573,16 @@ fn relies_only_on_declared_ordering(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<NestedLoopJoinExec>()
 }
 
-/// Splits a `ProjectionExec` that mixes leaf expressions with ones that must
-/// stay in place, moving the leaves into a projection the source absorbs.
+/// Splits a `ProjectionExec` that a round robin `RepartitionExec` keeps away
+/// from its source. The lower part extracts the leaf expressions and prunes the
+/// columns that nothing above reads. The upper part keeps the computation.
 ///
 /// `benefits_from_input_partitioning` is true as soon as any expression is
 /// `KeepInPlace`, which both inserts a `RepartitionExec` below the projection
 /// and stops that projection descending past it, so a `MoveTowardsLeafNodes`
-/// expression sharing it never reaches the source. Splitting leaves the
-/// computation above the repartition, still parallelised.
+/// expression sharing it never reaches the source. The same projection can leave
+/// a column unread that only a predicate the source absorbed still needs.
+/// Splitting leaves the computation above the repartition, still parallelised.
 fn try_split_projection(
     plan: &Arc<dyn ExecutionPlan>,
     order_matters: bool,
@@ -599,19 +601,26 @@ fn try_split_projection(
     }
 
     let leaves = collect_leaf_exprs(projection.expr())?;
-    if leaves.is_empty() {
-        return Ok(None);
-    }
 
     let child = repartition.input();
     let passthrough_indices =
         choose_passthrough(plan, projection, child, &leaves, order_matters)?;
+    // The lower projection would extract nothing and prune nothing. The result
+    // would be the same plan with an identity projection added.
+    if leaves.is_empty() && passthrough_indices.len() == child.schema().fields().len() {
+        return Ok(None);
+    }
     let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
-    // Only commit the split if the child really absorbs the leaf projection.
-    // Otherwise this would just add a projection that helps nobody.
     let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
         return Ok(None);
+    };
+    let new_child = if leaves.is_empty() {
+        new_child
+            .transform_down(remove_unnecessary_projections)
+            .data()?
+    } else {
+        new_child
     };
 
     let split =
@@ -722,7 +731,7 @@ fn rebuild_split(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // The child gained the leaf columns, so the repartition's properties have to
+    // The child's columns changed, so the repartition's properties have to
     // be recomputed rather than carried over.
     let new_repartition = Arc::clone(projection.input()).replace_children(
         vec![new_child],
@@ -874,7 +883,7 @@ fn rewrite_outer_expr(
                 return Ok(Transformed::yes(Arc::new(remapped) as Arc<dyn PhysicalExpr>));
             }
         }
-        // The split widens the input, which moves the lambda parameters indexed
+        // The split changes the input width, which moves the lambda parameters indexed
         // after it; see `remap_filter_expr`.
         if let Some(variable) = node.downcast_ref::<LambdaVariable>()
             && old_input_len != new_input_len
@@ -903,6 +912,68 @@ mod test {
     use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
     use insta::assert_snapshot;
     use std::sync::Arc;
+
+    // Unit tests, because no SQL is known that plans these two shapes.
+    fn split_over(
+        child: impl FnOnce(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>,
+        partitioning: Partitioning,
+    ) -> Result<String> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let expr = binary(
+            Arc::new(Column::new("b", 1)),
+            Operator::Plus,
+            lit(1),
+            &schema,
+        )?;
+        let source = child(Arc::new(EmptyExec::new(schema).with_partitions(2)));
+        let repartition = Arc::new(RepartitionExec::try_new(source, partitioning)?);
+        let plan = Arc::new(ProjectionExec::try_new([(expr, "v".into())], repartition)?);
+        let plan = ProjectionPushdown::new().optimize(plan, &ConfigOptions::default())?;
+        Ok(displayable(plan.as_ref()).indent(false).to_string())
+    }
+
+    #[test]
+    fn split_prunes_below_coalesce() -> Result<()> {
+        let plan = split_over(
+            |input| Arc::new(CoalescePartitionsExec::new(input)),
+            Partitioning::RoundRobinBatch(4),
+        )?;
+        assert_snapshot!(plan, @r"
+        ProjectionExec: expr=[b@0 + 1 as v]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+            CoalescePartitionsExec
+              ProjectionExec: expr=[b@1 as b]
+                EmptyExec
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn split_does_not_cross_hash_repartition() -> Result<()> {
+        // The inner projection would absorb the pruning one.
+        let plan = split_over(
+            |input| {
+                let columns =
+                    [("b", 1, "a"), ("a", 0, "b")].map(|(name, index, alias)| {
+                        let expr: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(name, index));
+                        (expr, alias.to_string())
+                    });
+                Arc::new(ProjectionExec::try_new(columns, input).unwrap())
+            },
+            Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4),
+        )?;
+        assert_snapshot!(plan, @r"
+        ProjectionExec: expr=[b@1 + 1 as v]
+          RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=2
+            ProjectionExec: expr=[b@1 as a, a@0 as b]
+              EmptyExec
+        ");
+        Ok(())
+    }
 
     /// `PartialSortExec` relies on the order of its input, but does not declare it.
     #[test]
