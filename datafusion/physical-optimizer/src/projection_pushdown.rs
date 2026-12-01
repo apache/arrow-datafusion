@@ -21,6 +21,7 @@ use datafusion_common::{JoinSide, JoinType, Result, internal_datafusion_err};
 use datafusion_expr::ExpressionPlacement;
 use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::projection::ProjectionExpr;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
@@ -30,7 +31,8 @@ use datafusion_physical_plan::projection::{
 };
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    ReplaceChildrenOptions,
 };
 
 /// This rule inspects `ProjectionExec`'s in the given physical plan and tries to
@@ -536,12 +538,8 @@ fn try_split_leaf_projection(
         return Ok(None);
     }
 
-    // Pass through only the child columns the outer expressions still need. A
-    // column used *only* inside an extracted leaf must be dropped, otherwise the
-    // source keeps reading it: for `s['a'] + 1` that would read the whole struct
-    // alongside the extracted field, which is worse than not splitting at all.
     let child = repartition.input();
-    let passthrough_indices = collect_outer_columns(projection.expr(), &leaves)?;
+    let passthrough_indices = choose_passthrough(plan, projection, child, &leaves)?;
     let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
     // Only commit the split if the child really absorbs the leaf projection.
@@ -550,7 +548,58 @@ fn try_split_leaf_projection(
         return Ok(None);
     };
 
-    rebuild_split(projection, &leaves, &passthrough_indices, child, new_child).map(Some)
+    let split =
+        rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
+    // The columns were chosen before the lower projection moved, and the operator
+    // that absorbs it recomputes its own properties.
+    Ok(
+        (keeps_equivalences(plan, &split)? && keeps_orderings(plan, &split)?)
+            .then_some(split),
+    )
+}
+
+/// Returns the sorted indices of the `child` columns that a split passes through.
+fn choose_passthrough(
+    plan: &Arc<dyn ExecutionPlan>,
+    projection: &ProjectionExec,
+    child: &Arc<dyn ExecutionPlan>,
+    leaves: &[Arc<dyn PhysicalExpr>],
+) -> Result<Vec<usize>> {
+    // Pass through only the child columns the outer expressions still need. A
+    // column used *only* inside an extracted leaf must be dropped, otherwise the
+    // source keeps reading it: for `s['a'] + 1` that would read the whole struct
+    // alongside the extracted field, which is worse than not splitting at all.
+    let mut indices = collect_outer_columns(projection.expr(), leaves)?;
+    let properties = plan.equivalence_properties();
+    if properties.oeq_class().is_empty() && properties.eq_group().is_empty() {
+        return Ok(indices);
+    }
+    let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
+    let split = rebuild_split(projection, leaves, &indices, child, lower_projection)?;
+
+    // A property of the output can depend on a column that no expression reads.
+    // With `c = a + b`, input sorted by `c` sorts `a + b`, and a constant `c` makes
+    // `a + b` constant. An ancestor may rely on either, so also pass through the
+    // columns that the lost property can come from.
+    let child_properties = child.equivalence_properties();
+    let mut add_columns = |expr: &Arc<dyn PhysicalExpr>| {
+        indices.extend(collect_columns(expr).iter().map(|column| column.index()));
+    };
+    if !keeps_equivalences(plan, &split)? {
+        for class in child_properties.eq_group().iter() {
+            class.iter().for_each(&mut add_columns);
+        }
+    }
+    if !keeps_orderings(plan, &split)? {
+        for ordering in child_properties.oeq_class().iter() {
+            for sort_expr in ordering.iter() {
+                add_columns(&sort_expr.expr);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(indices)
 }
 
 /// Returns the lower part of a split, which outputs the `child` columns at
@@ -619,6 +668,57 @@ fn rebuild_split(
         new_repartition,
         projection.schema().as_ref(),
     )?))
+}
+
+/// Returns true if every constant and every equality that `old_plan` knows about
+/// its output also holds for `new_plan`.
+///
+/// Sorts and repartitions keep both, so an ancestor can rely on them even across
+/// an operator that destroys the ordering. Expressions that hold a leaf are not
+/// compared: `s['v'] + 1 AS v, s` equates `v` with `s['v'] + 1`, and no split that
+/// extracts `s['v']` can keep that.
+fn keeps_equivalences(
+    old_plan: &Arc<dyn ExecutionPlan>,
+    new_plan: &Arc<dyn ExecutionPlan>,
+) -> Result<bool> {
+    let old_group = old_plan.equivalence_properties().eq_group();
+    let new_group = new_plan.equivalence_properties().eq_group();
+    for class in old_group.iter() {
+        let mut first = None;
+        for expr in class.iter() {
+            let holds_leaf = expr.exists(|node| {
+                Ok(node.placement() == ExpressionPlacement::MoveTowardsLeafNodes)
+            })?;
+            if holds_leaf {
+                continue;
+            }
+            let first = first.get_or_insert(expr);
+            let constant = old_group.is_expr_constant(expr);
+            if !new_group.exprs_equal(first, expr)
+                || (constant.is_some() && new_group.is_expr_constant(expr) != constant)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Returns true if `new_plan` satisfies every output ordering of `old_plan`.
+///
+/// `RepartitionExec::preserve_order` is not enough to decide this, because a
+/// repartition of a single input partition keeps the order without it.
+fn keeps_orderings(
+    old_plan: &Arc<dyn ExecutionPlan>,
+    new_plan: &Arc<dyn ExecutionPlan>,
+) -> Result<bool> {
+    let new_properties = new_plan.equivalence_properties();
+    for ordering in old_plan.equivalence_properties().oeq_class().iter() {
+        if !new_properties.ordering_satisfy(ordering.iter().cloned())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Collects the distinct outermost [`ExpressionPlacement::MoveTowardsLeafNodes`]
