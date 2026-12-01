@@ -26,7 +26,8 @@
 //!
 //! - **Sort elimination**: when a data source's natural ordering satisfies the
 //!   request, return `Exact` and remove the `SortExec` entirely. Preserves
-//!   `fetch` (LIMIT) from the eliminated `SortExec` for early termination.
+//!   `fetch` (LIMIT) from the eliminated `SortExec` for early termination,
+//!   pushed down as far as [`LimitPushdown`] would push it.
 //! - **Statistics-based file sorting**: sort files within each partition by
 //!   min/max statistics. When files are non-overlapping but listed in wrong
 //!   order (e.g., alphabetical order ≠ sort key order), this fixes the ordering
@@ -40,8 +41,14 @@
 //!   used (`Inexact`, `SortExec` retained)
 //!
 //! Related issue: <https://github.com/apache/datafusion/issues/17348>
+//!
+//! [`LimitPushdown`]: crate::limit_pushdown::LimitPushdown
 
 use crate::PhysicalOptimizerRule;
+use crate::limit_pushdown::push_down_limits;
+use crate::optimizer::{
+    ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
+};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{
@@ -52,6 +59,7 @@ use datafusion_physical_plan::buffer::BufferExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion_physical_plan::statistics::StatisticsContext;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use std::sync::Arc;
 
@@ -73,13 +81,24 @@ impl PhysicalOptimizerRule for PushdownSort {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let config = context.config_options();
         // Check if sort pushdown optimization is enabled
         if !config.optimizer.enable_sort_pushdown {
             return Ok(plan);
         }
 
         let buffer_capacity = config.execution.sort_pushdown_buffer_capacity;
-        pushdown_sorts(plan, buffer_capacity)
+        with_statistics_context(context, |stats_ctx| {
+            pushdown_sorts(plan, buffer_capacity, stats_ctx)
+        })
     }
 
     fn name(&self) -> &str {
@@ -94,6 +113,7 @@ impl PhysicalOptimizerRule for PushdownSort {
 fn pushdown_sorts(
     plan: Arc<dyn ExecutionPlan>,
     buffer_capacity: usize,
+    stats_ctx: &StatisticsContext,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     // Use transform_down to find and optimize all SortExec nodes (including nested ones)
     // Also handles SPM → SortExec pattern to insert BufferExec when sort is eliminated
@@ -115,9 +135,10 @@ fn pushdown_sorts(
                     // Preserve fetch (LIMIT) from the eliminated SortExec.
                     // Use LocalLimitExec (not Global) since input is multi-partition.
                     let inner = if let Some(fetch) = sort_child.fetch() {
-                        inner.with_fetch(Some(fetch)).unwrap_or_else(|| {
-                            Arc::new(LocalLimitExec::new(inner, fetch))
-                        })
+                        push_down_limits(
+                            Arc::new(LocalLimitExec::new(inner, fetch)),
+                            stats_ctx,
+                        )?
                     } else {
                         inner
                     };
@@ -174,18 +195,17 @@ fn pushdown_sorts(
                 // Data source guarantees perfect ordering - remove the Sort operator.
                 //
                 // If the SortExec carried a fetch (LIMIT), we must preserve it.
-                // First try pushing the limit into the source via `with_fetch()`.
-                // If the source doesn't support `with_fetch`, preserve whether
-                // the limit applies to each partition or to the entire input.
+                // Keep whether the limit applies to each partition or to the
+                // entire input, then push it down as far as it goes, e.g.
+                // through a projection into the source.
                 if let Some(fetch) = sort_exec.fetch() {
-                    let inner = inner.with_fetch(Some(fetch)).unwrap_or_else(|| {
+                    let limit: Arc<dyn ExecutionPlan> =
                         if sort_exec.preserve_partitioning() {
                             Arc::new(LocalLimitExec::new(inner, fetch))
                         } else {
                             Arc::new(GlobalLimitExec::new(inner, 0, Some(fetch)))
-                        }
-                    });
-                    Ok(Transformed::yes(inner))
+                        };
+                    Ok(Transformed::yes(push_down_limits(limit, stats_ctx)?))
                 } else {
                     Ok(Transformed::yes(inner))
                 }
