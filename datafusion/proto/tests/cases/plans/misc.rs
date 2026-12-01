@@ -737,7 +737,11 @@ fn decode_unnest_exec_node_without_recursion_columns() -> Result<()> {
         let error = node
             .try_into_physical_plan(&ctx.task_ctx(), &codec)
             .unwrap_err();
-        assert!(error.strip_backtrace().contains(&format!("'{field}'")));
+        let message = error.strip_backtrace();
+        assert!(
+            message.contains(&format!("'{field}'")),
+            "expected error to mention missing field '{field}', got: {message}"
+        );
     }
 
     Ok(())

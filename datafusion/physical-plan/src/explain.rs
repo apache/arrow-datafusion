@@ -359,7 +359,8 @@ fn stringified_plan_from_proto(
         .and_then(|plan_type| plan_type.plan_type_enum.as_ref())
         .ok_or_else(|| {
             datafusion_common::internal_datafusion_err!(
-                "ExplainExec is missing required field 'plan_type' of a 'stringified_plans' entry"
+                "ExplainExec is missing required field 'plan_type' (or its required \
+                 'plan_type_enum' variant) of a 'stringified_plans' entry"
             )
         })?;
     Ok(StringifiedPlan {
