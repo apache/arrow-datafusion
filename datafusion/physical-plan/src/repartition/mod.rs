@@ -359,7 +359,7 @@ struct ConsumingInputStreamsState {
     channels: HashMap<usize, PartitionChannels>,
 
     /// Helper that ensures that background jobs are killed once they are no longer needed.
-    /// Reseted once all streams are started.
+    /// Reset once all streams are started.
     abort_helper: Arc<Vec<SpawnedTask<()>>>,
 }
 
