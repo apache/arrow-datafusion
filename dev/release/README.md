@@ -89,12 +89,28 @@ cargo update --workspace       # updates Cargo.lock
 ./ci/scripts/doc_prettier_check.sh --write --allow-dirty
 ```
 
-In the same PR, start the upgrade guide for the next version by adding a
-`## DataFusion 58.0.0` section to
-`docs/source/library-user-guide/upgrading/index.md`, above the
-`## DataFusion 57.0.0` section. Leave the `57.0.0` section in place until
-`57.0.0` is released, see
-[Update the upgrade guide](#update-the-upgrade-guide).
+In the same PR, publish the documentation for the new release branch and
+start the upgrade guide for the next version:
+
+- Add the new version to `docs/source/_static/versions.json` immediately after
+  the `Development (main)` entry, with the name `57.0.0 (unreleased)` and
+  without `"preferred"`. Until the `57.0.0` tag exists, the
+  [Deploy DataFusion versioned docs](../../.github/workflows/docs_versions.yaml)
+  workflow builds `/versions/57.0.0/` from `branch-57`.
+- In the [upgrade guide](../../docs/source/library-user-guide/upgrading/index.md),
+  replace the `## DataFusion 57.0.0` section with an empty
+  `## DataFusion 58.0.0` section, and add a link to the top of the
+  "Past Upgrade Guides" list:
+
+  ```markdown
+  - [DataFusion 57.0.0](https://datafusion.apache.org/versions/57.0.0/library-user-guide/upgrading/index.html#datafusion-57-0-0)
+  ```
+
+- If `redirects` in `docs/source/conf.py` has an entry for the new version
+  (such as `library-user-guide/upgrading/57.0.0`), point it to the same URL.
+
+From then on, the upgrade guide for `57.0.0` is only on `branch-57`: add
+upgrade notes for changes that are backported to `branch-57` there.
 
 ### 3. Prepare PR to Update the Release Version
 
@@ -323,10 +339,14 @@ git push apache 55.2.0
 
 #### Publish the versioned documentation
 
-Open a PR against `main` that adds the release to
-`docs/source/_static/versions.json` immediately after the `Development (main)`
-entry and marks it with `"preferred": true` (remove `"preferred"` from the
-previous release).
+Open a PR against `main` that marks the release with `"preferred": true` in
+`docs/source/_static/versions.json` (remove `"preferred"` from the previous
+release).
+
+For a major release (e.g. `57.0.0`) the entry was added in
+[Bump Version on main](#2-bump-version-on-main): remove `(unreleased)` from
+its name. For a minor or patch release, add the entry immediately after the
+`Development (main)` entry.
 
 The version picker only lists the most recent release of each major version.
 If the new release is a minor or patch release (e.g. `55.2.0`), move the
@@ -353,33 +373,11 @@ python3 -m http.server --directory build/html 8000
 
 Then open http://localhost:8000/ and check the version picker in the navigation bar.
 
-#### Update the upgrade guide
-
-The [upgrade guide](../../docs/source/library-user-guide/upgrading/index.md) on
-`main` only has the content for versions that are not yet released. The guides
-for released versions are in the versioned documentation, which is built from
-the release tag, and are linked from the "Past Upgrade Guides" section.
-
-For a major release (e.g. `57.0.0`), in the same PR that updates
-`versions.json`:
-
-- Remove the `## DataFusion 57.0.0` section from the upgrade guide. Upgrade
-  notes for `57.0.0` that are written after `branch-57` was created must be
-  backported to `branch-57`, as the copy on `main` is not published for the
-  release.
-- Add a link to the top of the "Past Upgrade Guides" list:
-
-  ```markdown
-  - [DataFusion 57.0.0](https://datafusion.apache.org/versions/57.0.0/library-user-guide/upgrading/index.html#datafusion-57-0-0)
-  ```
-
-- If `redirects` in `docs/source/conf.py` has an entry for the released
-  version (such as `library-user-guide/upgrading/57.0.0`), point it to the same URL.
-
-For a minor or patch release (e.g. `55.3.0`), change the "Past Upgrade Guides"
-link and the `redirects` entry for that major version to the new release
-(`/versions/55.3.0/`), which has any upgrade notes added since the previous
-release.
+For a minor or patch release (e.g. `55.3.0`), also change the link for that
+major version in the "Past Upgrade Guides" section of the
+[upgrade guide](../../docs/source/library-user-guide/upgrading/index.md), and
+its entry in `redirects` in `docs/source/conf.py`, to the new release
+(`/versions/55.3.0/`).
 
 ### 11. Publish on Crates.io
 

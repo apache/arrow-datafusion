@@ -32,7 +32,8 @@ Build the documentation for released DataFusion versions.
 
 Usage: $(basename "$0") [options] [VERSION ...]
 
-Builds the documentation for each VERSION from its git tag. With no VERSION,
+Builds the documentation for each VERSION from its git tag or, if there is no
+such tag yet, from its release branch (such as branch-57). With no VERSION,
 builds every release listed in ${MANIFEST#"${REPO_DIR}/"}
 or ${OLD_MANIFEST#"${REPO_DIR}/"}.
 
@@ -45,7 +46,8 @@ Options:
   -h, --help         Show this help message
 
 Environment:
-  DATAFUSION_UPSTREAM_URL   Repository to fetch missing release tags from
+  DATAFUSION_UPSTREAM_URL   Repository to fetch missing release tags and
+                            branches from
                             (default: ${UPSTREAM_URL})
 
 Example: preview the site with the 55.0.0 docs under versions/55.0.0/
@@ -141,17 +143,28 @@ trap cleanup EXIT
 
 # Make sure this checkout has the release tag, fetching it from upstream
 # otherwise (a shallow CI checkout stays shallow).
-fetch_tag() {
+# Prints the ref to build VERSION from: its release tag or, if VERSION is not
+# yet released, the head of its release branch (such as branch-57).
+release_ref() {
   local version="$1"
-  if git -C "${REPO_DIR}" rev-parse -q --verify "refs/tags/${version}^{commit}" >/dev/null; then
+  local tag="refs/tags/${version}"
+  if git -C "${REPO_DIR}" rev-parse -q --verify "${tag}^{commit}" >/dev/null; then
+    echo "${tag}"
     return
   fi
-  echo "Fetching tag ${version} from ${UPSTREAM_URL}"
   local depth=()
   if [[ "$(git -C "${REPO_DIR}" rev-parse --is-shallow-repository)" == "true" ]]; then
     depth=(--depth 1)
   fi
-  git -C "${REPO_DIR}" fetch "${depth[@]}" "${UPSTREAM_URL}" "refs/tags/${version}:refs/tags/${version}"
+  echo "Fetching tag ${version} from ${UPSTREAM_URL}" >&2
+  if git -C "${REPO_DIR}" fetch "${depth[@]}" "${UPSTREAM_URL}" "${tag}:${tag}" >&2; then
+    echo "${tag}"
+    return
+  fi
+  local branch="branch-${version%%.*}"
+  echo "No tag ${version}: building from ${branch}" >&2
+  git -C "${REPO_DIR}" fetch "${depth[@]}" "${UPSTREAM_URL}" "refs/heads/${branch}" >&2
+  git -C "${REPO_DIR}" rev-parse FETCH_HEAD
 }
 
 build_version() {
@@ -160,12 +173,13 @@ build_version() {
   local output="${OUTPUT_DIR}/${version}"
 
   echo "==> Building documentation for ${version}"
-  fetch_tag "${version}"
+  local ref
+  ref="$(release_ref "${version}")"
 
   if [[ -e "${worktree}" ]]; then
     git -C "${REPO_DIR}" worktree remove --force "${worktree}" >/dev/null 2>&1 || rm -rf "${worktree}"
   fi
-  git -C "${REPO_DIR}" worktree add --detach "${worktree}" "refs/tags/${version}"
+  git -C "${REPO_DIR}" worktree add --detach "${worktree}" "${ref}"
 
   # The workspace dependency graph is generated at build time and embedded in
   # the contributor guide (docs/build.sh does the same for the current docs).
