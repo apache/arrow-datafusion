@@ -18,7 +18,6 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
-use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
 use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder};
 
@@ -339,7 +338,7 @@ impl PagePruningAccessPlanFilter {
         self.predicates
             .iter()
             .filter_map(single_column)
-            .map(|c| c.name())
+            .map(|c| c.name.as_str())
     }
 }
 
@@ -348,8 +347,8 @@ impl PagePruningAccessPlanFilter {
 ///
 /// The pages of each column have their own row boundaries. So page pruning can
 /// evaluate a predicate only on the pages of one column.
-fn single_column(predicate: &PruningPredicate) -> Option<&Column> {
-    let mut columns = predicate.required_columns().columns();
+fn single_column(predicate: &PruningPredicate) -> Option<&datafusion_common::Column> {
+    let mut columns = predicate.required_columns().targets();
     let first = columns.next()?;
     columns.all(|c| c == first).then_some(first)
 }
@@ -677,7 +676,7 @@ impl<'a> PagePruner<'a> {
 
         let column = single_column(predicate)?;
         let converter = match StatisticsConverter::try_new(
-            column.name(),
+            &column.name,
             self.arrow_schema,
             self.parquet_schema,
         ) {
@@ -685,7 +684,7 @@ impl<'a> PagePruner<'a> {
             Err(e) => {
                 debug!(
                     "Could not create statistics converter for column {}: {e}",
-                    column.name()
+                    column.name
                 );
                 return None;
             }
@@ -936,7 +935,7 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use bytes::Bytes;
     use datafusion_expr::Operator;
-    use datafusion_physical_expr::expressions::{BinaryExpr, lit};
+    use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
@@ -973,7 +972,10 @@ mod tests {
             .with_file_schema(Arc::clone(&schema))
             .try_build(one)
             .unwrap();
-        assert_eq!(single_column(&pp), Some(&Column::new("a", 0)));
+        assert_eq!(
+            single_column(&pp),
+            Some(&datafusion_common::Column::from_name("a"))
+        );
 
         let two: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             cmp("a", 0, Operator::Gt),
