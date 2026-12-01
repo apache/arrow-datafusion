@@ -1250,7 +1250,7 @@ mod tests {
         cache.put(&path_1, value_fits.clone());
 
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.memory_used(), 1514);
+        assert_eq!(cache.memory_used(), path_1.size() + value_fits.size());
 
         // now add an entry which is over the limit and make sure the old stale entry is removed
         let stale_entry = cache.put(&path_1, value_too_large.clone());
