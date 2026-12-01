@@ -17,8 +17,8 @@ can access the data structures. In order to share code between libraries loaded
 at runtime, you need to use Rust's [FFI] (Foreign Function Interface (FFI)).
 
 The purpose of this crate is to pass DataFusion runtime structures between libraries
-running in the same process without being compiled into a single executable, such 
-as in different Python modules in different dynamically loaded libraries. 
+running in the same process without being compiled into a single executable, such
+as in different Python modules in different dynamically loaded libraries.
 
 Both sides of the [FFI] boundary must use the same major version of this crate.
 See [Version Compatibility](#version-compatibility) for details.
@@ -28,28 +28,28 @@ See [API Docs] for details and examples.
 ## Version Compatibility
 
 The interfaces in this crate are **not** stable across major versions of DataFusion,
-though they are stable across Rust compiler versions. Both the producer and 
+though they are stable across Rust compiler versions. Both the producer and
 consumer of any struct shared across the [FFI] boundary must be built against
 the same major version of `datafusion-ffi`.
 
 The `FFI_*` structs can and do change between major versions. Nothing checks the
 layout at runtime, so exchanging these structs between libraries built against
-different major versions is undefined behavior and can results in a crash
+different major versions is undefined behavior and can result in a crash
 or incorrect results.
 
 When you upgrade DataFusion to a new major version, rebuild every library that
 shares structs across the [FFI] boundary against that version.
 
 To detect a mismatch, it is recommended that libraries expose a way to get the
-`datafusion_ffi::version`, and applications that load the library compare the 
-result with its own. 
+[`datafusion_ffi::version`], and applications that load the library compare the
+result with its own.
 
 ## Use Cases
 
 Two use cases have been identified for this crate, but they are not intended to
 be all inclusive.
 
-1. [`datafusion-python`] which will use the FFI to provide external services such
+1. [`datafusion-python`] which uses the FFI to provide external services such
    as a `TableProvider` without needing to re-export the entire `datafusion-python`
    code base. With `datafusion-ffi` these packages do not need `datafusion-python`
    as a dependency at all.
@@ -223,6 +223,7 @@ and it is easy to implement on any struct that implements `Session`.
 
 [apache datafusion]: https://datafusion.apache.org/
 [api docs]: http://docs.rs/datafusion-ffi/latest
+[`datafusion_ffi::version`]: https://docs.rs/datafusion-ffi/latest/datafusion_ffi/fn.version.html
 [rust abi]: https://doc.rust-lang.org/reference/abi.html
 [ffi]: https://doc.rust-lang.org/nomicon/ffi.html
 [stabby]: https://crates.io/crates/stabby
