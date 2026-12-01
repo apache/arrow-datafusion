@@ -1176,3 +1176,37 @@ DROP TABLE t1;
 
 statement ok
 DROP TABLE t2;
+
+# https://github.com/apache/datafusion/issues/27801
+statement ok
+CREATE TABLE t (a INT) AS VALUES (1), (2), (4);
+
+statement ok
+CREATE TABLE i (a INT) AS VALUES (1), (2), (2), (3);
+
+statement ok
+CREATE TABLE u (b INT) AS VALUES (10), (20);
+
+# exists_with_outer_column_in_inner_join_on_with_alias
+# Fails today. Expected (DuckDB):
+# 1
+# 2
+query error
+SELECT o.a FROM t o WHERE EXISTS (
+    SELECT 1 FROM i JOIN u ON u.b > o.a * 5
+) ORDER BY o.a;
+----
+DataFusion error: Optimizer rule 'simplify_expressions' failed
+caused by
+Schema error: No field named o.a. Did you mean 't.a'?
+Valid fields are t.a, __correlated_sq_2.b.
+
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE i;
+
+statement ok
+DROP TABLE u;
