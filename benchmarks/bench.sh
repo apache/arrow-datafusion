@@ -791,22 +791,22 @@ data_tpch() {
     exit 1
 }
 
-# Downloads TPC-DS data
+# Generates TPC-DS SF1 data, one parquet file per table
 data_tpcds() {
     TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
 
     # Check if `web_site.parquet` exists in the TPCDS data directory to verify data presence
     echo "Checking TPC-DS data directory: ${TPCDS_DIR}"
     if [ ! -f "${TPCDS_DIR}/web_site.parquet" ]; then
-        mkdir -p "${TPCDS_DIR}"
-        # Download the DataFusion benchmarks repository zip if it is not already downloaded
-        if [ ! -f "${DATA_DIR}/datafusion-benchmarks.zip" ]; then
-          echo "Downloading DataFusion benchmarks repository zip to: ${DATA_DIR}/datafusion-benchmarks.zip"
-          wget --timeout=30 --tries=3 -O "${DATA_DIR}/datafusion-benchmarks.zip" https://github.com/apache/datafusion-benchmarks/archive/refs/heads/main.zip
+        if ! command -v tpcgen-cli &> /dev/null
+        then
+            echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
+            exit 1
         fi
-        echo "Extracting TPC-DS parquet data to ${TPCDS_DIR}..."
-        unzip -o -j -d "${TPCDS_DIR}" "${DATA_DIR}/datafusion-benchmarks.zip" datafusion-benchmarks-main/tpcds/data/sf1/*
-        echo "TPC-DS data extracted."
+        mkdir -p "${TPCDS_DIR}"
+        echo "Creating TPC-DS parquet data in ${TPCDS_DIR} using tpcgen-cli..."
+        # Omitting --parts writes <table>.parquet directly under the output directory
+        tpcgen-cli tpcds parquet -s 1 --compression='ZSTD(1)' --output-dir "${TPCDS_DIR}"
     fi
     echo "Done."
 }
