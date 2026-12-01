@@ -4,6 +4,7 @@
 
 //! Evaluation of aggregate function arguments against input batches.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::PhysicalExpr;
@@ -13,6 +14,7 @@ use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::expressions::Literal;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr_common::utils::scatter;
@@ -151,6 +153,20 @@ pub(in crate::aggregates) struct AggregateFilter {
     selected_schema: Option<(SchemaRef, SchemaRef)>,
 }
 
+/// The rows of a batch that an [`AggregateFilter`] selects.
+///
+/// When every row or no row is selected, such as when the predicate returns
+/// a scalar, neither a [`BooleanArray`] nor a copy of the selected rows is
+/// needed.
+pub(in crate::aggregates) enum AggregateSelection {
+    /// Every row is selected.
+    All,
+    /// No row is selected.
+    Empty,
+    /// The rows where the array is true: at least one row, but not all.
+    Rows(BooleanArray),
+}
+
 impl AggregateFilter {
     pub(in crate::aggregates) fn new(
         predicate: Arc<dyn PhysicalExpr>,
@@ -174,16 +190,53 @@ impl AggregateFilter {
         &self.predicate
     }
 
-    /// Evaluates the filter predicate for every row of `batch`.
+    /// Evaluates the filter predicate for `batch` and returns the rows it
+    /// selects. A null rejects its row, like `false`.
+    ///
+    /// The predicate is evaluated for every batch, even if it returns a
+    /// scalar: a runtime scalar, such as the result of a UDF, can change
+    /// between batches.
     pub(in crate::aggregates) fn evaluate(
         &self,
         batch: &RecordBatch,
-    ) -> Result<BooleanArray> {
-        let selection = self
-            .predicate
-            .evaluate(batch)?
-            .into_array(batch.num_rows())?;
-        Ok(as_boolean_array(&selection)?.clone())
+    ) -> Result<AggregateSelection> {
+        let selection = match self.predicate.evaluate(batch)? {
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {
+                return Ok(AggregateSelection::All);
+            }
+            ColumnarValue::Scalar(ScalarValue::Boolean(_)) => {
+                return Ok(AggregateSelection::Empty);
+            }
+            value => value.into_array(batch.num_rows())?,
+        };
+        let selection = as_boolean_array(&selection)?;
+        // Nulls are counted neither by `has_true` nor by `has_false`.
+        Ok(if !selection.has_true() {
+            AggregateSelection::Empty
+        } else if selection.null_count() == 0 && !selection.has_false() {
+            AggregateSelection::All
+        } else {
+            AggregateSelection::Rows(selection.clone())
+        })
+    }
+
+    /// Returns the rows of `batch` that `selection` selects, for evaluating
+    /// the arguments of the aggregate, or `None` if no row is selected.
+    ///
+    /// If every row is selected, `batch` itself is returned. Otherwise the
+    /// rows are copied by [`Self::select`].
+    pub(in crate::aggregates) fn selected_batch<'a>(
+        &mut self,
+        batch: &'a RecordBatch,
+        selection: &AggregateSelection,
+    ) -> Result<Option<Cow<'a, RecordBatch>>> {
+        Ok(match selection {
+            AggregateSelection::All => Some(Cow::Borrowed(batch)),
+            AggregateSelection::Empty => None,
+            AggregateSelection::Rows(selection) => {
+                Some(Cow::Owned(self.select(batch, selection)?))
+            }
+        })
     }
 
     /// Returns the rows of `batch` where `selection` is true, for evaluating
