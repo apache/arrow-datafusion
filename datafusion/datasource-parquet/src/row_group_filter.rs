@@ -997,6 +997,9 @@ mod tests {
         assert_eq!(row_groups.is_fully_matched(), &vec![false, true, false]);
     }
 
+    /// A missing null count is unknown, not zero. A struct field leaf reads its
+    /// statistics through the same `statistics_converter`, so this test covers
+    /// nested fields as well.
     #[test]
     fn row_group_pruning_predicate_missing_null_count() {
         let schema = Arc::new(Schema::new(vec![Field::new("c1", DataType::Int32, true)]));
@@ -1843,5 +1846,55 @@ mod tests {
 
     fn assert_pruned(row_groups: RowGroupAccessPlanFilter, expected: ExpectedPruning) {
         expected.assert(&row_groups);
+    }
+
+    /// The public entry points take a predicate with column targets. They
+    /// bind it to the file, so it reads the statistics of struct fields too.
+    #[test]
+    fn prune_by_statistics_binds_the_predicate_to_the_file() {
+        use arrow::array::{ArrayRef, Int32Array, RecordBatch, StructArray};
+        use arrow::datatypes::Fields;
+        use datafusion_functions::core::expr_fn::get_field;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        // The values of `s.a`, for each row group
+        let row_groups = [[1, 2], [10, 11]];
+        let fields = Fields::from(vec![Field::new("a", DataType::Int32, true)]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(fields.clone()),
+            true,
+        )]));
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
+        for values in row_groups {
+            let a: ArrayRef = Arc::new(Int32Array::from(values.to_vec()));
+            let s = StructArray::new(fields.clone(), vec![a], None);
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(s)]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        let file = bytes::Bytes::from(writer.into_inner().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+
+        let expr = logical2physical(&get_field(col("s"), "a").gt(lit(5)), &schema);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(expr)
+            .unwrap();
+        // With column targets, the predicate reads no statistics.
+        assert!(predicate.always_true());
+
+        let metrics = ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
+        let mut filter = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
+        filter.prune_by_statistics_with_metadata(
+            &schema,
+            reader.metadata(),
+            &predicate,
+            &metrics,
+        );
+        assert_eq!(filter.build().row_group_indexes(), vec![1]);
     }
 }
