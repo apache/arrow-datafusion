@@ -90,6 +90,9 @@ pub struct OutputRequirements {
 
 impl OutputRequirements {
     /// Creates an [`OutputRequirements`] rule in add mode.
+    ///
+    /// Idempotent: on a plan that already contains an [`OutputRequirementExec`]
+    /// (at the root or below it), it returns the plan unchanged.
     pub fn new_add_mode() -> Self {
         Self {
             mode: RuleMode::Add,
