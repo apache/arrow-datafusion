@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use super::exec::JoinBuildData;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::shared_bounds::{
-    BuildKeys, PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
+    PartitionBounds, PartitionBuildData, SharedBuildAccumulator, build_keys,
 };
 use crate::joins::utils::{BuildProbeJoinMetrics, OnceFut};
 
@@ -145,23 +145,23 @@ impl HashJoinBuild {
                 .values
                 .iter()
                 .any(|array| array.logical_null_count() > 0);
-            let build_keys = BuildKeys {
-                filter: data.report_partition_filter(),
-                num_distinct: data.map.num_of_distinct_key(),
-            };
+            let num_distinct = data.map.num_of_distinct_key();
+            let keys = build_keys(data);
             let report = match self.mode {
                 PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                     partition_id: self.partition,
                     pushdown,
                     bounds,
                     keys_have_null,
-                    build_keys,
+                    num_distinct,
+                    keys,
                 },
                 PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
                     pushdown,
                     bounds,
                     keys_have_null,
-                    build_keys,
+                    num_distinct,
+                    keys,
                 },
                 PartitionMode::Auto => {
                     return internal_err!(

@@ -1904,16 +1904,15 @@ config_namespace! {
         /// filter of a hash join.
         ///
         /// When the build side of a hash join has more distinct keys than
-        /// `hash_join_inlist_pushdown_max_distinct_values` (over all partitions),
+        /// `hash_join_dynamic_filter_inlist_max_distinct_values` (over all partitions),
         /// the dynamic filter tests probe rows against one bloom filter of all
-        /// build side keys. Each build partition fills a filter of its keys, sized
-        /// for the estimated number of distinct keys of all partitions at this
-        /// probability. Then one task ORs the partition filters and folds the
-        /// result to this probability.
+        /// build side keys. After every build partition reports its number of
+        /// distinct keys, the join sizes the filter for their sum at this
+        /// probability, and the build tasks fill it together.
         pub hash_join_bloom_filter_fpp: f64, default = 0.01
 
         /// Maximum size, in bytes, of the bloom filter in the dynamic filter of a
-        /// hash join (and of the filter of each build partition). A build side that needs a larger
+        /// hash join. A build side that needs a larger
         /// filter at `hash_join_bloom_filter_fpp` gets no bloom filter: such a
         /// large build side is rarely selective, so the filter is too big to be
         /// useful. The dynamic filter then tests only the min/max bounds (and

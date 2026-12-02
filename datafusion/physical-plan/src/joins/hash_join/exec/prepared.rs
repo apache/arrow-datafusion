@@ -45,9 +45,7 @@ impl fmt::Debug for PreparedHashJoinBuild {
 impl PreparedHashJoinBuild {
     /// Return the retained build reservation, excluding all per-probe state.
     pub fn reserved_bytes(&self) -> usize {
-        self.build.reservation.size()
-            + self.build.map.reserved_bytes()
-            + self.build.partition_filter_bytes()
+        self.build.reservation.size() + self.build.map.reserved_bytes()
     }
 
     /// Return the complete build row count, including duplicate and null keys.
@@ -191,7 +189,6 @@ impl HashJoinExec {
             None,
             count,
             BuildMode::Prepared,
-            1,
         )
         .await?;
         Ok(Arc::new(PreparedHashJoinBuild {

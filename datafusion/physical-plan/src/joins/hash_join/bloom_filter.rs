@@ -5,11 +5,16 @@
 //! Bloom filter membership test over the build side keys of a hash join, for
 //! the join's dynamic filter.
 //!
-//! Each build partition inserts the hash join hashes of its keys into its own
-//! bloom filter ([`partition_filter`]), in its own build task. Once every
-//! partition is done, one task ORs the partition filters into one filter
-//! ([`Sbbf::union`]) and folds it to the target false positive probability.
-//! Folding and union commute, so this is the filter of all build keys.
+//! The filter is sized for the number of keys of all build partitions, so no
+//! task fills a filter before every partition has reported its number of keys.
+//! Then the tasks of the partitions fill it together (see
+//! [`BloomFilterBuilder`]):
+//!
+//! ```text
+//! partition 0: build map ─ report ┐                  ┌ fill ─┐
+//! partition 1: build map ─ report ┼ size the filter ─┼ fill ─┼ publish
+//! partition 2: build map ─ report ┘                  └ fill ─┘
+//! ```
 
 use std::fmt::{self, Display};
 use std::hash::Hash;
@@ -20,11 +25,12 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::dyn_eq::DynHash;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprRef};
+use parking_lot::Mutex;
 use parquet::bloom_filter::Sbbf;
 
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
@@ -64,9 +70,9 @@ pub(crate) const HASH_BATCH_SIZE: usize = 8192;
 
 /// Hashes `keys` like the hash join and calls `f` with the hashes of each
 /// batch of rows. A row with a NULL key gets no hash.
-fn for_each_hash_batch(
+pub(crate) fn for_each_hash_batch(
     keys: &[ArrayRef],
-    mut f: impl FnMut(&[u64]) -> Result<()>,
+    f: &mut dyn FnMut(&[u64]),
 ) -> Result<()> {
     let num_rows = keys.first().map_or(0, |k| k.len());
     let mut hashes = Vec::with_capacity(HASH_BATCH_SIZE.min(num_rows));
@@ -84,7 +90,7 @@ fn for_each_hash_batch(
             }
             hashes.truncate(num_valid);
         }
-        f(&hashes)?;
+        f(&hashes);
     }
     Ok(())
 }
@@ -95,176 +101,157 @@ fn valid_rows(keys: &[ArrayRef]) -> Option<NullBuffer> {
     NullBuffer::union_many(nulls.iter().map(Option::as_ref))
 }
 
-/// A build partition with at most this many distinct keys reports their hashes
-/// instead of a bloom filter. A filter sized from so few keys is a poor estimate
-/// of the whole build side, and one such partition would shrink the merged
-/// filter until it is saturated.
-const MAX_PARTITION_HASHES: usize = 1024;
+/// Passes the hash of each distinct key of one build partition to a function.
+pub(crate) type BuildKeys =
+    Arc<dyn Fn(&mut dyn FnMut(&[u64])) -> Result<()> + Send + Sync>;
 
-/// What one build partition contributes to the global bloom filter. It owns the
-/// reservation of its memory.
-#[derive(Debug)]
-pub(crate) struct PartitionFilter {
-    keys: PartitionKeys,
-    reservation: MemoryReservation,
+/// Builds one bloom filter of the keys of all build partitions, from concurrent
+/// tasks that each call [`Self::fill`].
+///
+/// Each task fills its own filter, and the tasks OR their filters. A task takes
+/// partitions until none is left, so the number of filters is at most the number
+/// of worker threads, and a task that the runtime polls late delays nobody.
+pub(crate) struct BloomFilterBuilder {
+    state: Mutex<BuilderState>,
+    bytes: usize,
+    options: BloomFilterOptions,
+    pool: Arc<dyn MemoryPool>,
 }
 
-#[derive(Debug)]
-enum PartitionKeys {
-    /// The hashes of the distinct keys
-    Hashes(Vec<u64>),
-    /// Sized for the keys of all partitions, estimated from this one, so that
-    /// the partition filters can be ORed.
-    Bloom(Sbbf),
+struct BuilderState {
+    /// Partitions that no task has taken
+    partitions: Vec<BuildKeys>,
+    /// Filters that no task is filling. One is here or with a task until the
+    /// last task takes the result.
+    filters: Vec<Filter>,
+    /// Tasks that are filling or merging a filter
+    tasks: usize,
+    /// The keys of some partition are missing
+    error: Option<DataFusionError>,
 }
 
-impl PartitionFilter {
-    /// An empty filter for a partition with `num_distinct` keys, one of
-    /// `num_partitions`. `None` when the filter would be larger than
-    /// `options.max_bytes`, or `reservation` cannot grow.
+impl BloomFilterBuilder {
+    /// A builder for the keys of `partitions`, which have `num_distinct` keys
+    /// together. `None` when there is no partition, or when the filter is too
+    /// large or `pool` cannot hold it.
     pub(crate) fn try_new(
+        partitions: Vec<BuildKeys>,
         num_distinct: usize,
-        num_partitions: usize,
         options: BloomFilterOptions,
-        reservation: MemoryReservation,
+        pool: Arc<dyn MemoryPool>,
     ) -> Option<Self> {
-        let keys = if num_distinct <= MAX_PARTITION_HASHES {
-            options.bytes(num_distinct)?;
-            reservation.try_grow(num_distinct * size_of::<u64>()).ok()?;
-            PartitionKeys::Hashes(Vec::with_capacity(num_distinct))
-        } else {
-            let num_distinct = num_distinct.saturating_mul(num_partitions);
-            PartitionKeys::Bloom(new_filter(num_distinct, options, &reservation)?)
-        };
-        Some(Self { keys, reservation })
-    }
-
-    #[inline]
-    pub(crate) fn insert_hash(&mut self, hash: u64) {
-        match &mut self.keys {
-            PartitionKeys::Hashes(hashes) => hashes.push(hash),
-            PartitionKeys::Bloom(filter) => filter.insert_hash(hash),
+        if partitions.is_empty() {
+            return None;
         }
-    }
-
-    /// Hashes `keys` like the hash join and inserts each row without a NULL key.
-    pub(crate) fn insert_keys(&mut self, keys: &[ArrayRef]) -> Result<()> {
-        for_each_hash_batch(keys, |hashes| {
-            for &hash in hashes {
-                self.insert_hash(hash);
-            }
-            Ok(())
+        let bytes = options.bytes(num_distinct)?;
+        let filter = Filter::try_new(bytes, &pool)?;
+        Some(Self {
+            state: Mutex::new(BuilderState {
+                partitions,
+                filters: vec![filter],
+                tasks: 0,
+                error: None,
+            }),
+            bytes,
+            options,
+            pool,
         })
     }
 
-    /// Bytes charged to the memory pool.
-    pub(crate) fn reserved_bytes(&self) -> usize {
-        self.reservation.size()
+    /// Adds the keys of partitions until every partition is taken. The call that
+    /// completes the filter returns it, or an inner `None` when it is saturated.
+    /// Every other call returns `None`.
+    pub(crate) fn fill(&self) -> Option<Result<Option<Filter>>> {
+        let (mut partition, spare) = {
+            let mut state = self.state.lock();
+            let partition = state.partitions.pop()?;
+            state.tasks += 1;
+            (partition, state.filters.pop())
+        };
+        let mut filter = match spare.or_else(|| Filter::try_new(self.bytes, &self.pool)) {
+            Some(filter) => filter,
+            None => {
+                let mut state = self.state.lock();
+                match state.filters.pop() {
+                    Some(filter) => filter,
+                    // The other tasks hold all filters. They look for another
+                    // partition before they leave.
+                    None => {
+                        state.partitions.push(partition);
+                        state.tasks -= 1;
+                        return None;
+                    }
+                }
+            }
+        };
+        loop {
+            let result = partition(&mut |hashes| {
+                for &hash in hashes {
+                    filter.filter.insert_hash(hash);
+                }
+            });
+            // Release the build data of the partition without the lock
+            drop(partition);
+            let mut state = self.state.lock();
+            if let Err(e) = result {
+                state.error = Some(e);
+            }
+            partition = loop {
+                if let Some(partition) = state.partitions.pop() {
+                    break partition;
+                }
+                if let Some(other) = state.filters.pop() {
+                    drop(state);
+                    let result = filter.filter.union(&other.filter);
+                    drop(other);
+                    state = self.state.lock();
+                    if let Err(e) = result {
+                        state.error = Some(parquet_err(e));
+                    }
+                    continue;
+                }
+                state.tasks -= 1;
+                if state.tasks > 0 {
+                    state.filters.push(filter);
+                    return None;
+                }
+                return Some(match state.error.take() {
+                    Some(e) => Err(e),
+                    None => Ok(filter.finish(self.options)),
+                });
+            };
+        }
     }
-
-    #[cfg(test)]
-    pub(crate) fn has_hashes(&self) -> bool {
-        matches!(self.keys, PartitionKeys::Hashes(_))
-    }
-}
-
-/// An empty filter sized for `num_distinct` keys, with its memory charged to
-/// `reservation`.
-fn new_filter(
-    num_distinct: usize,
-    options: BloomFilterOptions,
-    reservation: &MemoryReservation,
-) -> Option<Sbbf> {
-    let bytes = options.bytes(num_distinct)?;
-    reservation.try_grow(bytes).ok()?;
-    Some(Sbbf::new_with_num_of_bytes(bytes))
 }
 
 /// The bloom filter of a [`BloomFilterExpr`] and the reservation for its
 /// memory, which is released when the filter is dropped.
-struct Filter {
+pub(crate) struct Filter {
     filter: Sbbf,
-    _reservation: MemoryReservation,
+    reservation: MemoryReservation,
 }
 
-/// ORs the filters of all build partitions, inserts the keys of the partitions
-/// that reported hashes, and folds the result. Returns `None` (no bloom filter)
-/// when `pool` cannot hold the filter or it is saturated.
-///
-/// Reuses the memory of a partition filter that nothing else holds.
-fn merge(
-    partitions: Vec<Arc<PartitionFilter>>,
-    num_distinct: usize,
-    options: BloomFilterOptions,
-    pool: &Arc<dyn MemoryPool>,
-) -> Result<Option<Filter>> {
-    let mut blooms = Vec::with_capacity(partitions.len());
-    let mut hash_lists = vec![];
-    for partition in partitions {
-        match &partition.keys {
-            PartitionKeys::Bloom(filter) => {
-                blooms.push((filter.num_blocks(), partition));
-            }
-            PartitionKeys::Hashes(_) => hash_lists.push(partition),
-        }
+impl Filter {
+    /// An empty filter. `None` when `pool` cannot hold it.
+    fn try_new(bytes: usize, pool: &Arc<dyn MemoryPool>) -> Option<Self> {
+        let reservation = MemoryConsumer::new("HashJoinBloomFilter").register(pool);
+        reservation.try_grow(bytes).ok()?;
+        Some(Self {
+            filter: Sbbf::new_with_num_of_bytes(bytes),
+            reservation,
+        })
     }
-    // Partitions estimate the number of keys of all partitions from their own,
-    // so their filters can differ in size: fold the larger ones into the
-    // smallest.
-    let smallest = blooms
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (blocks, _))| *blocks)
-        .map(|(i, _)| i);
-    let new_reservation = || MemoryConsumer::new("HashJoinBloomFilter").register(pool);
-    let (mut filter, reservation) = match smallest.map(|i| blooms.swap_remove(i).1) {
-        Some(partition) => match Arc::try_unwrap(partition) {
-            Ok(PartitionFilter {
-                keys: PartitionKeys::Bloom(filter),
-                reservation,
-            }) => (filter, reservation),
-            Ok(_) => return internal_err!("expected a bloom filter"),
-            Err(shared) => {
-                let PartitionKeys::Bloom(filter) = &shared.keys else {
-                    return internal_err!("expected a bloom filter");
-                };
-                let reservation = new_reservation();
-                if reservation.try_grow(filter.num_blocks() * 32).is_err() {
-                    return Ok(None);
-                }
-                (filter.clone(), reservation)
-            }
-        },
-        None => {
-            let reservation = new_reservation();
-            let Some(filter) = new_filter(num_distinct, options, &reservation) else {
-                return Ok(None);
-            };
-            (filter, reservation)
+
+    /// Folds the filter. `None` when it is saturated.
+    fn finish(mut self, options: BloomFilterOptions) -> Option<Self> {
+        self.filter.fold_to_target_fpp(options.fpp);
+        // A saturated filter costs CPU time and removes almost no rows
+        if self.filter.estimated_fpp() > options.max_fpp {
+            return None;
         }
-    };
-    for (_, partition) in blooms {
-        if let PartitionKeys::Bloom(other) = &partition.keys {
-            filter.union(other).map_err(parquet_err)?;
-        }
+        self.reservation.resize(self.filter.num_blocks() * 32);
+        Some(self)
     }
-    for partition in hash_lists {
-        if let PartitionKeys::Hashes(hashes) = &partition.keys {
-            for &hash in hashes {
-                filter.insert_hash(hash);
-            }
-        }
-    }
-    filter.fold_to_target_fpp(options.fpp);
-    // A saturated filter costs CPU time and removes almost no rows
-    if filter.estimated_fpp() > options.max_fpp {
-        return Ok(None);
-    }
-    reservation.resize(filter.num_blocks() * 32);
-    Ok(Some(Filter {
-        filter,
-        _reservation: reservation,
-    }))
 }
 
 /// Physical expression that tests join keys against a bloom filter of the
@@ -284,32 +271,19 @@ pub struct BloomFilterExpr {
 }
 
 impl BloomFilterExpr {
-    /// Merges the [`PartitionFilter`]s of every build partition, with
-    /// `num_distinct` keys together, into one filter charged to `pool`.
-    ///
-    /// When no useful filter is possible (`partitions` is `None` because a
-    /// partition has no filter, `pool` cannot hold the filter, or the filter
-    /// is saturated), the expression has no filter: it is `true` for every
-    /// row and only carries `pruning_bitmap` (see [`Self::has_filter`]).
-    pub(crate) fn try_new(
+    /// An expression that tests rows against `filter`. Without a filter, it is
+    /// `true` for every row and only carries `pruning_bitmap` (see
+    /// [`Self::has_filter`]).
+    pub(crate) fn new(
         on_columns: Vec<PhysicalExprRef>,
-        partitions: Option<Vec<Arc<PartitionFilter>>>,
-        num_distinct: usize,
-        options: BloomFilterOptions,
-        pool: &Arc<dyn MemoryPool>,
+        filter: Option<Filter>,
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
-    ) -> Result<Self> {
-        let filter = match partitions {
-            Some(partitions) => {
-                merge(partitions, num_distinct, options, pool)?.map(Arc::new)
-            }
-            None => None,
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             on_columns,
-            filter,
+            filter: filter.map(Arc::new),
             pruning_bitmap,
-        })
+        }
     }
 
     /// Returns `true` if the expression tests rows against a bloom filter.
@@ -479,72 +453,38 @@ mod tests {
         Arc::new(UnboundedMemoryPool::default())
     }
 
-    /// The filters of `partitions`, each sized for the keys of all partitions.
-    fn partition_filters(
-        partitions: &[Vec<ArrayRef>],
-        options: BloomFilterOptions,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> Option<Vec<Arc<PartitionFilter>>> {
-        let num_distinct = partitions.iter().map(|p| p[0].len()).sum();
-        partitions
-            .iter()
-            .map(|keys| filter_in(keys, num_distinct, options, pool))
-            .collect()
-    }
-
-    fn filter_of(
-        keys: &[ArrayRef],
-        num_distinct: usize,
-        options: BloomFilterOptions,
-    ) -> Option<Arc<PartitionFilter>> {
-        filter_in(keys, num_distinct, options, &unbounded())
-    }
-
-    fn filter_in(
-        keys: &[ArrayRef],
-        num_distinct: usize,
-        options: BloomFilterOptions,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> Option<Arc<PartitionFilter>> {
-        let reservation = MemoryConsumer::new("test").register(pool);
-        let filter = new_filter(num_distinct, options, &reservation)?;
-        let mut filter = PartitionFilter {
-            keys: PartitionKeys::Bloom(filter),
-            reservation,
-        };
-        filter.insert_keys(keys).unwrap();
-        Some(Arc::new(filter))
-    }
-
-    /// The hashes of `keys`, as a partition with few keys reports them.
-    fn hashes_of(keys: &[ArrayRef]) -> Arc<PartitionFilter> {
-        let reservation = MemoryConsumer::new("test").register(&unbounded());
-        let mut filter =
-            PartitionFilter::try_new(keys[0].len(), 8, OPTIONS, reservation).unwrap();
-        filter.insert_keys(keys).unwrap();
-        assert!(filter.has_hashes());
-        Arc::new(filter)
-    }
-
-    fn sbbf(filter: &PartitionFilter) -> &Sbbf {
-        match &filter.keys {
-            PartitionKeys::Bloom(filter) => filter,
-            PartitionKeys::Hashes(_) => panic!("expected a bloom filter"),
-        }
-    }
-
     fn expr_with(
         columns: Vec<PhysicalExprRef>,
         partitions: &[Vec<ArrayRef>],
         options: BloomFilterOptions,
         pool: &Arc<dyn MemoryPool>,
     ) -> Option<BloomFilterExpr> {
-        let filters = partition_filters(partitions, options, pool);
         let num_distinct = partitions.iter().map(|p| p[0].len()).sum();
-        let expr =
-            BloomFilterExpr::try_new(columns, filters, num_distinct, options, pool, None)
-                .unwrap();
-        expr.has_filter().then_some(expr)
+        let partitions = partitions.iter().cloned().map(build_keys).collect();
+        let builder = BloomFilterBuilder::try_new(
+            partitions,
+            num_distinct,
+            options,
+            Arc::clone(pool),
+        )?;
+        let filter = builder.fill().unwrap().unwrap()?;
+        Some(BloomFilterExpr::new(columns, Some(filter), None))
+    }
+
+    fn build_keys(keys: Vec<ArrayRef>) -> BuildKeys {
+        Arc::new(move |f| for_each_hash_batch(&keys, f))
+    }
+
+    fn filter_of(keys: &[ArrayRef], num_distinct: usize) -> Sbbf {
+        let bytes = OPTIONS.bytes(num_distinct).unwrap();
+        let mut filter = Filter::try_new(bytes, &unbounded()).unwrap().filter;
+        for_each_hash_batch(keys, &mut |hashes| {
+            for &hash in hashes {
+                filter.insert_hash(hash);
+            }
+        })
+        .unwrap();
+        filter
     }
 
     fn int_keys(keys: Vec<i64>) -> Vec<ArrayRef> {
@@ -634,57 +574,147 @@ mod tests {
             .collect();
         let expr = int_expr(partitions.clone());
         let all: Vec<i64> = partitions.into_iter().flatten().collect();
-        let expected = filter_of(&int_keys(all.clone()), all.len(), OPTIONS).unwrap();
-        let mut expected = sbbf(&expected).clone();
+        let mut expected = filter_of(&int_keys(all.clone()), all.len());
         expected.fold_to_target_fpp(OPTIONS.fpp);
-        let (mut a, mut b) = (vec![], vec![]);
-        expected.write_bitset(&mut a).unwrap();
         let filter = &expr.filter.as_ref().unwrap().filter;
-        filter.write_bitset(&mut b).unwrap();
-        assert_eq!(a, b);
+        assert_eq!(bitset(filter), bitset(&expected));
     }
 
-    /// Partition filters of different sizes (from different estimates of the
-    /// number of keys) are folded into the smallest.
-    #[test]
-    fn partition_filters_of_different_sizes() {
-        let small = filter_of(&int_keys((0..100).collect()), 1000, OPTIONS).unwrap();
-        let large =
-            filter_of(&int_keys((1000..1100).collect()), 100_000, OPTIONS).unwrap();
-        assert!(sbbf(&large).num_blocks() > sbbf(&small).num_blocks());
-        let expr = BloomFilterExpr::try_new(
-            vec![Arc::new(Column::new("k", 0))],
-            Some(vec![large, small]),
-            200,
-            OPTIONS,
-            &unbounded(),
-            None,
-        )
-        .unwrap();
-        let result = eval(&expr, &int_batch((0..1100).map(Some).collect()));
-        assert!(result[..100].iter().all(|v| *v));
-        assert!(result[1000..].iter().all(|v| *v));
+    fn bitset(filter: &Sbbf) -> Vec<u8> {
+        let mut bytes = vec![];
+        filter.write_bitset(&mut bytes).unwrap();
+        bytes
     }
 
-    /// A partition that reports hashes does not shrink the merged filter.
+    /// The published filter does not depend on how the keys are spread over the
+    /// partitions, on the order of the partitions, or on the number of tasks.
     #[test]
-    fn hashes_merge_into_partition_filters() {
-        let large: Vec<i64> = (0..100_000).collect();
-        let hashes = hashes_of(&int_keys(vec![1_000_001, 1_000_002, 1_000_003]));
-        let large = filter_of(&int_keys(large.clone()), large.len(), OPTIONS).unwrap();
-        let expr = BloomFilterExpr::try_new(
-            vec![Arc::new(Column::new("k", 0))],
-            Some(vec![hashes, large]),
-            100_003,
-            OPTIONS,
-            &unbounded(),
-            None,
-        )
-        .unwrap();
-        assert!(expr.has_filter());
-        let keys = [0, 50_000, 99_999, 1_000_001, 1_000_002, 1_000_003];
-        let result = eval(&expr, &int_batch(keys.map(Some).to_vec()));
-        assert_eq!(result, vec![true; keys.len()]);
+    fn filter_does_not_depend_on_skew_or_order() {
+        // (partitions, keys of one partition, keys of each other partition)
+        let shapes = [
+            (128, 200_000, 8),
+            (128, 60_000, 2000),
+            (128, 1025, 30_000),
+            (128, 1, 1025),
+            (1024, 10_000, 100),
+            (12, 700_000, 10_000),
+            (12, 1100, 100_000),
+        ];
+        for (n, one, rest) in shapes {
+            let total = one + (n - 1) * rest;
+            let expected = {
+                let all = int_keys((0..total as i64).collect());
+                let mut expected = filter_of(&all, total);
+                expected.fold_to_target_fpp(OPTIONS.fpp);
+                bitset(&expected)
+            };
+            for position in [0, n / 2, n - 1] {
+                let mut start = 0;
+                let partitions: Vec<_> = (0..n)
+                    .map(|p| {
+                        let len = if p == position { one } else { rest } as i64;
+                        start += len;
+                        build_keys(int_keys((start - len..start).collect()))
+                    })
+                    .collect();
+                for tasks in [1, 8] {
+                    let pool = unbounded();
+                    let builder = BloomFilterBuilder::try_new(
+                        partitions.clone(),
+                        total,
+                        OPTIONS,
+                        Arc::clone(&pool),
+                    )
+                    .unwrap();
+                    let filter = fill_with_tasks(&builder, tasks).unwrap().unwrap();
+                    assert_eq!(
+                        bitset(&filter.filter),
+                        expected,
+                        "{n} {one} {rest} {position} {tasks}"
+                    );
+                    assert_eq!(pool.reserved(), filter.filter.num_blocks() * 32);
+                }
+            }
+        }
+    }
+
+    /// Calls `fill` from `tasks` threads. Exactly one call returns the result.
+    fn fill_with_tasks(
+        builder: &BloomFilterBuilder,
+        tasks: usize,
+    ) -> Result<Option<Filter>> {
+        let results: Vec<_> = std::thread::scope(|s| {
+            let tasks: Vec<_> = (0..tasks).map(|_| s.spawn(|| builder.fill())).collect();
+            tasks
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect()
+        });
+        assert_eq!(results.len(), 1);
+        results.into_iter().next().unwrap()
+    }
+
+    /// A pool that holds one filter is enough for any number of tasks.
+    #[test]
+    fn tasks_share_the_filters_that_fit_the_pool() {
+        let bytes = OPTIONS.bytes(128 * 2000).unwrap();
+        let all = int_keys((0..128 * 2000).collect());
+        let mut expected = filter_of(&all, 128 * 2000);
+        expected.fold_to_target_fpp(OPTIONS.fpp);
+        for filters in [1, 2] {
+            for _ in 0..20 {
+                let pool: Arc<dyn MemoryPool> =
+                    Arc::new(GreedyMemoryPool::new(bytes * filters));
+                let partitions = (0..128)
+                    .map(|p| build_keys(int_keys((p * 2000..(p + 1) * 2000).collect())))
+                    .collect();
+                let builder = BloomFilterBuilder::try_new(
+                    partitions,
+                    128 * 2000,
+                    OPTIONS,
+                    Arc::clone(&pool),
+                )
+                .unwrap();
+                let filter = fill_with_tasks(&builder, 8).unwrap().unwrap();
+                assert_eq!(bitset(&filter.filter), bitset(&expected));
+                drop((filter, builder));
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
+
+    /// A build side that is too large reads no key and reserves no memory.
+    #[test]
+    fn too_large_build_side_does_no_work() {
+        let pool = unbounded();
+        let keys: BuildKeys = Arc::new(|_| panic!("reads keys"));
+        let total = 8 * 1024 * 1024;
+        assert_eq!(OPTIONS.bytes(total), None);
+        let partitions = vec![keys; 128];
+        assert!(
+            BloomFilterBuilder::try_new(partitions, total, OPTIONS, Arc::clone(&pool))
+                .is_none()
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A filter that misses the keys of a partition is never used.
+    #[test]
+    fn error_in_one_partition_is_returned() {
+        for tasks in [1, 8] {
+            let mut partitions: Vec<_> = (0..64)
+                .map(|p| build_keys(int_keys((p * 100..(p + 1) * 100).collect())))
+                .collect();
+            partitions[20] =
+                Arc::new(|_| datafusion_common::exec_err!("cannot read keys"));
+            let pool = unbounded();
+            let builder =
+                BloomFilterBuilder::try_new(partitions, 6400, OPTIONS, Arc::clone(&pool))
+                    .unwrap();
+            let error = fill_with_tasks(&builder, tasks).err().unwrap();
+            assert!(error.to_string().contains("cannot read keys"), "{error}");
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     /// The limit applies to the allocated size, which is a power of two.
@@ -696,46 +726,6 @@ mod tests {
         };
         assert_eq!(options(1000).bytes(800), None);
         assert_eq!(options(1024).bytes(800), Some(1024));
-    }
-
-    /// The merged filter takes the memory of an unshared partition filter, and
-    /// leaves a shared one to its other holders.
-    #[test]
-    fn merge_reuses_unshared_memory() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let partition = || {
-            let reservation = MemoryConsumer::new("test").register(&pool);
-            let mut filter =
-                PartitionFilter::try_new(10_000, 1, OPTIONS, reservation).unwrap();
-            filter
-                .insert_keys(&int_keys((0..10_000).collect()))
-                .unwrap();
-            Arc::new(filter)
-        };
-        let expr = |partition| {
-            BloomFilterExpr::try_new(
-                vec![Arc::new(Column::new("k", 0))],
-                Some(vec![partition]),
-                10_000,
-                OPTIONS,
-                &pool,
-                None,
-            )
-            .unwrap()
-        };
-        let unshared = partition();
-        let bytes = unshared.reserved_bytes();
-        let merged = expr(unshared);
-        assert_eq!(pool.reserved(), merged.filter_bytes());
-        drop(merged);
-
-        let shared = partition();
-        let merged = expr(Arc::clone(&shared));
-        assert_eq!(pool.reserved(), bytes + merged.filter_bytes());
-        drop(merged);
-        assert_eq!(pool.reserved(), bytes);
-        drop(shared);
-        assert_eq!(pool.reserved(), 0);
     }
 
     /// A build side that needs a filter larger than `max_bytes` at the target
@@ -756,18 +746,13 @@ mod tests {
     #[cfg(not(feature = "force_hash_collisions"))]
     #[test]
     fn saturated_filter_is_not_used() {
-        // Sized for 10 keys, filled with 10k keys
-        let keys = int_keys((0..10_000).collect());
-        let filter = filter_of(&keys, 10, OPTIONS).unwrap();
-        let expr = BloomFilterExpr::try_new(
-            vec![Arc::new(Column::new("k", 0))],
-            Some(vec![filter]),
-            10,
-            OPTIONS,
-            &unbounded(),
-            None,
-        )
-        .unwrap();
+        // Sized for 2k keys, filled with 100k keys
+        let keys = build_keys(int_keys((0..100_000).collect()));
+        let builder =
+            BloomFilterBuilder::try_new(vec![keys], 2000, OPTIONS, unbounded()).unwrap();
+        let filter = builder.fill().unwrap().unwrap();
+        let expr =
+            BloomFilterExpr::new(vec![Arc::new(Column::new("k", 0))], filter, None);
         assert!(!expr.has_filter());
         assert_eq!(expr.to_string(), "key_range_pruning");
         let batch = int_batch(vec![Some(-1)]);
