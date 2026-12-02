@@ -69,8 +69,10 @@ fn parquet_decode_rejects_out_of_bounds_projection_bytes() {
     let ctx = SessionContext::new();
     let err = datafusion_proto::bytes::physical_plan_from_bytes(&bytes, &ctx.task_ctx())
         .unwrap_err();
+    let err = err.to_string();
+    datafusion_common::assert_contains!(&err, "ParquetScanExecNode.base_conf.projection");
     datafusion_common::assert_contains!(
-        err.to_string(),
+        &err,
         "project index 10 out of bounds, max field 0"
     );
 }
@@ -124,6 +126,44 @@ fn parquet_decode_validates_legacy_projection() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn parquet_decode_legacy_projection_preserves_predicate_schema_order() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let predicate = Arc::new(CustomPredicateExpr {
+        inner: Arc::new(Column::new("label", 0)),
+    });
+    let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(predicate);
+    let config =
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+            .build();
+
+    let codec = CustomPhysicalExtensionCodec::default();
+    let mut node = PhysicalPlanNode::try_from_physical_plan(
+        DataSourceExec::from_data_source(config),
+        &codec,
+    )?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
+        node.physical_plan_type.as_mut()
+    else {
+        return internal_err!("Expected ParquetScan node");
+    };
+    scan.base_conf.as_mut().unwrap().projection = vec![1, 0];
+
+    node.try_into_physical_plan(&SessionContext::new().task_ctx(), &codec)?;
+
+    let decoded_schema = codec.decoded_schema.lock().unwrap().take().unwrap();
+    let names: Vec<_> = decoded_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    assert_eq!(names, ["label", "id"]);
     Ok(())
 }
 
@@ -746,6 +786,115 @@ async fn roundtrip_parquet_exec_with_table_partition_cols() -> Result<()> {
     roundtrip_test(DataSourceExec::from_data_source(scan_config))
 }
 
+#[derive(Debug, Clone, Eq)]
+struct CustomPredicateExpr {
+    inner: Arc<dyn PhysicalExpr>,
+}
+
+// Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
+impl PartialEq for CustomPredicateExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.eq(&other.inner)
+    }
+}
+
+impl std::hash::Hash for CustomPredicateExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.hash(state);
+    }
+}
+
+impl Display for CustomPredicateExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CustomPredicateExpr")
+    }
+}
+
+impl PhysicalExpr for CustomPredicateExpr {
+    fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+        unreachable!()
+    }
+
+    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+        unreachable!()
+    }
+
+    fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
+        unreachable!()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.inner]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(self)
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+/// Decodes [`CustomPredicateExpr`] and records the schema it was decoded against.
+#[derive(Debug, Default)]
+struct CustomPhysicalExtensionCodec {
+    decoded_schema: std::sync::Mutex<Option<Schema>>,
+}
+impl PhysicalExtensionCodec for CustomPhysicalExtensionCodec {
+    fn try_decode(
+        &self,
+        _buf: &[u8],
+        _inputs: &[Arc<dyn ExecutionPlan>],
+        _ctx: &TaskContext,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        unreachable!()
+    }
+
+    fn try_encode(
+        &self,
+        _node: Arc<dyn ExecutionPlan>,
+        _buf: &mut Vec<u8>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        unreachable!()
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        if buf == b"CustomPredicateExpr" {
+            *self.decoded_schema.lock().unwrap() = Some(ctx.schema().clone());
+            Ok(Arc::new(CustomPredicateExpr {
+                inner: inputs[0].clone(),
+            }))
+        } else {
+            internal_err!("Not supported")
+        }
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        _ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        if node.downcast_ref::<CustomPredicateExpr>().is_some() {
+            buf.extend_from_slice(b"CustomPredicateExpr");
+            Ok(())
+        } else {
+            internal_err!("Not supported")
+        }
+    }
+}
+
 #[test]
 fn roundtrip_parquet_exec_with_custom_predicate_expr() -> Result<()> {
     let file_schema =
@@ -775,118 +924,13 @@ fn roundtrip_parquet_exec_with_custom_predicate_expr() -> Result<()> {
             })
             .build();
 
-    #[derive(Debug, Clone, Eq)]
-    struct CustomPredicateExpr {
-        inner: Arc<dyn PhysicalExpr>,
-    }
-
-    // Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
-    impl PartialEq for CustomPredicateExpr {
-        fn eq(&self, other: &Self) -> bool {
-            self.inner.eq(&other.inner)
-        }
-    }
-
-    impl std::hash::Hash for CustomPredicateExpr {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            self.inner.hash(state);
-        }
-    }
-
-    impl Display for CustomPredicateExpr {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(f, "CustomPredicateExpr")
-        }
-    }
-
-    impl PhysicalExpr for CustomPredicateExpr {
-        fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
-            unreachable!()
-        }
-
-        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
-            unreachable!()
-        }
-
-        fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
-            unreachable!()
-        }
-
-        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-            vec![&self.inner]
-        }
-
-        fn with_new_children(
-            self: Arc<Self>,
-            _children: Vec<Arc<dyn PhysicalExpr>>,
-        ) -> Result<Arc<dyn PhysicalExpr>> {
-            Ok(self)
-        }
-
-        fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            Display::fmt(self, f)
-        }
-    }
-
-    #[derive(Debug)]
-    struct CustomPhysicalExtensionCodec;
-    impl PhysicalExtensionCodec for CustomPhysicalExtensionCodec {
-        fn try_decode(
-            &self,
-            _buf: &[u8],
-            _inputs: &[Arc<dyn ExecutionPlan>],
-            _ctx: &TaskContext,
-            _proto_converter: &dyn PhysicalProtoConverterExtension,
-        ) -> Result<Arc<dyn ExecutionPlan>> {
-            unreachable!()
-        }
-
-        fn try_encode(
-            &self,
-            _node: Arc<dyn ExecutionPlan>,
-            _buf: &mut Vec<u8>,
-            _proto_converter: &dyn PhysicalProtoConverterExtension,
-        ) -> Result<()> {
-            unreachable!()
-        }
-
-        fn try_decode_expr(
-            &self,
-            buf: &[u8],
-            inputs: &[Arc<dyn PhysicalExpr>],
-            _ctx: &PhysicalExprDecodeCtx<'_>,
-        ) -> Result<Arc<dyn PhysicalExpr>> {
-            if buf == b"CustomPredicateExpr" {
-                Ok(Arc::new(CustomPredicateExpr {
-                    inner: inputs[0].clone(),
-                }))
-            } else {
-                internal_err!("Not supported")
-            }
-        }
-
-        fn try_encode_expr(
-            &self,
-            node: &Arc<dyn PhysicalExpr>,
-            buf: &mut Vec<u8>,
-            _ctx: &PhysicalExprEncodeCtx<'_>,
-        ) -> Result<()> {
-            if node.downcast_ref::<CustomPredicateExpr>().is_some() {
-                buf.extend_from_slice(b"CustomPredicateExpr");
-                Ok(())
-            } else {
-                internal_err!("Not supported")
-            }
-        }
-    }
-
     let exec_plan = DataSourceExec::from_data_source(scan_config);
 
     let ctx = SessionContext::new();
     roundtrip_test_and_return(
         exec_plan,
         &ctx,
-        &CustomPhysicalExtensionCodec {},
+        &CustomPhysicalExtensionCodec::default(),
         &DefaultPhysicalProtoConverter {},
     )?;
     Ok(())

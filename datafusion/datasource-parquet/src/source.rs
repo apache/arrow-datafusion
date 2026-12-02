@@ -1266,7 +1266,10 @@ impl ParquetSource {
         let predicate_schema = if !base_conf.projection.is_empty() {
             let projection: Vec<_> =
                 base_conf.projection.iter().map(|&i| i as usize).collect();
-            Arc::new(schema.project(&projection)?)
+            Arc::new(schema.project(&projection).map_err(|e| {
+                datafusion_common::DataFusionError::from(e)
+                    .context("ParquetScanExecNode.base_conf.projection")
+            })?)
         } else {
             schema
         };
