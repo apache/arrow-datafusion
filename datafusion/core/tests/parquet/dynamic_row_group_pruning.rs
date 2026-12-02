@@ -24,6 +24,7 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::ScalarValue;
 use parquet::arrow::ArrowWriter;
@@ -102,6 +103,84 @@ fn file_with_missing_null_count(descending: bool, has_null: bool) -> NamedTempFi
         .finish()
         .unwrap();
     file
+}
+
+/// Real files written by parquet-rs 53.0.0, which left out a zero `null_count`
+/// (see `tests/data/legacy_null_counts/README.md`). A missing count is zero for
+/// that writer, but stays unknown once `created_by` is overridden.
+#[tokio::test]
+async fn missing_null_count_is_zero_for_legacy_writers() {
+    for (file, expected_topk_pruned, expected_fully_matched) in [
+        ("parquet_rs_53_0_0.parquet", 1, 2),
+        ("custom_created_by.parquet", 0, 0),
+    ] {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1)
+            .with_parquet_page_index_pruning(false);
+        // Keep the live filter on the row-group path, as in
+        // `dynamic_rg_pruning_preserves_missing_null_count`.
+        config.options_mut().execution.collect_statistics = false;
+        config.options_mut().optimizer.enable_sort_pushdown = false;
+        config
+            .options_mut()
+            .optimizer
+            .enable_topk_dynamic_filter_pushdown = true;
+        config.options_mut().execution.parquet.pushdown_filters = false;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_parquet(
+            "t",
+            &format!("tests/data/legacy_null_counts/{file}"),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Runtime TopK pruning: with `NULLS FIRST` the live filter keeps
+        // `v IS NULL`, so a group can be skipped only when its missing count
+        // means zero.
+        let plan = ctx
+            .sql("SELECT v FROM t ORDER BY v NULLS FIRST LIMIT 1")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let batches = collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(None),
+            "{file}",
+        );
+        let metrics = MetricsFinder::find_metrics(plan.as_ref()).unwrap();
+        let pruned = metrics
+            .sum_by_name("row_groups_pruned_dynamic_filter")
+            .unwrap()
+            .as_usize();
+        assert_eq!(pruned, expected_topk_pruned, "{file}\n{metrics}");
+
+        // `v >= 0` holds for every non-null value, so the groups proven
+        // null-free are exactly the fully matched ones.
+        let plan = ctx
+            .sql("SELECT v FROM t WHERE v >= 0")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+        let metrics = MetricsFinder::find_metrics(plan.as_ref()).unwrap();
+        let fully_matched = match metrics
+            .sum(|m| m.value().name() == "row_groups_pruned_statistics")
+            .unwrap()
+        {
+            MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            } => pruning_metrics.fully_matched(),
+            other => panic!("unexpected metric {other:?}"),
+        };
+        assert_eq!(fully_matched, expected_fully_matched, "{file}\n{metrics}");
+    }
 }
 
 #[tokio::test]
