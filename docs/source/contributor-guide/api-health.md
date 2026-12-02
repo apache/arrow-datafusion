@@ -126,13 +126,9 @@ Explain what users need to change and give a simple example. Link to existing
 documentation for anything it already covers. Keep background to at most one
 sentence and link to the relevant PR or issue for details.
 
-For example, this entry shows callers how to update a catalog lookup.
+For an example, see the DataFusion 57 entry on [quoting partition column names].
 
-> `CatalogProvider::schema_names` can now fail. In a function that returns a
-> `Result`, change `let names = catalog.schema_names();` to
-> `let names = catalog.schema_names()?;` to propagate the error. See
-> [PR #27644](https://github.com/apache/datafusion/pull/27644).
-
+[quoting partition column names]: https://github.com/apache/datafusion/blob/75f218a73e522075c0f2c5580642fbe8a37fa4d2/docs/source/library-user-guide/upgrading/index.md#partitioned-by-column-names-are-normalized-like-other-identifiers
 [upgrade guide]: ../library-user-guide/upgrading/index.md
 
 ## Deprecation Guidelines
