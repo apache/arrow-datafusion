@@ -284,18 +284,30 @@ Use these methods to change a node:
 | `MaterializedCte::map_inputs_mut`     | Calls a closure that changes the body, then the continuation, in place.              |
 | `renumber_materialized_ctes`          | Gives each `MaterializedCte` in a plan, and its scans, a new id.                     |
 
-Each method except `renumber_materialized_ctes` checks that the scans have
-the names and types of the columns that they read from the body.
-`map_inputs_mut` does this check after both calls of the closure, so a rule
-can remove a column of the body that no scan reads. A new id does not change
-a schema.
+`map_continuation`, `map_body`, `coerce_inputs` and `prune_body_columns` check
+that the scans have the names and types of the columns that they read from the
+body. A new id does not change a schema.
 
-`LogicalPlan::with_new_exprs` and `TreeNode::map_children` replace the inputs
-of a `MaterializedCte` without these checks. `LogicalPlan::check_invariants`
-checks that each scan of a `MaterializedCte` has the names and types of the
-columns that it reads from the body. The optimizer runs this check before and
-after the rules, and after each rule in debug builds, so a custom rule that does not remap the scans fails with an
-error.
+`map_inputs_mut`, `LogicalPlan::with_new_exprs` and `TreeNode::map_children`
+replace the inputs without this check. A bottom-up rule can change the body
+when it visits a child, and repair the scans when it visits the
+`MaterializedCte`. `LogicalPlan::check_invariants` checks the scans of every
+`MaterializedCte`. The optimizer runs it after each rule in debug builds and
+after all rules in release builds, so a rule that leaves the scans broken fails
+with an error.
+
+A rule that changes the body must keep the scans valid:
+
+| Change to the body                             | What the scans need                                                                                                                                            |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Removes columns that no scan reads             | Nothing if the removed columns come after every read column. Otherwise, remove them with `prune_body_columns`, which remaps the positions that the scans read. |
+| Reorders columns or removes a read column      | New positions. Rebuild the scans with `MaterializedCteBuilder`.                                                                                                |
+| Changes the type of a column that a scan reads | New schemas. Use `coerce_inputs`.                                                                                                                              |
+
+The closure of `coerce_inputs` runs on the body and then on the continuation.
+After the scans get new types, the closure must recompute the schemas of the
+continuation from its leaves, because the plans above a scan keep their old
+schemas until it does.
 
 ### Null-aware sort-merge joins add a protobuf field
 

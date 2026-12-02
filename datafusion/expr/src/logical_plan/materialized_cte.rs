@@ -23,7 +23,8 @@
 //!
 //! A scan reads the columns of the body by position, so the scans must
 //! match the body. [`MaterializedCteBuilder::build`] and the methods of
-//! [`MaterializedCte`] that change an input check this.
+//! [`MaterializedCte`] that change an input check this, except
+//! [`MaterializedCte::map_inputs_mut`].
 //!
 //! The generic tree APIs do not check it: [`LogicalPlan::with_new_exprs`]
 //! and [`TreeNode::map_children`] replace the inputs as they are given.
@@ -239,22 +240,15 @@ impl MaterializedCte {
     /// Call `f` with the body, then with the continuation, so that a rule can
     /// change them in place. Return `true` if a call of `f` returns `true`.
     ///
-    /// After both calls, if an input changed, check the scans of this CTE in
-    /// the continuation against the body, as [`LogicalPlan::check_invariants`]
-    /// does. Returns an error if a scan does not have the names and types of
-    /// the columns of the body that it reads. A rule can remove a column of
-    /// the body that no scan reads. The continuation can change its schema,
-    /// and the optimizer then recomputes the schema of this node.
+    /// This method does not check the scans. A bottom-up rule can change the
+    /// body here and repair the scans later, when it visits this node. The
+    /// optimizer checks the scans with [`LogicalPlan::check_invariants`].
     pub fn map_inputs_mut(
         &mut self,
         mut f: impl FnMut(&mut LogicalPlan) -> Result<bool>,
     ) -> Result<bool> {
-        let schema = Arc::clone(self.cte.schema());
         let body = f(Arc::make_mut(&mut self.cte))?;
         let continuation = f(Arc::make_mut(&mut self.continuation))?;
-        if body || continuation || !Arc::ptr_eq(&schema, self.cte.schema()) {
-            self.check_scans()?;
-        }
         Ok(body || continuation)
     }
 
@@ -1103,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn map_inputs_mut_checks_the_scans_after_both_calls() -> Result<()> {
+    fn map_inputs_mut_does_not_check_the_scans() -> Result<()> {
         let mut cte = cte_that_reads_a()?;
         let mut visited = 0;
         assert!(!cte.map_inputs_mut(|_| {
@@ -1126,17 +1120,17 @@ mod tests {
         assert_eq!(pruned.body().schema().fields().len(), 1);
         LogicalPlan::from(pruned).check_invariants(InvariantLevel::Executable)?;
 
-        // A rule cannot change the type of the column `a`, because a scan
-        // reads it.
+        // A rule can change the type of the column `a` that a scan reads.
+        // `check_scans` reports the mismatch.
         let mut new_body = Some(narrow_body(&cte, 1, DataType::Utf8)?);
-        let err = cte
-            .map_inputs_mut(|input| {
-                if let Some(body) = new_body.take() {
-                    *input = body;
-                }
-                Ok(true)
-            })
-            .unwrap_err();
+        assert!(cte.map_inputs_mut(|input| {
+            if let Some(body) = new_body.take() {
+                *input = body;
+                return Ok(true);
+            }
+            Ok(false)
+        })?);
+        let err = cte.check_scans().unwrap_err();
         assert!(
             err.to_string().contains(
                 "A scan of the materialized CTE c does not have the schema of the CTE"
@@ -1146,11 +1140,11 @@ mod tests {
         Ok(())
     }
 
-    /// The same body changes through [`TreeNode::map_children`], which does
-    /// not check the scans. [`LogicalPlan::check_invariants`] gives the
-    /// result of [`MaterializedCte::map_inputs_mut`].
+    /// The same body changes through [`TreeNode::map_children`].
+    /// [`LogicalPlan::check_invariants`] accepts and rejects the same
+    /// changes as [`MaterializedCte::check_scans`].
     #[test]
-    fn check_invariants_agrees_with_map_inputs_mut() -> Result<()> {
+    fn check_invariants_checks_the_scans_after_map_children() -> Result<()> {
         use datafusion_common::tree_node::TreeNode;
         let cte = cte_that_reads_a()?;
         let replace_body = |data_type: DataType| -> Result<LogicalPlan> {
