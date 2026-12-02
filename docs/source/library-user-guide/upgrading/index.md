@@ -439,13 +439,6 @@ if let Some(schema) = catalog.schema("public")? {
 The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
 errors across the FFI boundary instead of dropping them.
 
-**This breaks `datafusion-ffi` ABI compatibility.** The `schema_names`,
-`schema`, `table_names` and `table_exist` callbacks now return `FFI_Result`
-values, so a 56.x library and a 57.x library cannot exchange catalog or schema
-providers. The host application and every plugin library must use the same
-`datafusion-ffi` major version. Rebuild existing plugins against 57.0.0 when
-you upgrade.
-
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
