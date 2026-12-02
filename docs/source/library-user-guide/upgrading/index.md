@@ -394,6 +394,114 @@ Row values are unchanged, but schema inspection can differ: code that compares
 the resulting schema against a hand-written one with `nullable: true` for
 every field needs to be updated.
 
+### `CatalogProvider` and `SchemaProvider` lookup methods now return `Result`
+
+The following methods could not report errors, so implementations backed by a
+remote catalog had to return an empty list, `None`, or `false` when a request
+failed. That was indistinguishable from "no schemas", "schema not found", or
+"table not found". They now return `Result`:
+
+| Trait             | Method           | 56.0.0                            | 57.0.0                                    |
+| ----------------- | ---------------- | --------------------------------- | ----------------------------------------- |
+| `CatalogProvider` | `schema_names()` | `Vec<String>`                     | `Result<Vec<String>>`                     |
+| `CatalogProvider` | `schema()`       | `Option<Arc<dyn SchemaProvider>>` | `Result<Option<Arc<dyn SchemaProvider>>>` |
+| `SchemaProvider`  | `table_names()`  | `Vec<String>`                     | `Result<Vec<String>>`                     |
+| `SchemaProvider`  | `table_exist()`  | `bool`                            | `Result<bool>`                            |
+
+Implementations that cannot fail can wrap their existing return value in `Ok`:
+
+```rust
+// 56.0.0
+fn table_exist(&self, name: &str) -> bool {
+    self.tables.contains_key(name)
+}
+
+// 57.0.0
+fn table_exist(&self, name: &str) -> Result<bool> {
+    Ok(self.tables.contains_key(name))
+}
+```
+
+Callers need to handle the error, typically with `?`:
+
+```rust
+// 56.0.0
+if let Some(schema) = catalog.schema("public") {
+    for table in schema.table_names() { /* ... */ }
+}
+
+// 57.0.0
+if let Some(schema) = catalog.schema("public")? {
+    for table in schema.table_names()? { /* ... */ }
+}
+```
+
+The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
+errors across the FFI boundary instead of dropping them.
+
+### `DataSource`, `FileSource` and `DataSink` serialize only their own state
+
+This change affects you if you serialize physical plans with `datafusion-proto`
+and you have your own `DataSource`, `FileSource` or `DataSink`. See
+[issue #27941](https://github.com/apache/datafusion/issues/27941) for the use
+case and the design.
+
+**Migration guide:** replace each whole-plan hook with the hook for its level,
+and return only your own state. DataFusion writes the wrappers
+(`DataSourceExec`, `FileScanConfig`, `DataSinkExec`). A type that DataFusion
+does not define uses the `extension` arm, which carries a name and an opaque
+payload.
+
+| Removed                                                    | Replacement                                                    |
+| ---------------------------------------------------------- | -------------------------------------------------------------- |
+| `DataSource::try_to_proto` → `PhysicalPlanNode`            | `DataSource::try_to_proto_source` → `DataSourceNode`           |
+| `FileSource::try_to_proto(base, ctx)` → `PhysicalPlanNode` | `FileSource::try_to_proto_file_source(ctx)` → `FileSourceNode` |
+| `DataSink::try_to_proto(exec, ctx)` → `PhysicalPlanNode`   | `DataSink::try_to_proto_sink(ctx)` → `DataSinkNode`            |
+
+Before:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto(
+        &self,
+        base: &FileScanConfig,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalPlanNode>> {
+        let my_msg = MyScan {
+            base_conf: Some(base.try_to_proto(ctx)?),
+            predicate: self.encode_predicate(ctx)?,
+        };
+        Ok(Some(PhysicalPlanNode { /* a plan-level extension node */ }))
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto_file_source(
+        &self,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<FileSourceNode>> {
+        Ok(Some(FileSourceNode {
+            file_source_type: Some(FileSourceType::Extension(
+                ExtensionFileSourceNode {
+                    name: "my_source".into(),
+                    payload: self.encode_predicate(ctx)?,
+                },
+            )),
+        }))
+    }
+}
+```
+
+DataFusion does not decode the `extension` arms yet. Until it does, leave the
+new hook at its default (`Ok(None)`) and keep encoding and decoding the whole
+`DataSourceExec` or `DataSinkExec` in your `PhysicalExtensionCodec`.
+[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
+decoder work.
+
 ### Missing Parquet null counts from older parquet-rs writers mean zero again
 
 DataFusion 56.0.0 started treating an omitted Parquet `null_count` as unknown.

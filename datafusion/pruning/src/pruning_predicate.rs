@@ -950,6 +950,14 @@ impl RequiredColumns {
         Self::default()
     }
 
+    /// Returns the column of each statistic that the predicate requires, in order.
+    ///
+    /// A column appears once for each of its statistics. For example, if the
+    /// predicate requires the min and the max of `a`, `a` appears twice.
+    pub fn columns(&self) -> impl Iterator<Item = &phys_expr::Column> {
+        self.columns.iter().map(|(column, _, _)| column)
+    }
+
     /// Returns Some(column) if this is a single column predicate.
     ///
     /// Returns None if this is a multi-column predicate.
@@ -958,6 +966,10 @@ impl RequiredColumns {
     /// * `a > 5 OR a < 10` returns `Some(a)`
     /// * `a > 5 OR b < 10` returns `None`
     /// * `true` returns None
+    #[deprecated(
+        since = "57.0.0",
+        note = "use `RequiredColumns::columns` and compare the columns instead"
+    )]
     pub fn single_column(&self) -> Option<&phys_expr::Column> {
         if self.columns.windows(2).all(|w| {
             // check if all columns are the same (ignoring statistics and field)
@@ -4414,6 +4426,26 @@ mod tests {
     }
 
     #[test]
+    fn required_columns_lists_each_statistic_column() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let expr = col("a").gt(lit(1)).and(col("b").lt(lit(2)));
+        let expr = logical2physical(&expr, &schema);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(expr)
+            .unwrap();
+        let names: Vec<_> = predicate
+            .required_columns()
+            .columns()
+            .map(|c| c.name())
+            .collect();
+        assert_eq!(names, ["a", "a", "a", "b", "b"]);
+    }
+
+    #[test]
     fn large_string_in_list_prunes_exact_intervals() -> Result<()> {
         let types = [
             DataType::Utf8,
@@ -4492,10 +4524,12 @@ mod tests {
                 assert!(Arc::ptr_eq(predicate.orig_expr(), &expr));
                 assert_eq!(predicate.literal_guarantees().len(), 1);
                 assert_eq!(predicate.literal_guarantees()[0].literals.len(), count);
-                assert_eq!(
-                    predicate.required_columns().single_column().unwrap().name(),
-                    "c1"
-                );
+                let names: HashSet<_> = predicate
+                    .required_columns()
+                    .columns()
+                    .map(|c| c.name())
+                    .collect();
+                assert_eq!(names, HashSet::from(["c1"]));
                 if count > MAX_IN_LIST_SIZE {
                     // The expression and statistics schema do not grow with the domain.
                     assert_eq!(predicate.required_columns.columns.len(), 4);
