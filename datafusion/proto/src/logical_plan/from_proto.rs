@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::datatype::DataTypeExt;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Result, ScalarValue, SplitPoint, TableReference, exec_datafusion_err, internal_err,
     plan_datafusion_err,
@@ -190,6 +191,11 @@ pub fn parse_expr(
         ExprType::Literal(literal) => {
             let scalar_value: ScalarValue = literal.try_into()?;
             Ok(Expr::Literal(scalar_value, None))
+        }
+        ExprType::LiteralWithMetadata(protobuf::LiteralNode { value, metadata }) => {
+            let scalar_value: ScalarValue = value.as_ref().required("value")?;
+            let metadata = (!metadata.is_empty()).then(|| FieldMetadata::from(metadata));
+            Ok(Expr::Literal(scalar_value, metadata))
         }
         ExprType::WindowExpr(expr) => {
             let window_function = expr

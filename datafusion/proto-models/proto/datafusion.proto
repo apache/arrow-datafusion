@@ -548,7 +548,13 @@ message LogicalExprNode {
     HigherOrderUDFExprNode higher_order_udf_expr = 37;
     Lambda lambda = 38;
     LambdaVariable lambda_variable = 39;
+    LiteralNode literal_with_metadata = 40;
   }
+}
+
+message LiteralNode {
+  datafusion_common.ScalarValue value = 1;
+  map<string, string> metadata = 2;
 }
 
 message SubqueryNode {

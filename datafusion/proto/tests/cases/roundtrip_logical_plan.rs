@@ -2827,6 +2827,70 @@ fn roundtrip_null_literal() {
 }
 
 #[test]
+fn roundtrip_literal_with_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+    use datafusion_proto::protobuf::logical_expr_node::ExprType;
+
+    let metadata = FieldMetadata::from(HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ("description".to_string(), "identifier".to_string()),
+    ]));
+
+    let ctx = SessionContext::new();
+    let codec = DefaultLogicalExtensionCodec {};
+
+    for value in [
+        ScalarValue::FixedSizeBinary(16, Some(vec![1; 16])),
+        ScalarValue::FixedSizeBinary(16, None),
+        ScalarValue::Int32(Some(42)),
+        ScalarValue::Int32(None),
+    ] {
+        let expr = Expr::Literal(value.clone(), Some(metadata.clone()));
+        roundtrip_expr_test(expr.clone(), ctx.clone());
+
+        let bytes = serialize_expr(&expr, &codec).unwrap().encode_to_vec();
+        let decoded_proto = protobuf::LogicalExprNode::decode(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded_proto.expr_type,
+            Some(ExprType::LiteralWithMetadata(_))
+        ));
+        let decoded =
+            from_proto::parse_expr(&decoded_proto, ctx.task_ctx().as_ref(), &codec)
+                .unwrap();
+        assert_eq!(decoded, expr);
+
+        // Plain literals keep using the legacy Literal variant for compatibility.
+        let plain = Expr::Literal(value.clone(), None);
+        let plain_proto = serialize_expr(&plain, &codec).unwrap();
+        assert!(matches!(plain_proto.expr_type, Some(ExprType::Literal(_))));
+        roundtrip_expr_test(plain, ctx.clone());
+
+        // Empty metadata also uses the legacy Literal variant.
+        let empty_meta = Expr::Literal(value, Some(FieldMetadata::new_empty()));
+        let empty_meta_proto = serialize_expr(&empty_meta, &codec).unwrap();
+        assert!(matches!(
+            empty_meta_proto.expr_type,
+            Some(ExprType::Literal(_))
+        ));
+    }
+
+    // Reject LiteralWithMetadata missing its required value.
+    let missing_value = protobuf::LogicalExprNode {
+        expr_type: Some(ExprType::LiteralWithMetadata(protobuf::LiteralNode {
+            value: None,
+            metadata: HashMap::new(),
+        })),
+    };
+    let err = from_proto::parse_expr(&missing_value, ctx.task_ctx().as_ref(), &codec)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Missing required field value"),
+        "{err}"
+    );
+}
+
+#[test]
 fn roundtrip_cast() {
     let test_expr = Expr::Cast(Cast::new(Box::new(lit(1.0_f32)), DataType::Boolean));
 
