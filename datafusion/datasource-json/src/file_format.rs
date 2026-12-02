@@ -479,13 +479,11 @@ impl DataSink for JsonSink {
     }
 
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_sink(
         &self,
-        exec: &DataSinkExec,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSinkNode>> {
         use datafusion_proto_models::protobuf;
-        use protobuf::physical_plan_node::PhysicalPlanType;
 
         // Keep an exhaustive guard in the active hook while centralizing the
         // field mapping in the exhaustive `TryFrom<&JsonSink>` below.
@@ -494,17 +492,10 @@ impl DataSink for JsonSink {
             writer_options: _,
         } = self;
 
-        let input = ctx.encode_child(exec.input())?;
-        let sort_order = exec.encode_sort_order(ctx)?;
-        let sink = protobuf::JsonSink::try_from(self)?;
-        let node = protobuf::JsonSinkExecNode {
-            input: Some(Box::new(input)),
-            sink: Some(sink),
-            sink_schema: Some(exec.schema().as_ref().try_into()?),
-            sort_order,
-        };
-        Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(PhysicalPlanType::JsonSink(Box::new(node))),
+        Ok(Some(protobuf::DataSinkNode {
+            sink_type: Some(protobuf::data_sink_node::SinkType::Json(
+                protobuf::JsonSink::try_from(self)?,
+            )),
         }))
     }
 }
@@ -555,50 +546,7 @@ impl TryFrom<&datafusion_proto_models::protobuf::JsonSink> for JsonSink {
 }
 
 #[cfg(feature = "proto")]
-impl JsonSink {
-    /// Reconstructs a [`DataSinkExec`] containing a `JsonSink` from protobuf.
-    pub fn try_from_proto(
-        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion_proto_models::protobuf;
-
-        let sink_node = datafusion_physical_plan::expect_plan_variant!(
-            node,
-            protobuf::physical_plan_node::PhysicalPlanType::JsonSink,
-            "JsonSink",
-        );
-        // Exhaustive destructure: a new field on `JsonSinkExecNode` is a
-        // compile error here rather than a silently ignored wire field.
-        let protobuf::JsonSinkExecNode {
-            input,
-            sink,
-            // The output schema is recomputed by `DataSinkExec::new`.
-            sink_schema: _,
-            sort_order,
-        } = sink_node.as_ref();
-
-        let input =
-            ctx.decode_required_child(input.as_deref(), "JsonSinkExecNode", "input")?;
-        let proto_sink = sink.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
-                "JsonSinkExecNode is missing required field 'sink'"
-            )
-        })?;
-        let data_sink = JsonSink::try_from(proto_sink)?;
-        let sort_order = DataSinkExec::decode_sort_order(
-            sort_order.as_ref(),
-            ctx,
-            input.schema().as_ref(),
-        )?;
-
-        Ok(Arc::new(DataSinkExec::new(
-            input,
-            Arc::new(data_sink),
-            sort_order,
-        )))
-    }
-}
+impl JsonSink {}
 
 #[derive(Debug)]
 pub struct JsonDecoder {
