@@ -327,7 +327,7 @@ FROM t1
 JOIN t2 ON t1.k = t2.k;
 ----
 Plan with Metrics
-01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], metrics=[output_bytes=128.0 KB, build_mem_used=44.0 B]
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], metrics=[output_bytes=128.0 KB, build_mem_used=60.0 B]
 02)--ProjectionExec: expr=[column1@0 as k], metrics=[output_bytes=32.0 B]
 03)----DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
 04)--ProjectionExec: expr=[column1@0 as k], metrics=[output_bytes=32.0 B]
@@ -348,7 +348,7 @@ FROM t1
 JOIN t2 ON t1.k = t2.k;
 ----
 Plan with Metrics
-01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], metrics=[output_bytes=128.0 KB, build_mem_used=44.0 B]
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], metrics=[output_bytes=128.0 KB, build_mem_used=60.0 B]
 02)--ProjectionExec: expr=[column1@0 as k], metrics=[output_bytes=32.0 B]
 03)----DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
 04)--BufferExec: capacity=1024, metrics=[max_mem_used=128.0 B]

@@ -97,7 +97,9 @@ pub struct ArrayMap {
     // If next is empty, it means there are no duplicate keys (no conflicts).
     // It uses the same chain-based conflict resolution as [`JoinHashMapType`].
     next: Vec<u32>,
-    num_of_distinct_key: usize,
+    // One build row index per distinct key, so that listing the keys does not
+    // read every slot of `data`.
+    distinct_rows: Vec<u32>,
 }
 
 impl ArrayMap {
@@ -169,7 +171,7 @@ impl ArrayMap {
 
         let mut data: Vec<u32> = vec![0; size];
         let mut next: Vec<u32> = vec![];
-        let mut num_of_distinct_key = 0;
+        let mut distinct_rows: Vec<u32> = vec![];
 
         downcast_supported_integer!(
             array.data_type() => (
@@ -178,7 +180,7 @@ impl ArrayMap {
                 min_val,
                 &mut data,
                 &mut next,
-                &mut num_of_distinct_key
+                &mut distinct_rows
             )
         )?;
 
@@ -186,7 +188,7 @@ impl ArrayMap {
             data,
             offset: min_val,
             next,
-            num_of_distinct_key,
+            distinct_rows,
         })
     }
 
@@ -195,7 +197,7 @@ impl ArrayMap {
         offset_val: u64,
         data: &mut [u32],
         next: &mut Vec<u32>,
-        num_of_distinct_key: &mut usize,
+        distinct_rows: &mut Vec<u32>,
     ) -> Result<()>
     where
         T::Native: AsPrimitive<u64>,
@@ -215,7 +217,7 @@ impl ArrayMap {
                     }
                     next[i] = data[idx]
                 } else {
-                    *num_of_distinct_key += 1;
+                    distinct_rows.push(i as u32);
                 }
                 data[idx] = (i) as u32 + 1;
             }
@@ -225,19 +227,17 @@ impl ArrayMap {
 
     /// The index of one build row for each distinct key.
     pub(crate) fn distinct_rows(&self) -> impl Iterator<Item = u32> + '_ {
-        self.data
-            .iter()
-            .filter(|&&row| row != 0)
-            .map(|&row| row - 1)
+        self.distinct_rows.iter().copied()
     }
 
     pub fn num_of_distinct_key(&self) -> usize {
-        self.num_of_distinct_key
+        self.distinct_rows.len()
     }
 
     /// Returns the memory usage of this [`ArrayMap`] in bytes.
     pub fn size(&self) -> usize {
-        self.data.capacity() * size_of::<u32>() + self.next.capacity() * size_of::<u32>()
+        (self.data.capacity() + self.next.capacity() + self.distinct_rows.capacity())
+            * size_of::<u32>()
     }
 
     pub fn get_matched_indices_with_limit_offset(
@@ -439,8 +439,10 @@ mod tests {
             Some(1),
         ]));
         let map = ArrayMap::try_new(&build, 1, 3)?;
-        // Each key keeps its first row, in key order.
-        assert_eq!(map.distinct_rows().collect::<Vec<_>>(), [1, 0]);
+        // One row for each of the keys 3 and 1.
+        let mut rows: Vec<u32> = map.distinct_rows().collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [3, 4]);
         Ok(())
     }
 
