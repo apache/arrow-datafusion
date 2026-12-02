@@ -223,9 +223,9 @@ logical_plan
 01)Projection: input_file_name(), CAST(parquet_table.column1 AS Int64) + Int64(1)
 02)--TableScan: parquet_table projection=[column1]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@1 as input_file_name(), CAST(column1@0 AS Int64) + 1 as parquet_table.column1 + Int64(1)]
+01)ProjectionExec: expr=[input_file_name@1 as input_file_name(), CAST(column1@0 AS Int64) + 1 as parquet_table.column1 + Int64(1)]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/parquet_table/data.parquet]]}, projection=[column1, input_file_name() as __datafusion_leaf_0], file_type=parquet
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/parquet_table/data.parquet]]}, projection=[column1, input_file_name() as input_file_name], file_type=parquet
 
 # The same marker twice. Both calls are one expression, so the split gives them
 # a single column and the marker is evaluated once per row, not twice. Both
@@ -249,9 +249,9 @@ logical_plan
 01)Projection: file_row_index(), file_row_index() + Int64(1), parquet_table.column1
 02)--TableScan: parquet_table projection=[column1]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@1 as file_row_index(), __datafusion_leaf_0@1 + 1 as file_row_index() + Int64(1), column1@0 as column1]
+01)ProjectionExec: expr=[file_row_index@1 as file_row_index(), file_row_index@1 + 1 as file_row_index() + Int64(1), column1@0 as column1]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/parquet_table/data.parquet]]}, projection=[column1, CAST(__datafusion_file_row_index@1 AS Int64;N) as __datafusion_leaf_0], file_type=parquet
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/parquet_table/data.parquet]]}, projection=[column1, CAST(__datafusion_file_row_index@1 AS Int64;N) as file_row_index], file_type=parquet
 
 # `ORDER BY ... LIMIT` is a TopK that sorts on a column the split produced,
 # with `preserve_partitioning=[true]`, so it runs above the repartition on the

@@ -495,18 +495,6 @@ fn rebase_lambda_variable(
     )))
 }
 
-/// Prefix for the columns this rule adds when it splits a projection.
-const LEAF_COLUMN_PREFIX: &str = "__datafusion_leaf";
-
-/// Name of the column the split adds for the leaf expression at `index`.
-///
-/// Single source of truth: the lower projection's alias and the reference the
-/// outer projection is rewritten to must agree, or the rewrite silently points
-/// at nothing.
-fn leaf_column_name(index: usize) -> String {
-    format!("{LEAF_COLUMN_PREFIX}_{index}")
-}
-
 /// Splits a `ProjectionExec` that mixes leaf expressions with ones that must
 /// stay in place, moving the leaves into a projection the source absorbs.
 ///
@@ -553,11 +541,13 @@ fn try_split_leaf_projection(
             }
         })
         .collect::<Vec<_>>();
-    for (index, leaf) in leaves.iter().enumerate() {
-        lower_exprs.push(ProjectionExpr {
-            expr: Arc::clone(leaf),
-            alias: leaf_column_name(index),
-        });
+    // Functions can observe their argument field names. Preserve those names;
+    // duplicate names are distinguished by column index, not by alias.
+    for leaf in &leaves {
+        lower_exprs.push(ProjectionExpr::new_from_expression(
+            Arc::clone(leaf),
+            &child_schema,
+        )?);
     }
     let lower_projection = ProjectionExec::try_new(lower_exprs, Arc::clone(child))?;
 
@@ -567,6 +557,7 @@ fn try_split_leaf_projection(
         return Ok(None);
     };
 
+    let lower_schema = lower_projection.schema();
     let new_exprs = projection
         .expr()
         .iter()
@@ -577,6 +568,7 @@ fn try_split_leaf_projection(
                     &leaves,
                     &passthrough_indices,
                     child_schema.fields().len(),
+                    &lower_schema,
                 )?,
                 alias: proj_expr.alias.clone(),
             })
@@ -658,13 +650,15 @@ fn rewrite_outer_expr(
     leaves: &[Arc<dyn PhysicalExpr>],
     passthrough_indices: &[usize],
     old_input_len: usize,
+    new_input_schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     // The leaf columns were appended after the passthrough ones.
     let first_leaf = passthrough_indices.len();
-    let new_input_len = first_leaf + leaves.len();
+    let new_input_len = new_input_schema.fields().len();
     expr.transform_down(|node| {
         if let Some(pos) = leaves.iter().position(|leaf| leaf == &node) {
-            let column = Column::new(&leaf_column_name(pos), first_leaf + pos);
+            let index = first_leaf + pos;
+            let column = Column::new(new_input_schema.field(index).name(), index);
             return Ok(Transformed::new(
                 Arc::new(column) as Arc<dyn PhysicalExpr>,
                 true,
