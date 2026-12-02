@@ -9,8 +9,8 @@ pub(crate) mod sort_pushdown;
 
 /// Shared `FileScanConfig` <-> proto conversion, gated on the `proto` feature.
 /// Attaches inherent `try_to_proto` / `try_from_proto` /
-/// `parse_table_schema_from_proto` helpers to [`FileScanConfig`] used by every
-/// file source's `try_to_proto` hook.
+/// `parse_table_schema_from_proto` helpers to [`FileScanConfig`], which every
+/// file scan uses.
 #[cfg(feature = "proto")]
 mod proto;
 
@@ -1228,16 +1228,25 @@ impl DataSource for FileScanConfig {
         Some(Arc::new(SharedWorkSource::from_config(self)) as Arc<dyn Any + Send + Sync>)
     }
 
-    /// Serialize this file scan by delegating to the concrete
-    /// [`FileSource`]'s
-    /// [`try_to_proto`](crate::file::FileSource::try_to_proto) hook, passing
-    /// `self` as the shared spine it needs to emit the base config.
+    /// Encode the shared base config alongside the concrete [`FileSource`]'s
+    /// [`FileSourceNode`](datafusion_proto_models::protobuf::FileSourceNode).
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_source(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
-        self.file_source().try_to_proto(self, ctx)
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSourceNode>> {
+        use datafusion_proto_models::protobuf;
+        let Some(source) = self.file_source().try_to_proto_file_source(ctx)? else {
+            return Ok(None);
+        };
+        Ok(Some(protobuf::DataSourceNode {
+            source_type: Some(protobuf::data_source_node::SourceType::File(
+                protobuf::FileScanNode {
+                    base: Some(FileScanConfig::try_to_proto(self, ctx)?),
+                    source: Some(source),
+                },
+            )),
+        }))
     }
 }
 
@@ -1697,7 +1706,9 @@ mod tests {
     #[cfg(feature = "proto")]
     use datafusion_physical_plan::proto::{ExecutionPlanEncode, ExecutionPlanEncodeCtx};
     #[cfg(feature = "proto")]
-    use datafusion_proto_models::protobuf::{PhysicalExprNode, PhysicalPlanNode};
+    use datafusion_proto_models::protobuf::{
+        FileSourceNode, PhysicalExprNode, PhysicalPlanNode,
+    };
     use futures::FutureExt as _;
     use futures::StreamExt as _;
     use futures::stream;
@@ -1814,12 +1825,26 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         }
 
-        fn try_to_proto(
+        fn try_to_proto_file_source(
             &self,
-            _base: &FileScanConfig,
             _ctx: &ExecutionPlanEncodeCtx<'_>,
-        ) -> Result<Option<PhysicalPlanNode>> {
-            Ok(Some(PhysicalPlanNode::default()))
+        ) -> Result<Option<FileSourceNode>> {
+            Ok(Some(proto_hook_source_node()))
+        }
+    }
+
+    #[cfg(feature = "proto")]
+    fn proto_hook_source_node() -> FileSourceNode {
+        use datafusion_proto_models::protobuf;
+        FileSourceNode {
+            file_source_type: Some(
+                protobuf::file_source_node::FileSourceType::Extension(
+                    protobuf::ExtensionFileSourceNode {
+                        name: "proto_hook_source".to_string(),
+                        payload: vec![7],
+                    },
+                ),
+            ),
         }
     }
 
@@ -1868,7 +1893,19 @@ mod tests {
         let encoder = UnusedPlanEncoder;
         let ctx = ExecutionPlanEncodeCtx::new(&encoder);
 
-        assert_eq!(exec.try_to_proto(&ctx)?, Some(PhysicalPlanNode::default()));
+        use datafusion_proto_models::protobuf;
+        let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSource(node)) =
+            exec.try_to_proto(&ctx)?.unwrap().physical_plan_type
+        else {
+            panic!("expected a DataSource node");
+        };
+        let Some(protobuf::data_source_node::SourceType::File(scan)) =
+            node.source.unwrap().source_type
+        else {
+            panic!("expected a file scan");
+        };
+        assert_eq!(scan.source, Some(proto_hook_source_node()));
+        assert_eq!(scan.base.unwrap().schema, Some(schema.as_ref().try_into()?));
         Ok(())
     }
 
