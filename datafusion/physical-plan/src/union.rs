@@ -15,7 +15,8 @@ use std::task::{Context, Poll};
 
 use super::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties, RecordBatchStream, SendableRecordBatchStream, Statistics,
+    PlanProperties, RecordBatchStream, SendableRecordBatchStream,
+    SortOrderPushdownResult, Statistics,
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 use crate::execution_plan::LimitBehavior;
@@ -46,7 +47,7 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use datafusion_physical_expr::{
-    EquivalenceProperties, PhysicalExpr, calculate_union, conjunction,
+    EquivalenceProperties, PhysicalExpr, PhysicalSortExpr, calculate_union, conjunction,
 };
 
 use futures::Stream;
@@ -453,6 +454,58 @@ impl ExecutionPlan for UnionExec {
 
     fn limit_behavior(&self) -> LimitBehavior {
         LimitBehavior::CopyToChildren
+    }
+
+    /// Pushes `order` into every input. Each output partition is one input
+    /// partition, so the union is `Exact` only when every input is.
+    ///
+    /// A union with several partitions sits below a per-partition sort under a
+    /// [`SortPreservingMergeExec`], or below a [`CoalescePartitionsExec`] that
+    /// downgrades `Exact` to `Inexact`, so the merge across partitions is
+    /// already in place.
+    ///
+    /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
+    /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let mut all_exact = true;
+        let mut any_pushed = false;
+        let mut inputs = Vec::with_capacity(self.inputs.len());
+        for input in &self.inputs {
+            match input.try_pushdown_sort(order)? {
+                SortOrderPushdownResult::Exact { inner } => {
+                    any_pushed = true;
+                    inputs.push(inner);
+                }
+                SortOrderPushdownResult::Inexact { inner } => {
+                    any_pushed = true;
+                    all_exact = false;
+                    inputs.push(inner);
+                }
+                SortOrderPushdownResult::Unsupported => {
+                    all_exact = false;
+                    inputs.push(Arc::clone(input));
+                }
+            }
+        }
+
+        if !any_pushed {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        let inner = UnionExec::try_new(inputs)?;
+        // The merge above checks the union's ordering, so claim `Exact` only
+        // when the union reports it.
+        let exact = all_exact
+            && inner
+                .equivalence_properties()
+                .ordering_satisfy(order.iter().cloned())?;
+        Ok(if exact {
+            SortOrderPushdownResult::Exact { inner }
+        } else {
+            SortOrderPushdownResult::Inexact { inner }
+        })
     }
 
     /// Tries to push `projection` down through `union`. If possible, performs the
