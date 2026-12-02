@@ -52,7 +52,9 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     argument(
         name = "flags",
         description = r#"Optional regular expression flags that control the behavior of the regular expression. Refer to the flags reference above for supported flags."#
-    )
+    ),
+    alternative_syntax = "str RLIKE regexp",
+    alternative_syntax = "str REGEXP regexp"
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RegexpLikeFunc {
