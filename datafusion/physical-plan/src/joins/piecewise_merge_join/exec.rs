@@ -686,7 +686,8 @@ impl ExecutionPlan for PiecewiseMergeJoinExec {
         let on_buffered = Arc::clone(&self.on.0);
         let on_streamed = Arc::clone(&self.on.1);
 
-        let metrics = BuildProbeJoinMetrics::new(partition, &self.metrics);
+        let metrics = BuildProbeJoinMetrics::new(partition, &self.metrics)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         // The final pass over unmatched/existence rows must run exactly once, on the
         // last streamed partition to finish. That is coordinated by an atomic counter
         // seeded with the number of streamed partitions that will actually call

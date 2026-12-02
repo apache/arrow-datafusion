@@ -512,10 +512,12 @@ impl ExecutionPlan for BoundedWindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         let batch_size = context.session_config().batch_size();
         let input = self.input.execute(partition, context)?;
         let search_mode = self.get_search_algo()?;
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics =
+            BaselineMetrics::new(&self.metrics, partition).with_cpu_time(cpu_time);
         let stream = Box::pin(BoundedWindowAggStream::new(
             Arc::clone(&self.schema),
             self.window_expr.clone(),

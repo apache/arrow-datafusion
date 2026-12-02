@@ -216,6 +216,7 @@ fn sorter(
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     Ok((sorter, runtime))
 }
@@ -401,6 +402,7 @@ async fn test_concat_sort_releases_unused_merge_workspace() -> Result<()> {
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         runtime,
+        false,
     )?;
     for batch in batches {
         sorter.insert_batch(batch).await?;
@@ -438,6 +440,7 @@ async fn test_disabled_spilling_does_not_reserve_merge_workspace() -> Result<()>
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         runtime,
+        false,
     )?;
     assert_eq!(pool.reserved(), 0);
     for batch in batches {
@@ -507,6 +510,7 @@ async fn check_chunked_string_view_workspace(during_spill: bool) -> Result<()> {
         options.spill_compression,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     for batch in &batches[..2] {
         sorter.insert_batch(batch.clone()).await?;
@@ -580,6 +584,7 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     sorter.insert_batch(batch.clone()).await?;
     sorter.insert_batch(batch.clone()).await?;
@@ -661,6 +666,7 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     for batch in &batches {
         sorter.insert_batch(batch.clone()).await?;
@@ -830,6 +836,7 @@ async fn check_merge_exprs(
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     for batch in &batches {
         sorter.insert_batch(batch.clone()).await?;
@@ -890,6 +897,7 @@ fn test_merge_run_batch_size_follows_key_size() -> Result<()> {
             SpillCompression::Uncompressed,
             &ExecutionPlanMetricsSet::new(),
             runtime,
+            false,
         )?;
         assert_eq!(sorter.merge_run_batch_size(&batch)?, expected);
         Ok(())
@@ -974,6 +982,7 @@ async fn test_single_batch_spill_preserves_workspace_after_limit_decreases() -> 
         SpillCompression::Uncompressed,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     sorter.insert_batch(batches[0].clone()).await?;
     assert_eq!(pool.reserved(), capacity);
@@ -1066,6 +1075,7 @@ async fn test_chunked_dictionary_sort_can_use_workspace_with_defaults() -> Resul
         options.spill_compression,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     for batch in &batches {
         sorter.insert_batch(batch.clone()).await?;
@@ -1131,6 +1141,7 @@ async fn test_overlapping_final_outputs_release_unused_workspace() -> Result<()>
             options.spill_compression,
             &ExecutionPlanMetricsSet::new(),
             Arc::clone(&runtime),
+            false,
         )
     };
 
@@ -1223,6 +1234,7 @@ async fn check_final_spilled_merge_releases_unused_workspace(
             options.spill_compression,
             &ExecutionPlanMetricsSet::new(),
             Arc::clone(&runtime),
+            false,
         )
     };
 
@@ -1396,6 +1408,7 @@ async fn test_single_batch_spill_returns_live_workspace_loan_on_drop() -> Result
         options.spill_compression,
         &ExecutionPlanMetricsSet::new(),
         Arc::clone(&runtime),
+        false,
     )?;
     sorter.insert_batch(batch).await?;
     assert_eq!(pool.reserved(), capacity);

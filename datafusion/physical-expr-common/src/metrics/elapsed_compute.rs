@@ -11,9 +11,11 @@ use datafusion_common::instant::Instant;
 use pin_project::{pin_project, pinned_drop};
 
 use super::Time;
+use super::value::{cpu_start, elapsed_since};
 
 /// Wraps any [`Future`] and accumulates the wall-clock time spent inside
-/// each [`Future::poll`] call into `elapsed_compute`. Everything that
+/// each [`Future::poll`] call into `elapsed_compute`, or the thread's CPU
+/// time if `elapsed_compute` records CPU time ([`Time::with_cpu_time`]). Everything that
 /// executes synchronously within a `poll()` scope is measured — including
 /// CPU-bound work, memory copies, and any blocking the future performs
 /// before returning. Time between polls (when the runtime has suspended the
@@ -57,8 +59,9 @@ impl<O, F: Future<Output = O>> Future for ElapsedComputeFuture<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let self_projected = self.project();
         let start = Instant::now();
+        let cpu = cpu_start(self_projected.elapsed_compute.cpu_time());
         let result = self_projected.inner.poll(cx);
-        *self_projected.curr += start.elapsed();
+        *self_projected.curr += elapsed_since(start, cpu);
         if result.is_ready() {
             self_projected
                 .elapsed_compute

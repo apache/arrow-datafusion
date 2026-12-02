@@ -1865,7 +1865,10 @@ impl ExecutionPlan for RepartitionExec {
                     .with_streams(input_streams)
                     .with_schema(schema_captured)
                     .with_expressions(&sort_exprs.unwrap())
-                    .with_metrics(BaselineMetrics::new(&metrics, partition))
+                    .with_metrics(
+                        BaselineMetrics::new(&metrics, partition)
+                            .with_cpu_time(context.session_config().cpu_time_metrics()),
+                    )
                     .with_batch_size(context.session_config().batch_size())
                     .with_fetch(fetch)
                     .with_reservation(merge_reservation)
@@ -1887,7 +1890,10 @@ impl ExecutionPlan for RepartitionExec {
                     reservation,
                     spill_stream,
                     num_input_partitions,
-                    Some(BaselineMetrics::new(&metrics, partition)),
+                    Some(
+                        BaselineMetrics::new(&metrics, partition)
+                            .with_cpu_time(context.session_config().cpu_time_metrics()),
+                    ),
                 )) as SendableRecordBatchStream)
             }
         })

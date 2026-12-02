@@ -86,6 +86,14 @@ impl BaselineMetrics {
         }
     }
 
+    /// Sets whether `elapsed_compute` records the CPU time of the thread running the
+    /// operator instead of wall-clock time, see [`Time::with_cpu_time`]. Operators set
+    /// it from the `datafusion.execution.cpu_time_metrics` configuration option.
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.elapsed_compute = self.elapsed_compute.clone().with_cpu_time(cpu_time);
+        self
+    }
+
     /// Returns a [`BaselineMetrics`] that updates the same `elapsed_compute` ignoring
     /// all other metrics
     ///

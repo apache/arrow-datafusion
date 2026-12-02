@@ -136,11 +136,57 @@ impl Gauge {
     }
 }
 
+#[cfg(unix)]
+fn thread_cpu_nanos() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write.
+    (unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) } == 0)
+        .then(|| time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
+}
+
+#[cfg(not(unix))]
+fn thread_cpu_nanos() -> Option<u64> {
+    None
+}
+
+/// Reads the current thread's CPU clock if `cpu_time` is set, along with the id of
+/// the thread so the reading can be compared only on that thread.
+pub(crate) fn cpu_start(cpu_time: bool) -> Option<(u64, std::thread::ThreadId)> {
+    if !cpu_time {
+        return None;
+    }
+    Some((thread_cpu_nanos()?, std::thread::current().id()))
+}
+
+/// Returns the CPU time the current thread used since `cpu` ([`cpu_start`]), or the
+/// wall-clock time since `start` if there is no CPU clock reading or it was taken on
+/// another thread.
+pub(crate) fn elapsed_since(
+    start: Instant,
+    cpu: Option<(u64, std::thread::ThreadId)>,
+) -> Duration {
+    match cpu {
+        Some((cpu, thread)) if thread == std::thread::current().id() => {
+            match thread_cpu_nanos() {
+                Some(now) => Duration::from_nanos(now.saturating_sub(cpu)),
+                None => start.elapsed(),
+            }
+        }
+        _ => start.elapsed(),
+    }
+}
+
 /// Measure a potentially non contiguous duration of time
 #[derive(Debug, Clone)]
 pub struct Time {
     /// elapsed time, in nanoseconds
     nanos: Arc<AtomicUsize>,
+    /// Whether timers record the CPU time of their thread rather than wall-clock
+    /// time, see [`Time::with_cpu_time`]
+    cpu_time: bool,
 }
 
 impl Default for Time {
@@ -167,7 +213,30 @@ impl Time {
     pub fn new() -> Self {
         Self {
             nanos: Arc::new(AtomicUsize::new(0)),
+            cpu_time: false,
         }
+    }
+
+    /// Sets whether the timers of this [`Time`] ([`Time::timer`] and
+    /// [`ElapsedComputeFuture`]) record the CPU time of the thread running them
+    /// instead of wall-clock time, leaving out the time the thread waits to be
+    /// scheduled. A timer stopped on a different thread than the one that started it
+    /// records wall-clock time. Platforms without a thread CPU clock (non-Unix) always
+    /// record wall-clock time.
+    ///
+    /// The setting applies to this value and its later clones; clones made before
+    /// share the recorded time but keep their setting.
+    ///
+    /// [`ElapsedComputeFuture`]: super::ElapsedComputeFuture
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.cpu_time = cpu_time;
+        self
+    }
+
+    /// Whether the timers of this [`Time`] record thread CPU time, see
+    /// [`Time::with_cpu_time`]
+    pub fn cpu_time(&self) -> bool {
+        self.cpu_time
     }
 
     /// Add elapsed nanoseconds since `start`to self
@@ -211,6 +280,7 @@ impl Time {
         ScopedTimerGuard {
             inner: self,
             start: Some(Instant::now()),
+            cpu_start: cpu_start(self.cpu_time),
         }
     }
 
@@ -225,6 +295,7 @@ impl Time {
         ScopedTimerGuard {
             inner: self,
             start: Some(now),
+            cpu_start: None,
         }
     }
 }
@@ -317,19 +388,24 @@ impl Display for Timestamp {
 pub struct ScopedTimerGuard<'a> {
     inner: &'a Time,
     start: Option<Instant>,
+    /// The CPU clock of the thread that started the timer and that thread's id, if
+    /// the [`Time`] records CPU time
+    cpu_start: Option<(u64, std::thread::ThreadId)>,
 }
 
 impl ScopedTimerGuard<'_> {
     /// Stop the timer timing and record the time taken
     pub fn stop(&mut self) {
         if let Some(start) = self.start.take() {
-            self.inner.add_elapsed(start)
+            self.inner
+                .add_duration(elapsed_since(start, self.cpu_start.take()))
         }
     }
 
     /// Restarts the timer recording from the current time
     pub fn restart(&mut self) {
-        self.start = Some(Instant::now())
+        self.start = Some(Instant::now());
+        self.cpu_start = cpu_start(self.inner.cpu_time);
     }
 
     /// Stop the timer, record the time taken and consume self
@@ -339,6 +415,7 @@ impl ScopedTimerGuard<'_> {
 
     /// Stop the timer timing and record the time taken since the given endpoint.
     pub fn stop_with(&mut self, end_time: Instant) {
+        self.cpu_start = None;
         if let Some(start) = self.start.take() {
             let elapsed = end_time - start;
             self.inner.add_duration(elapsed)
@@ -1427,6 +1504,56 @@ mod tests {
             "Expected at least 2ms, got {} ns",
             time.value()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cpu_time_leaves_out_waits() {
+        let thread = std::thread::current().id();
+        // The thread's CPU since a read on this thread counts its work,
+        let start = Instant::now();
+        let cpu = Some((thread_cpu_nanos().unwrap(), thread));
+        let mut sum = 0u64;
+        while start.elapsed() < Duration::from_millis(20) {
+            sum = std::hint::black_box(sum.wrapping_add(1));
+        }
+        assert!(elapsed_since(start, cpu) >= Duration::from_millis(1));
+        // not its sleeps,
+        let start = Instant::now();
+        let cpu = Some((thread_cpu_nanos().unwrap(), thread));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(elapsed_since(start, cpu) < Duration::from_millis(25));
+        // and a read on another thread is the time that passed.
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let cpu = Some((thread_cpu_nanos().unwrap(), other));
+        assert!(elapsed_since(start, cpu) >= Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_time_with_cpu_time() {
+        let sleep = Duration::from_millis(50);
+        // Wall-clock time (the default) includes the time the thread sleeps,
+        let wall = Time::new();
+        assert!(!wall.cpu_time());
+        let timer = wall.timer();
+        std::thread::sleep(sleep);
+        timer.done();
+        assert!(wall.value() >= sleep.as_nanos() as usize);
+        // CPU time leaves it out.
+        let cpu = Time::new().with_cpu_time(true);
+        assert!(cpu.cpu_time());
+        let timer = cpu.timer();
+        std::thread::sleep(sleep);
+        timer.done();
+        assert!(cpu.value() < sleep.as_nanos() as usize / 2);
+        // Clones made later keep the setting and share the recorded time.
+        let clone = cpu.clone();
+        assert!(clone.cpu_time());
+        clone.add_duration(Duration::from_nanos(1));
+        assert_eq!(clone.value(), cpu.value());
     }
 
     #[test]

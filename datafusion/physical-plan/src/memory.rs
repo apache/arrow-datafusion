@@ -359,7 +359,7 @@ impl ExecutionPlan for LazyMemoryExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         assert_or_internal_err!(
             partition < self.batch_generators.len(),
@@ -368,7 +368,8 @@ impl ExecutionPlan for LazyMemoryExec {
             self.batch_generators.len()
         );
 
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
 
         // Create a fresh generator via reset_state() so that each execute()
         // call produces an independent stream starting from the beginning.

@@ -458,7 +458,8 @@ impl ExecutionPlan for PartialSortExec {
             pending_prefix_batches: vec![],
             fetch: self.fetch,
             is_closed: false,
-            baseline_metrics: BaselineMetrics::new(&self.metrics_set, partition),
+            baseline_metrics: BaselineMetrics::new(&self.metrics_set, partition)
+                .with_cpu_time(context.session_config().cpu_time_metrics()),
         }))
     }
 

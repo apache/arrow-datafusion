@@ -309,7 +309,8 @@ impl ExecutionPlan for StreamingTableExec {
         Ok(match self.limit {
             None => stream,
             Some(fetch) => {
-                let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+                let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+                    .with_cpu_time(ctx.session_config().cpu_time_metrics());
                 Box::pin(LimitStream::new(stream, 0, Some(fetch), baseline_metrics))
             }
         })

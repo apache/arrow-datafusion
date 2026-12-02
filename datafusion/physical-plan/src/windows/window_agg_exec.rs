@@ -295,13 +295,14 @@ impl ExecutionPlan for WindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         let batch_size = context.session_config().batch_size();
         let input = self.input.execute(partition, context)?;
         let stream = WindowAggStream::new(
             Arc::clone(&self.schema),
             self.window_expr.clone(),
             input,
-            BaselineMetrics::new(&self.metrics, partition),
+            BaselineMetrics::new(&self.metrics, partition).with_cpu_time(cpu_time),
             self.partition_by_sort_keys()?,
             self.ordered_partition_by_indices.clone(),
             batch_size,

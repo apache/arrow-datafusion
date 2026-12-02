@@ -314,6 +314,7 @@ impl ExecutionPlan for SortPreservingMergeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         trace!("Start SortPreservingMergeExec::execute for partition: {partition}");
         assert_eq_or_internal_err!(
             partition,
@@ -345,7 +346,8 @@ impl ExecutionPlan for SortPreservingMergeExec {
                         stream,
                         0,
                         Some(fetch),
-                        BaselineMetrics::new(&self.metrics, partition),
+                        BaselineMetrics::new(&self.metrics, partition)
+                            .with_cpu_time(cpu_time),
                     )))
                 }
                 None => {
@@ -373,7 +375,10 @@ impl ExecutionPlan for SortPreservingMergeExec {
                     .with_streams(receivers)
                     .with_schema(schema)
                     .with_expressions(&self.expr)
-                    .with_metrics(BaselineMetrics::new(&self.metrics, partition))
+                    .with_metrics(
+                        BaselineMetrics::new(&self.metrics, partition)
+                            .with_cpu_time(cpu_time),
+                    )
                     .with_batch_size(context.session_config().batch_size())
                     .with_fetch(self.fetch)
                     .with_reservation(reservation)

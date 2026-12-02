@@ -319,6 +319,9 @@ pub struct ParquetSource {
     /// Pool charged for the row group a `reverse_rows` scan buffers. Set by
     /// [`FileSource::with_memory_pool`] when the scan is opened.
     memory_pool: Option<Arc<dyn MemoryPool>>,
+    /// Whether the scan's `elapsed_compute` records thread CPU time, set by
+    /// [`FileSource::with_cpu_time_metrics`] when the scan is opened.
+    cpu_time_metrics: bool,
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
@@ -350,6 +353,7 @@ impl ParquetSource {
             reverse_row_groups: false,
             reverse_rows: false,
             memory_pool: None,
+            cpu_time_metrics: false,
             sort_order_for_reorder: None,
         }
     }
@@ -661,6 +665,7 @@ impl FileSource for ParquetSource {
             reverse_row_groups: self.reverse_row_groups,
             reverse_rows: self.reverse_rows,
             memory_pool: self.memory_pool.clone(),
+            cpu_time_metrics: self.cpu_time_metrics,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             virtual_state,
         }))
@@ -720,6 +725,12 @@ impl FileSource for ParquetSource {
         }
         let mut conf = self.clone();
         conf.memory_pool = Some(Arc::clone(memory_pool));
+        Some(Arc::new(conf))
+    }
+
+    fn with_cpu_time_metrics(&self) -> Option<Arc<dyn FileSource>> {
+        let mut conf = self.clone();
+        conf.cpu_time_metrics = true;
         Some(Arc::new(conf))
     }
 
@@ -1167,6 +1178,7 @@ impl FileSource for ParquetSource {
             reverse_rows,
             // Runtime only: set when the scan is opened.
             memory_pool: _,
+            cpu_time_metrics: _,
             sort_order_for_reorder,
         } = self;
 

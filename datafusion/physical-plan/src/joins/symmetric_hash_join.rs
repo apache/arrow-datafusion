@@ -583,7 +583,8 @@ impl ExecutionPlan for SymmetricHashJoinExec {
                 left: left_side_joiner,
                 right: right_side_joiner,
                 column_indices: self.column_indices.clone(),
-                metrics: StreamJoinMetrics::new(partition, &self.metrics),
+                metrics: StreamJoinMetrics::new(partition, &self.metrics)
+                    .with_cpu_time(context.session_config().cpu_time_metrics()),
                 graph,
                 left_sorted_filter_expr,
                 right_sorted_filter_expr,
@@ -603,7 +604,8 @@ impl ExecutionPlan for SymmetricHashJoinExec {
                 left: left_side_joiner,
                 right: right_side_joiner,
                 column_indices: self.column_indices.clone(),
-                metrics: StreamJoinMetrics::new(partition, &self.metrics),
+                metrics: StreamJoinMetrics::new(partition, &self.metrics)
+                    .with_cpu_time(context.session_config().cpu_time_metrics()),
                 graph,
                 left_sorted_filter_expr,
                 right_sorted_filter_expr,

@@ -892,6 +892,7 @@ impl ExecutionPlan for MaterializedCteScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         let Some(buffer) = &self.buffer else {
             return internal_err!(
                 "MaterializedCteScanExec {} is not bound to its CTE",
@@ -900,7 +901,8 @@ impl ExecutionPlan for MaterializedCteScanExec {
         };
         let mut output = buffer.materialize(context)?;
         let output_partitions = self.cache.partitioning.partition_count();
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let baseline =
+            BaselineMetrics::new(&self.metrics, partition).with_cpu_time(cpu_time);
         let projection = self.projection.clone();
         let stream = futures::stream::once(async move {
             let output = std::future::poll_fn(|cx| output.get_shared(cx)).await?;

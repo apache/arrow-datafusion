@@ -302,6 +302,8 @@ pub(super) struct ParquetMorselizer {
     pub reverse_rows: bool,
     /// Pool charged for the row group a `reverse_rows` scan buffers.
     pub memory_pool: Option<Arc<dyn MemoryPool>>,
+    /// Whether `elapsed_compute` records thread CPU time
+    pub cpu_time_metrics: bool,
     /// Optional sort order used to reorder row groups by their min/max statistics.
     pub sort_order_for_reorder: Option<LexOrdering>,
     /// Per-scan virtual-column state (validation already performed). `None`
@@ -820,7 +822,8 @@ impl ParquetMorselizer {
         let file_name = partitioned_file.object_meta.location.to_string();
         let file_metrics =
             ParquetFileMetrics::new(self.partition_index, &file_name, &self.metrics);
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, self.partition_index);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, self.partition_index)
+            .with_cpu_time(self.cpu_time_metrics);
 
         let metadata_size_hint = partitioned_file
             .metadata_size_hint
@@ -2715,6 +2718,7 @@ mod test {
                 reverse_row_groups: self.reverse_row_groups,
                 reverse_rows: self.reverse_rows,
                 memory_pool: self.memory_pool.clone(),
+                cpu_time_metrics: false,
                 sort_order_for_reorder: None,
                 virtual_state,
             })

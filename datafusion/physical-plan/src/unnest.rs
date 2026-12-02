@@ -281,9 +281,11 @@ impl ExecutionPlan for UnnestExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let cpu_time = context.session_config().cpu_time_metrics();
         let batch_size = context.session_config().batch_size();
         let input = self.input.execute(partition, context)?;
-        let metrics = UnnestMetrics::new(partition, &self.metrics);
+        let metrics =
+            UnnestMetrics::new(partition, &self.metrics).with_cpu_time(cpu_time);
         let baseline_metrics = metrics.baseline_metrics.clone();
 
         let stream = Box::pin(UnnestStream {
@@ -505,6 +507,13 @@ struct UnnestMetrics {
 }
 
 impl UnnestMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline_metrics = self.baseline_metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
         let input_batches = MetricBuilder::new(metrics)
             .with_category(MetricCategory::Rows)

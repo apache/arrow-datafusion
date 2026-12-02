@@ -156,7 +156,8 @@ impl SingleHashAggregateStream {
         let input = agg.input.execute(partition, Arc::clone(context))?;
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
-        let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
         let state_schema = Arc::new(create_schema(
             input_schema.as_ref(),

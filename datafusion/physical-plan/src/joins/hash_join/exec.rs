@@ -1767,7 +1767,8 @@ impl ExecutionPlan for HashJoinExec {
             .allow_join_dynamic_filter_pushdown(context.session_config().options())
             && self.dynamic_filter.is_some();
 
-        let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics);
+        let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
 
         let not_in = self.not_in()?;
 

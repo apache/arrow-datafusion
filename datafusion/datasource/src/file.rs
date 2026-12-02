@@ -107,6 +107,19 @@ pub trait FileSource: Any + Send + Sync {
         None
     }
 
+    /// Returns a copy of this source whose file openers record the CPU time of
+    /// their thread in `elapsed_compute` (see
+    /// [`BaselineMetrics::with_cpu_time`]), or `None` (the default) when the source
+    /// keeps no `elapsed_compute` timers of its own.
+    ///
+    /// Called before the scan is opened when the
+    /// `datafusion.execution.cpu_time_metrics` configuration option is set.
+    ///
+    /// [`BaselineMetrics::with_cpu_time`]: datafusion_physical_plan::metrics::BaselineMetrics::with_cpu_time
+    fn with_cpu_time_metrics(&self) -> Option<Arc<dyn FileSource>> {
+        None
+    }
+
     /// Returns the filter expression that will be applied *during* the file scan.
     ///
     /// These expressions are in terms of the unprojected [`Self::table_schema`].
