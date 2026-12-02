@@ -1781,3 +1781,89 @@ DROP TABLE phx
 
 statement ok
 DROP TABLE kolkata
+
+# A timezone-aware timestamp keeps its unit through functions whose signature
+# lists it for each unit with a timezone wildcard, rather than being cast to
+# nanoseconds, the first unit listed. In nanoseconds, 1601-01-01 (the Windows
+# FILETIME epoch) is out of range.
+statement ok
+CREATE TABLE wide_tz AS
+SELECT
+  arrow_cast(column1, 'Timestamp(µs, "UTC")') AS us_utc,
+  arrow_cast(column1 / 1000, 'Timestamp(ms, "Europe/Berlin")') AS ms_berlin
+FROM (VALUES (-11644473599999999), (1700000000000001));
+
+query TT
+SELECT
+  arrow_typeof(date_bin(INTERVAL '1 hour', us_utc)),
+  arrow_typeof(date_bin(INTERVAL '1 hour', ms_berlin))
+FROM wide_tz LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(ms, "Europe/Berlin")
+
+query PP
+SELECT date_bin(INTERVAL '1 hour', us_utc), date_bin(INTERVAL '1 day', ms_berlin)
+FROM wide_tz ORDER BY us_utc;
+----
+1601-01-01T00:00:00Z 1601-01-01T00:00:00Z
+2023-11-14T22:00:00Z 2023-11-14T01:00:00+01:00
+
+query TT
+SELECT to_char(us_utc, '%Y-%m-%d %H:%M:%S%.6f'), to_char(ms_berlin, '%Y-%m-%d %H:%M:%S%.3f %:z')
+FROM wide_tz ORDER BY us_utc;
+----
+1601-01-01 00:00:00.000001 1601-01-01 00:53:28.001 +00:53
+2023-11-14 22:13:20.000001 2023-11-14 23:13:20.000 +01:00
+
+query P
+SELECT date_bin(INTERVAL '1 hour', arrow_cast(-11644473599999999, 'Timestamp(µs, "UTC")'));
+----
+1601-01-01T00:00:00Z
+
+query T
+SELECT to_char(arrow_cast(-11644473599999999, 'Timestamp(µs, "UTC")'), '%Y-%m-%d');
+----
+1601-01-01
+
+# The timestamp keeps its unit when another argument is cast: a timezone-less
+# or string origin, a Utf8View format
+query TTT
+SELECT
+  arrow_typeof(date_bin(INTERVAL '1 hour', us_utc, TIMESTAMP '2001-01-01T00:00:00Z')),
+  arrow_typeof(date_bin(INTERVAL '1 hour', ms_berlin, '2001-01-01T00:00:00Z')),
+  arrow_typeof(date_bin(INTERVAL '1 hour', us_utc, arrow_cast(0, 'Timestamp(ms, "UTC")')))
+FROM wide_tz LIMIT 1;
+----
+Timestamp(µs, "UTC") Timestamp(ms, "Europe/Berlin") Timestamp(µs, "UTC")
+
+query PPT
+SELECT
+  date_bin(INTERVAL '1 day', us_utc, TIMESTAMP '2001-01-01T12:00:00Z'),
+  date_bin(INTERVAL '1 month', ms_berlin, '2001-01-01T00:00:00Z'),
+  to_char(us_utc, arrow_cast('%Y-%m-%d %H:%M:%S%.6f', 'Utf8View'))
+FROM wide_tz ORDER BY us_utc;
+----
+1600-12-31T12:00:00Z 1601-01-01T00:00:00Z 1601-01-01 00:00:00.000001
+2023-11-14T12:00:00Z 2023-11-01T01:00:00+01:00 2023-11-14 22:13:20.000001
+
+statement ok
+DROP TABLE wide_tz
+
+# Nanoseconds, and timestamps without a timezone, are unchanged
+query TTT
+SELECT
+  arrow_typeof(date_bin(INTERVAL '1 hour', arrow_cast(0, 'Timestamp(ns, "UTC")'))),
+  arrow_typeof(date_bin(INTERVAL '1 hour', arrow_cast(0, 'Timestamp(µs)'))),
+  arrow_typeof(date_bin(INTERVAL '1 hour', arrow_cast(0, 'Timestamp(s)'), TIMESTAMP '2001-01-01T00:00:00Z'));
+----
+Timestamp(ns, "UTC") Timestamp(µs) Timestamp(s)
+
+# Seconds, with a timezone, at chrono's limits
+query PPTT
+SELECT
+  date_bin(INTERVAL '1 day', arrow_cast(-8334601228800, 'Timestamp(s, "UTC")')),
+  date_bin(INTERVAL '1 day', arrow_cast(8210266876799, 'Timestamp(s, "UTC")')),
+  to_char(arrow_cast(-8334601228800, 'Timestamp(s, "America/New_York")'), '%Y-%m-%d %:z'),
+  to_char(arrow_cast(8210266876799, 'Timestamp(s, "-05:00")'), '%Y-%m-%d %H:%M:%S');
+----
+-262143-01-01T00:00:00Z +262142-12-31T00:00:00Z -262144-12-31 -04:56 +262142-12-31 18:59:59

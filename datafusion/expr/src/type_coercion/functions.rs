@@ -501,11 +501,23 @@ fn try_coerce_types(
     } else {
         // TODO: Deprecate this branch after all signatures are well-supported (aka coercion has happened already)
         // Try and coerce the argument types to match the signature, returning the
-        // coerced types from the first matching signature.
-        for valid_types in valid_types {
-            if let Some(types) = maybe_data_types(&valid_types, current_types) {
-                return Ok(types);
+        // coerced types from the first matching signature that keeps the unit of
+        // the most timezone-aware timestamps.
+        let mut coerced: Option<(usize, Vec<DataType>)> = None;
+        for valid_types in &valid_types {
+            let kept = kept_timestamp_units(valid_types, current_types);
+            if coerced
+                .as_ref()
+                .is_some_and(|(most_kept, _)| kept <= *most_kept)
+            {
+                continue;
             }
+            if let Some(types) = maybe_data_types(valid_types, current_types) {
+                coerced = Some((kept, types));
+            }
+        }
+        if let Some((_, types)) = coerced {
+            return Ok(types);
         }
     }
 
@@ -514,6 +526,28 @@ fn try_coerce_types(
         "Failed to coerce arguments to satisfy a call to '{function_name}' function: coercion from {} to the signature {type_signature} failed",
         current_types.iter().join(", ")
     )
+}
+
+/// The number of timezone-aware timestamps in `current_types` that
+/// `valid_types` accepts in their own unit, through a [`TIMEZONE_WILDCARD`].
+///
+/// A signature such as `date_bin`'s or `to_char`'s lists the same arguments for
+/// each unit, nanoseconds first. A timezone-aware timestamp never equals the
+/// wildcard, so without preferring its own unit, coercion would cast it to
+/// nanoseconds: the result would change unit, and timestamps outside the
+/// nanosecond range would fail to cast.
+fn kept_timestamp_units(valid_types: &[DataType], current_types: &[DataType]) -> usize {
+    valid_types
+        .iter()
+        .zip(current_types)
+        .filter(|(valid, current)| match (valid, current) {
+            (
+                DataType::Timestamp(valid_unit, Some(tz)),
+                DataType::Timestamp(unit, Some(_)),
+            ) => tz.as_ref() == TIMEZONE_WILDCARD && valid_unit == unit,
+            _ => false,
+        })
+        .count()
 }
 
 fn get_valid_types_with_udf<F: UDFCoercionExt>(
@@ -1543,6 +1577,82 @@ mod tests {
         fn coerce_types(&self, _arg_types: &[DataType]) -> Result<Vec<DataType>> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn test_timezone_wildcard_keeps_unit() -> Result<()> {
+        let wildcard = |unit| DataType::Timestamp(unit, Some(TIMEZONE_WILDCARD.into()));
+        let utc = |unit| DataType::Timestamp(unit, Some("UTC".into()));
+        // The same arguments for each unit, nanoseconds first, as `date_bin` lists them
+        let signature = Signature::one_of(
+            [
+                TimeUnit::Nanosecond,
+                TimeUnit::Microsecond,
+                TimeUnit::Second,
+            ]
+            .into_iter()
+            .flat_map(|unit| {
+                [
+                    TypeSignature::Exact(vec![wildcard(unit)]),
+                    TypeSignature::Exact(vec![
+                        wildcard(unit),
+                        wildcard(TimeUnit::Nanosecond),
+                    ]),
+                ]
+            })
+            .collect(),
+            Volatility::Immutable,
+        );
+        let coerce = |types: Vec<DataType>| {
+            let fields = types
+                .into_iter()
+                .map(|data_type| Arc::new(Field::new("t", data_type, true)))
+                .collect::<Vec<_>>();
+            fields_with_udf(&fields, &MockUdf(signature.clone())).map(|fields| {
+                fields
+                    .iter()
+                    .map(|field| field.data_type().clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        for unit in [
+            TimeUnit::Nanosecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Second,
+        ] {
+            assert_eq!(coerce(vec![utc(unit)])?, vec![utc(unit)]);
+            assert_eq!(
+                coerce(vec![utc(unit), utc(TimeUnit::Nanosecond)])?,
+                vec![utc(unit), utc(TimeUnit::Nanosecond)]
+            );
+            // The other argument is cast; the timestamp keeps its unit
+            assert_eq!(
+                coerce(vec![utc(unit), DataType::Utf8])?,
+                vec![
+                    utc(unit),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("+00".into()))
+                ]
+            );
+            assert_eq!(
+                coerce(vec![utc(unit), utc(TimeUnit::Millisecond)])?,
+                vec![utc(unit), utc(TimeUnit::Nanosecond)]
+            );
+        }
+        // No signature for milliseconds: the first one listed, as before
+        assert_eq!(
+            coerce(vec![utc(TimeUnit::Millisecond)])?,
+            vec![utc(TimeUnit::Nanosecond)]
+        );
+        // Without a timezone, as before
+        assert_eq!(
+            coerce(vec![DataType::Timestamp(TimeUnit::Microsecond, None)])?,
+            vec![DataType::Timestamp(
+                TimeUnit::Nanosecond,
+                Some("+00".into())
+            )]
+        );
+        Ok(())
     }
 
     #[test]
