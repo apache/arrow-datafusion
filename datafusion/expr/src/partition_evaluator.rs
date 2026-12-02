@@ -225,6 +225,12 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
     /// [`Self::evaluate_ranges`] for a frame depends only on the rows of
     /// `values` inside that frame. A new evaluator can then evaluate the
     /// frames of several partitions, concatenated in `values`, in one call.
+    ///
+    /// The default [`Self::evaluate_ranges`] builds its result with
+    /// [`ScalarValue::iter_to_array`], which gives every row of a dictionary
+    /// its own key. A function with a dictionary return type that sets this
+    /// flag should override `evaluate_ranges`, or the keys can overflow once
+    /// the partitions of one call hold more rows than the key type can index.
     fn evaluates_frames_independently(&self) -> bool {
         false
     }
