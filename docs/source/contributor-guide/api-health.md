@@ -120,15 +120,17 @@ semantics.
 
 When a change requires DataFusion users to modify their code as part of an
 upgrade, please consider documenting it in the version-specific [Upgrade Guide].
-Skip the entry if an API's deprecation message already tells users which API to use.
+If an API's deprecation message already tells users which API to use, there is
+no need for a separate upgrade guide entry.
 
-Explain what users need to change and give a simple example. Link to existing
-documentation for anything it already covers. Keep background to at most one
-sentence and link to the relevant PR or issue for details.
+Upgrade guide entries should explain what users need to change and give a simple
+example. The upgrade guide should link to existing documentation rather than
+repeat details and keep any background information brief (e.g. one sentence) and
+link to the relevant PR or issue for more detail.
 
-For an example, see the DataFusion 57 entry on [quoting partition column names].
+For an example, see the DataFusion 57 entry on [`COPY TO` ordering].
 
-[quoting partition column names]: https://github.com/apache/datafusion/blob/75f218a73e522075c0f2c5580642fbe8a37fa4d2/docs/source/library-user-guide/upgrading/index.md#partitioned-by-column-names-are-normalized-like-other-identifiers
+[`COPY TO` ordering]: https://github.com/apache/datafusion/blob/75f218a73e522075c0f2c5580642fbe8a37fa4d2/docs/source/library-user-guide/upgrading/index.md#copy-to-ordering
 [upgrade guide]: ../library-user-guide/upgrading/index.md
 
 ## Deprecation Guidelines
