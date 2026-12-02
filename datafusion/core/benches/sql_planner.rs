@@ -567,6 +567,25 @@ fn criterion_benchmark(c: &mut Criterion) {
         b.iter(|| physical_plan(&ctx, &rt, struct_agg_sort_query))
     });
 
+    // -- Deeply nested expressions --
+    // Sort or group by a column computed by `a0 + 1 + ... + 1`. Finding the
+    // ordering of such a column used to be cubic in the depth of the
+    // expression: https://github.com/apache/datafusion/issues/27763
+    {
+        let depth = 100;
+        let deep_expr = format!("a0{}", " + 1".repeat(depth - 1));
+        let sort_query = format!("SELECT a0, {deep_expr} AS s FROM t1 ORDER BY s");
+        c.bench_function(&format!("physical_sort_by_deep_expr_{depth}"), |b| {
+            b.iter(|| physical_plan(&ctx, &rt, &sort_query))
+        });
+        let group_query = format!(
+            "SELECT a0, s FROM (SELECT a0, {deep_expr} AS s FROM t1) GROUP BY a0, s"
+        );
+        c.bench_function(&format!("physical_group_by_deep_expr_{depth}"), |b| {
+            b.iter(|| physical_plan(&ctx, &rt, &group_query))
+        });
+    }
+
     // -- Sorted Queries --
     // 100, 200 && 300 is taking too long - https://github.com/apache/datafusion/issues/18366
     // Logical Plan for datatype Int64 and UInt64 differs, UInt64 Logical Plan's Union are wrapped

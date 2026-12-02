@@ -14,8 +14,9 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{HashSet, Result};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
+use datafusion_physical_expr_common::physical_expr::with_new_children_if_necessary;
 use datafusion_physical_expr_common::sort_expr::options_compatible;
-use datafusion_physical_expr_common::utils::ExprPropertiesNode;
+use datafusion_physical_expr_common::tree_node::ExprContext;
 
 use itertools::Itertools;
 
@@ -322,15 +323,15 @@ impl<'a> SortKeyWalk<'a> {
     }
 
     fn expr_properties_from_tree(&self, expr: Arc<dyn PhysicalExpr>) -> ExprProperties {
-        ExprPropertiesNode::new_unknown(expr)
+        unknown_walk_node(expr)
             .transform_up(|node| self.update_properties(node))
             .data()
-            .map(|node| node.data)
+            .map(|node| node.data.properties)
             .unwrap_or_else(|_| ExprProperties::new_unknown())
     }
 
-    /// Calculates the properties of a given [`ExprPropertiesNode`], whose
-    /// children are already done.
+    /// Calculates the properties of a given [`WalkNode`], whose children are
+    /// already done.
     ///
     /// - An intermediate node takes its order and range from its children,
     ///   through [`PhysicalExpr::get_properties`]. A `Literal` leaf is a
@@ -339,34 +340,35 @@ impl<'a> SortKeyWalk<'a> {
     /// - Then, whatever its children said: a node that is fixed or partially
     ///   constant is a singleton, and a node that heads an ordering is ordered
     ///   like the first ordering it heads.
-    fn update_properties(
-        &self,
-        mut node: ExprPropertiesNode,
-    ) -> Result<Transformed<ExprPropertiesNode>> {
+    fn update_properties(&self, mut node: WalkNode) -> Result<Transformed<WalkNode>> {
         // First, try to gather the information from the children:
+        let properties = &mut node.data.properties;
         if !node.expr.children().is_empty() {
             // We have an intermediate (non-leaf) node, account for its children:
-            let children_props =
-                node.children.iter().map(|c| c.data.clone()).collect_vec();
+            let children_props = node
+                .children
+                .iter()
+                .map(|c| c.data.properties.clone())
+                .collect_vec();
             // Properties that cannot be derived from the children, for example
             // of a function whose input may be outside its domain, are
             // unknown. The ordering of the node itself can still be known, so
             // do not fail here, and keep the type of its range so that parents
             // can derive from it.
-            node.data = node.expr.get_properties(&children_props).or_else(|_| {
+            *properties = node.expr.get_properties(&children_props).or_else(|_| {
                 Interval::make_unbounded(&node.expr.data_type(self.props.schema())?)
                     .map(|range| ExprProperties::new_unknown().with_range(range))
             })?;
         } else if node.expr.is::<Literal>() {
             // We have a Literal, which is one of the two possible leaf node types:
-            node.data = node.expr.get_properties(&[])?;
+            *properties = node.expr.get_properties(&[])?;
         } else if node.expr.is::<Column>() {
             // We have a Column, which is the other possible leaf node type:
-            node.data.range =
+            properties.range =
                 Interval::make_unbounded(&node.expr.data_type(self.props.schema())?)?;
             // A column is the identity mapping of itself, which is trivially
             // strict:
-            node.data.strictly_order_preserving = true;
+            properties.strictly_order_preserving = true;
         }
         // Now, check what we know about orderings. A window aggregate over a
         // whole window partition, such as `SUM(x) OVER (PARTITION BY k)`, adds
@@ -374,13 +376,57 @@ impl<'a> SortKeyWalk<'a> {
         // documentation for more details). Once `k` is pinned, `w` heads
         // orderings in opposite directions, so it has one value among the rows
         // that tie on `k`:
-        let normal_expr = self.props.eq_group.normalize_expr(Arc::clone(&node.expr));
-        if self.is_fixed(&normal_expr) || is_partial_const(self.heads(), &normal_expr) {
-            node.data.sort_properties = SortProperties::Singleton;
+        let (normal_expr, fixed) = self.normalize_node(&node)?;
+        let properties = &mut node.data.properties;
+        if fixed || is_partial_const(self.heads(), &normal_expr) {
+            properties.sort_properties = SortProperties::Singleton;
         } else if let Some(head) = self.heads().find(|head| head.expr.eq(&normal_expr)) {
-            node.data.sort_properties = SortProperties::Ordered(head.options);
+            properties.sort_properties = SortProperties::Ordered(head.options);
         }
+        node.data.normal_expr = normal_expr;
+        node.data.fixed = fixed;
         Ok(Transformed::yes(node))
+    }
+
+    /// Returns the [normal form] of the expression of `node`, and whether it
+    /// is fixed, from those of its children.
+    ///
+    /// This gives the same answer as [`EquivalenceGroup::normalize_expr`]
+    /// followed by [`Self::is_fixed`]. Those go over the whole subtree and
+    /// hash every sub-expression in it, so calling them at every node made
+    /// the walk over a deep expression cubic in its depth.
+    ///
+    /// [normal form]: EquivalenceProperties#normal-form
+    /// [`EquivalenceGroup::normalize_expr`]: crate::equivalence::EquivalenceGroup::normalize_expr
+    fn normalize_node(&self, node: &WalkNode) -> Result<(Arc<dyn PhysicalExpr>, bool)> {
+        // Like `normalize_expr`, rebuild the node on its normalized children
+        // first, then replace it with its canonical form, if any:
+        let expr = if node.children.is_empty() {
+            Arc::clone(&node.expr)
+        } else {
+            let children = node
+                .children
+                .iter()
+                .map(|child| Arc::clone(&child.data.normal_expr))
+                .collect();
+            with_new_children_if_necessary(Arc::clone(&node.expr), children)?
+        };
+        let canonical = self
+            .props
+            .eq_group
+            .get_equivalence_class(&expr)
+            .and_then(|class| class.canonical_expr());
+        Ok(match canonical {
+            // The children of the canonical expression are not the ones
+            // above, so check it on its own:
+            Some(canonical) => (Arc::clone(canonical), self.is_fixed(canonical)),
+            None => {
+                let fixed = self.is_fixed_with(&expr, || {
+                    node.children.iter().all(|child| child.data.fixed)
+                });
+                (expr, fixed)
+            }
+        })
     }
 
     /// Returns the index of the head of `ordering` (see [`SortKeyWalk`]),
@@ -401,6 +447,20 @@ impl<'a> SortKeyWalk<'a> {
     ///
     /// [normal form]: EquivalenceProperties#normal-form
     fn is_fixed(&self, expr: &Arc<dyn PhysicalExpr>) -> bool {
+        self.is_fixed_with(expr, || {
+            expr.children()
+                .into_iter()
+                .all(|child| self.is_fixed(child))
+        })
+    }
+
+    /// Like [`Self::is_fixed`], but asks `children_fixed` whether all the
+    /// children of `expr` are fixed, when that is needed.
+    fn is_fixed_with(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        children_fixed: impl FnOnce() -> bool,
+    ) -> bool {
         if expr.is::<Literal>() || self.pinned.contains(expr) {
             return true;
         }
@@ -419,15 +479,14 @@ impl<'a> SortKeyWalk<'a> {
         if expr.is_volatile_node() {
             return false;
         }
-        let children = expr.children();
-        if children.is_empty() {
+        if expr.children().is_empty() {
             // A leaf that reads no column, such as an uncorrelated scalar
             // subquery, is fixed if it reports itself as a singleton:
             return expr
                 .get_properties(&[])
                 .is_ok_and(|props| props.sort_properties == SortProperties::Singleton);
         }
-        children.into_iter().all(|child| self.is_fixed(child))
+        children_fixed()
     }
 
     /// The ordering at `idx`: the orderings of `props` in [normal form], then
@@ -450,9 +509,46 @@ impl<'a> SortKeyWalk<'a> {
     }
 }
 
+/// A node of the expression tree that [`SortKeyWalk::expr_properties`] goes
+/// over, bottom up.
+type WalkNode = ExprContext<NodeState>;
+
+/// What the walk knows about a node of a [`WalkNode`] tree once it is done.
+struct NodeState {
+    /// The properties of the node among the rows that tie on the pinned
+    /// expressions.
+    properties: ExprProperties,
+    /// The node in [normal form]. Parents are normalized from it, so that the
+    /// tree is normalized once instead of once per node.
+    ///
+    /// [normal form]: EquivalenceProperties#normal-form
+    normal_expr: Arc<dyn PhysicalExpr>,
+    /// Whether `normal_expr` is fixed (see [`SortKeyWalk`]).
+    fixed: bool,
+}
+
+/// A [`WalkNode`] tree for `expr`, with nothing known yet.
+fn unknown_walk_node(expr: Arc<dyn PhysicalExpr>) -> WalkNode {
+    let children = expr
+        .children()
+        .into_iter()
+        .cloned()
+        .map(unknown_walk_node)
+        .collect();
+    let state = NodeState {
+        properties: ExprProperties::new_unknown(),
+        normal_expr: Arc::clone(&expr),
+        fixed: false,
+    };
+    WalkNode::new(expr, state, children)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fmt::{self, Display};
+    use std::hash::{Hash, Hasher};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::expressions::{BinaryExpr, CastExpr, Column, col, lit};
     use crate::scalar_subquery::ScalarSubqueryExpr;
@@ -461,11 +557,14 @@ mod tests {
 
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::record_batch::RecordBatch;
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::{Result, ScalarValue};
+    use datafusion_expr::interval_arithmetic::Interval;
     use datafusion_expr::physical_planning_context::{
         ScalarSubqueryResults, SubqueryIndex,
     };
+    use datafusion_expr::sort_properties::ExprProperties;
     use datafusion_expr::{ColumnarValue, Operator, Volatility, create_udf};
 
     /// With `CAST(c AS DATE) = a`, the ordering `[a, c]` implies `[c]` when
@@ -1016,6 +1115,111 @@ mod tests {
         assert!(satisfied([&a, &a_plus_subquery])?);
         let (_, found) = properties.find_longest_permutation(&[subquery])?;
         assert_eq!(found, [0]);
+        Ok(())
+    }
+
+    /// Passes its child through, and counts how often it is hashed. In
+    /// `counted(a) + 1 + ... + 1`, every sub-expression on the left spine
+    /// contains it, so the count is how many of those sub-expressions were
+    /// hashed, e.g. to look up their equivalence class. It reports a small
+    /// range, so that adding to it cannot overflow and keeps its order.
+    #[derive(Debug)]
+    struct Counted {
+        child: Arc<dyn PhysicalExpr>,
+        hashes: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.child.eq(&other.child)
+        }
+    }
+    impl Eq for Counted {}
+    impl Hash for Counted {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.hashes.fetch_add(1, Ordering::Relaxed);
+            self.child.hash(state);
+        }
+    }
+    impl Display for Counted {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "counted({})", self.child)
+        }
+    }
+
+    impl PhysicalExpr for Counted {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.child.data_type(input_schema)
+        }
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.child.nullable(input_schema)
+        }
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            self.child.evaluate(batch)
+        }
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.child]
+        }
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Counted {
+                child: Arc::clone(&children[0]),
+                hashes: Arc::clone(&self.hashes),
+            }))
+        }
+        fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
+            let range = Interval::try_new(
+                ScalarValue::Int64(Some(0)),
+                ScalarValue::Int64(Some(1000)),
+            )?;
+            Ok(children[0].clone().with_range(range))
+        }
+        fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{self}")
+        }
+    }
+
+    /// With `s = counted(a) + 1 + ... + 1`, the walk used to normalize every
+    /// node of the expression from scratch, hashing the whole spine below it
+    /// once per level. That made finding the ordering of a deep expression
+    /// cubic in its depth (#27763). Each sub-expression should now be hashed
+    /// a bounded number of times, whether `s` turns out sorted or not.
+    #[test]
+    fn deep_expression_is_normalized_once() -> Result<()> {
+        const DEPTH: usize = 200;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("s", DataType::Int64, true),
+        ]));
+        let [a, s] = ["a", "s"].map(|name| col(name, &schema).unwrap());
+        let hashes = Arc::new(AtomicUsize::new(0));
+        let mut deep = Arc::new(Counted {
+            child: Arc::clone(&a),
+            hashes: Arc::clone(&hashes),
+        }) as Arc<dyn PhysicalExpr>;
+        for _ in 1..DEPTH {
+            deep = Arc::new(BinaryExpr::new(deep, Operator::Plus, lit(1i64)));
+        }
+        let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
+        properties.add_equal_conditions(Arc::clone(&s), deep)?;
+        let sort_s = [PhysicalSortExpr::new_default(Arc::clone(&s))];
+
+        let count_hashes =
+            |properties: &EquivalenceProperties, sorted: bool| -> Result<usize> {
+                hashes.store(0, Ordering::Relaxed);
+                assert_eq!(properties.ordering_satisfy(sort_s.clone())?, sorted);
+                Ok(hashes.load(Ordering::Relaxed))
+            };
+        let unsorted = count_hashes(&properties, false)?;
+        // Once `a` is sorted, so is `s`:
+        properties.add_ordering([PhysicalSortExpr::new_default(a)]);
+        let sorted = count_hashes(&properties, true)?;
+
+        for count in [unsorted, sorted] {
+            assert!(count <= 4 * DEPTH, "hashed {count} times at depth {DEPTH}");
+        }
         Ok(())
     }
 }
