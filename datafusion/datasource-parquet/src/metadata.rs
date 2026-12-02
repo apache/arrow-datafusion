@@ -52,6 +52,42 @@ const PARTIAL_NDV_THRESHOLD: f64 = 0.75;
 /// columns whose nonempty row groups prove that every data page is dictionary
 /// encoded. Missing NDV uses the non-null row count when available and the row
 /// count otherwise, matching schema-promotion behavior.
+fn strict_dictionary_ndv_upper_bound(
+    metadata: &ParquetMetaData,
+    col_idx: usize,
+) -> Option<usize> {
+    metadata
+        .row_groups()
+        .iter()
+        .try_fold(0usize, |upper_bound, row_group| {
+            let row_count = usize::try_from(row_group.num_rows()).ok()?;
+            let column = row_group.column(col_idx);
+            let all_dictionary_pages = column.dictionary_page_offset().is_some()
+                && column.page_encoding_stats_mask().is_some_and(|mask| {
+                    mask.is_only(Encoding::RLE_DICTIONARY)
+                        || mask.is_only(Encoding::PLAIN_DICTIONARY)
+                });
+            if row_count > 0 && !all_dictionary_pages {
+                return None;
+            }
+            let estimate = column
+                .statistics()
+                .and_then(|stats| {
+                    stats
+                        .distinct_count_opt()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .or_else(|| {
+                            stats
+                                .null_count_opt()
+                                .and_then(|nulls| usize::try_from(nulls).ok())
+                                .and_then(|nulls| row_count.checked_sub(nulls))
+                        })
+                })
+                .unwrap_or(row_count);
+            upper_bound.checked_add(estimate)
+        })
+}
+
 fn strict_dictionary_ndv_upper_bounds(
     metadata: &ParquetMetaData,
     schema_descr: &SchemaDescriptor,
@@ -60,40 +96,12 @@ fn strict_dictionary_ndv_upper_bounds(
         .filter_map(|col_idx| {
             let column = schema_descr.column(col_idx);
             let parts = column.path().parts();
-            if parts.len() != 1 {
-                return None;
-            }
-            let upper_bound = metadata.row_groups().iter().try_fold(
-                0usize,
-                |upper_bound, row_group| {
-                    let row_count = usize::try_from(row_group.num_rows()).ok()?;
-                    let column = row_group.column(col_idx);
-                    let all_dictionary_pages = column.dictionary_page_offset().is_some()
-                        && column.page_encoding_stats_mask().is_some_and(|mask| {
-                            mask.is_only(Encoding::RLE_DICTIONARY)
-                                || mask.is_only(Encoding::PLAIN_DICTIONARY)
-                        });
-                    if row_count > 0 && !all_dictionary_pages {
-                        return None;
-                    }
-                    let estimate = column
-                        .statistics()
-                        .and_then(|stats| {
-                            stats
-                                .distinct_count_opt()
-                                .and_then(|count| usize::try_from(count).ok())
-                                .or_else(|| {
-                                    stats
-                                        .null_count_opt()
-                                        .and_then(|nulls| usize::try_from(nulls).ok())
-                                        .and_then(|nulls| row_count.checked_sub(nulls))
-                                })
-                        })
-                        .unwrap_or(row_count);
-                    upper_bound.checked_add(estimate)
-                },
-            )?;
-            Some((parts[0].clone(), upper_bound))
+            (parts.len() == 1)
+                .then_some(parts[0].clone())
+                .and_then(|name| {
+                    strict_dictionary_ndv_upper_bound(metadata, col_idx)
+                        .map(|upper_bound| (name, upper_bound))
+                })
         })
         .collect()
 }
@@ -135,40 +143,65 @@ fn dictionary_promotion_candidates(
 /// present only when every nonempty row group has a dictionary page and
 /// page-level encoding statistics prove that every data page uses a dictionary
 /// encoding. Older writers commonly omit one or both fields.
+#[cfg(test)]
 pub(crate) fn physical_file_statistics(
     metadata: &ParquetMetaData,
     logical_file_schema: &Schema,
 ) -> PhysicalFileStatistics {
+    let column_indices: Vec<_> = (0..logical_file_schema.fields().len()).collect();
+    let file_metadata = metadata.file_metadata();
+    let native_file_schema = parquet_to_arrow_schema(
+        file_metadata.schema_descr(),
+        file_metadata.key_value_metadata(),
+    )
+    .unwrap_or_else(|_| Schema::empty());
+    physical_file_statistics_for_columns(
+        metadata,
+        logical_file_schema,
+        &native_file_schema,
+        &column_indices,
+    )
+}
+
+/// Extract physical statistics only for the requested logical column indices.
+pub(crate) fn physical_file_statistics_for_columns(
+    metadata: &ParquetMetaData,
+    logical_file_schema: &Schema,
+    native_file_schema: &Schema,
+    column_indices: &[usize],
+) -> PhysicalFileStatistics {
     let file_metadata = metadata.file_metadata();
     let schema_descr = file_metadata.schema_descr();
-    let native_file_schema =
-        parquet_to_arrow_schema(schema_descr, file_metadata.key_value_metadata()).ok();
+    let requested_names: HashSet<_> = column_indices
+        .iter()
+        .filter_map(|&table_index| logical_file_schema.fields().get(table_index))
+        .filter(|field| field.data_type() == &DataType::Utf8View)
+        .map(|field| field.name().as_str())
+        .collect();
     let top_level_columns: HashMap<&str, usize> = schema_descr
         .columns()
         .iter()
         .enumerate()
         .filter_map(|(index, column)| {
             let parts = column.path().parts();
-            (parts.len() == 1).then_some((parts[0].as_str(), index))
+            (parts.len() == 1 && requested_names.contains(parts[0].as_str()))
+                .then_some((parts[0].as_str(), index))
         })
         .collect();
-    let strict_ndv_upper_bounds =
-        strict_dictionary_ndv_upper_bounds(metadata, schema_descr);
-
-    let column_statistics = logical_file_schema
-        .fields()
+    let mut column_statistics: Vec<_> = column_indices
         .iter()
-        .map(|field| {
+        .filter_map(|&table_index| {
+            let field = logical_file_schema.fields().get(table_index)?;
             if field.data_type() != &DataType::Utf8View {
-                return PhysicalColumnStatistics::default();
+                return Some((table_index, PhysicalColumnStatistics::default()));
             }
             let Some(&column_index) = top_level_columns.get(field.name().as_str()) else {
-                return PhysicalColumnStatistics::default();
+                return Some((table_index, PhysicalColumnStatistics::default()));
             };
 
             let native_dictionary_value_type = native_file_schema
-                .as_ref()
-                .and_then(|schema| schema.field_with_name(field.name()).ok())
+                .field_with_name(field.name())
+                .ok()
                 .map(|field| match field.data_type() {
                     DataType::Dictionary(_, value_type) => value_type.as_ref(),
                     data_type => data_type,
@@ -198,7 +231,7 @@ pub(crate) fn physical_file_statistics(
                 }
                 saw_nonempty_row_group = true;
                 let Some(column) = row_group.columns().get(column_index) else {
-                    return PhysicalColumnStatistics::default();
+                    return Some((table_index, PhysicalColumnStatistics::default()));
                 };
                 let value_bytes = column
                     .unencoded_byte_array_data_bytes()
@@ -216,20 +249,27 @@ pub(crate) fn physical_file_statistics(
                     });
             }
 
-            PhysicalColumnStatistics {
-                dictionary_distinct_count_upper_bound: saw_nonempty_row_group
-                    .then(|| strict_ndv_upper_bounds.get(field.name()).copied())
-                    .flatten(),
-                native_dictionary_value_type,
-                min_row_group_value_bytes_per_row: saw_nonempty_row_group
-                    .then_some(min_value_bytes_per_row)
-                    .flatten(),
-                min_row_group_value_bytes_per_encoded_byte: saw_nonempty_row_group
-                    .then_some(min_value_bytes_per_encoded_byte)
-                    .flatten(),
-            }
+            Some((
+                table_index,
+                PhysicalColumnStatistics {
+                    dictionary_distinct_count_upper_bound: saw_nonempty_row_group
+                        .then(|| {
+                            strict_dictionary_ndv_upper_bound(metadata, column_index)
+                        })
+                        .flatten(),
+                    native_dictionary_value_type,
+                    min_row_group_value_bytes_per_row: saw_nonempty_row_group
+                        .then_some(min_value_bytes_per_row)
+                        .flatten(),
+                    min_row_group_value_bytes_per_encoded_byte: saw_nonempty_row_group
+                        .then_some(min_value_bytes_per_encoded_byte)
+                        .flatten(),
+                },
+            ))
         })
         .collect();
+    column_statistics.sort_unstable_by_key(|(index, _)| *index);
+    column_statistics.dedup_by_key(|(index, _)| *index);
 
     let num_rows = metadata
         .row_groups()
@@ -759,6 +799,30 @@ impl<'a> DFParquetMetadata<'a> {
         metadata: &ParquetMetaData,
         logical_file_schema: &SchemaRef,
     ) -> Result<Statistics> {
+        let native_file_schema = Self::native_schema_from_parquet_metadata(metadata)?;
+        Self::statistics_from_parquet_metadata_with_schema(
+            metadata,
+            logical_file_schema,
+            &native_file_schema,
+        )
+    }
+
+    pub(crate) fn native_schema_from_parquet_metadata(
+        metadata: &ParquetMetaData,
+    ) -> Result<Schema> {
+        let file_metadata = metadata.file_metadata();
+        parquet_to_arrow_schema(
+            file_metadata.schema_descr(),
+            file_metadata.key_value_metadata(),
+        )
+        .map_err(DataFusionError::from)
+    }
+
+    pub(crate) fn statistics_from_parquet_metadata_with_schema(
+        metadata: &ParquetMetaData,
+        logical_file_schema: &SchemaRef,
+        native_file_schema: &Schema,
+    ) -> Result<Statistics> {
         let row_groups_metadata = metadata.row_groups();
 
         // Use Statistics::default() as opposed to Statistics::new_unknown()
@@ -781,19 +845,13 @@ impl<'a> DFParquetMetadata<'a> {
 
         let file_metadata = metadata.file_metadata();
         let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
-        let mut physical_file_schema = parquet_to_arrow_schema(
-            file_metadata.schema_descr(),
-            file_metadata.key_value_metadata(),
-        )?;
-
-        if let Some(merged) =
-            apply_file_schema_type_coercions(logical_file_schema, &physical_file_schema)
-        {
-            physical_file_schema = merged;
-        }
+        let coerced_file_schema =
+            apply_file_schema_type_coercions(logical_file_schema, native_file_schema);
+        let physical_file_schema =
+            coerced_file_schema.as_ref().unwrap_or(native_file_schema);
 
         let leaf_resolver =
-            LeafResolver::new(file_metadata.schema_descr(), &physical_file_schema);
+            LeafResolver::new(file_metadata.schema_descr(), physical_file_schema);
 
         statistics.column_statistics = if has_statistics {
             let (mut max_accs, mut min_accs) = create_max_min_accs(logical_file_schema);
@@ -1638,6 +1696,113 @@ mod tests {
         }
 
         #[test]
+        fn projects_sparse_high_index_columns_and_fails_closed_on_view_native_type() {
+            let fields = ["value_0", "value_1", "value_2"]
+                .into_iter()
+                .map(|name| {
+                    Arc::new(
+                        SchemaType::primitive_type_builder(
+                            name,
+                            PhysicalType::BYTE_ARRAY,
+                        )
+                        .with_logical_type(Some(LogicalType::String))
+                        .build()
+                        .unwrap(),
+                    )
+                })
+                .collect();
+            let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
+                SchemaType::group_type_builder("schema")
+                    .with_fields(fields)
+                    .build()
+                    .unwrap(),
+            )));
+            let columns = [160, 80, 320]
+                .into_iter()
+                .enumerate()
+                .map(|(index, value_bytes)| {
+                    ColumnChunkMetaData::builder(parquet_schema.column(index))
+                        .set_num_values(10)
+                        .set_total_uncompressed_size(20)
+                        .set_dictionary_page_offset(Some(1))
+                        .set_page_encoding_stats_mask(EncodingMask::new_from_encodings(
+                            [Encoding::RLE_DICTIONARY].iter(),
+                        ))
+                        .set_unencoded_byte_array_data_bytes(Some(value_bytes))
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let row_group = RowGroupMetaData::builder(Arc::clone(&parquet_schema))
+                .set_num_rows(10)
+                .set_total_byte_size(100)
+                .set_column_metadata(columns)
+                .build()
+                .unwrap();
+            let file_metadata =
+                FileMetaData::new(1, 10, None, None, Arc::clone(&parquet_schema), None);
+            let metadata = ParquetMetaData::new(file_metadata, vec![row_group]);
+            let logical_schema = Schema::new(
+                (0..3)
+                    .map(|index| {
+                        Field::new(format!("value_{index}"), DataType::Utf8View, true)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let native_schema = Schema::new(
+                (0..3)
+                    .map(|index| {
+                        Field::new(format!("value_{index}"), DataType::Utf8, true)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+
+            let statistics = physical_file_statistics_for_columns(
+                &metadata,
+                &logical_schema,
+                &native_schema,
+                &[2, 0, 2, 99],
+            );
+            assert_eq!(statistics.column_indices().collect::<Vec<_>>(), vec![0, 2]);
+            assert_eq!(
+                statistics
+                    .column(0)
+                    .unwrap()
+                    .min_row_group_value_bytes_per_row,
+                Some(16)
+            );
+            assert_eq!(
+                statistics
+                    .column(2)
+                    .unwrap()
+                    .min_row_group_value_bytes_per_row,
+                Some(32)
+            );
+            assert!(statistics.column(1).is_none());
+
+            let view_native_schema = Schema::new(
+                (0..3)
+                    .map(|index| {
+                        Field::new(format!("value_{index}"), DataType::Utf8View, true)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let statistics = physical_file_statistics_for_columns(
+                &metadata,
+                &logical_schema,
+                &view_native_schema,
+                &[2],
+            );
+            assert!(
+                statistics
+                    .column(2)
+                    .unwrap()
+                    .native_dictionary_value_type
+                    .is_none()
+            );
+        }
+
+        #[test]
         fn requires_every_data_page_to_be_dictionary_encoded() {
             let schema = schema_descriptor();
             let logical_schema =
@@ -1651,12 +1816,15 @@ mod tests {
                 physical_file_statistics(&metadata, &logical_schema),
                 PhysicalFileStatistics {
                     num_rows: Some(20),
-                    column_statistics: vec![PhysicalColumnStatistics {
-                        dictionary_distinct_count_upper_bound: Some(20),
-                        native_dictionary_value_type: Some(DataType::Utf8),
-                        min_row_group_value_bytes_per_row: Some(16),
-                        min_row_group_value_bytes_per_encoded_byte: Some(8),
-                    }],
+                    column_statistics: vec![(
+                        0,
+                        PhysicalColumnStatistics {
+                            dictionary_distinct_count_upper_bound: Some(20),
+                            native_dictionary_value_type: Some(DataType::Utf8),
+                            min_row_group_value_bytes_per_row: Some(16),
+                            min_row_group_value_bytes_per_encoded_byte: Some(8),
+                        }
+                    )],
                 }
             );
 
@@ -1665,7 +1833,9 @@ mod tests {
                 row_group(&schema, Some(Encoding::PLAIN), Some(240)),
             ]);
             assert!(
-                physical_file_statistics(&metadata, &logical_schema).column_statistics[0]
+                physical_file_statistics(&metadata, &logical_schema)
+                    .column(0)
+                    .unwrap()
                     .dictionary_distinct_count_upper_bound
                     .is_none()
             );
@@ -1677,7 +1847,9 @@ mod tests {
                 Some(160),
             )]);
             assert!(
-                physical_file_statistics(&metadata, &logical_schema).column_statistics[0]
+                physical_file_statistics(&metadata, &logical_schema)
+                    .column(0)
+                    .unwrap()
                     .dictionary_distinct_count_upper_bound
                     .is_none()
             );
@@ -1694,7 +1866,9 @@ mod tests {
             ]);
 
             assert_eq!(
-                physical_file_statistics(&metadata, &logical_schema).column_statistics[0]
+                physical_file_statistics(&metadata, &logical_schema)
+                    .column(0)
+                    .unwrap()
                     .dictionary_distinct_count_upper_bound,
                 Some(30)
             );
@@ -1711,7 +1885,7 @@ mod tests {
             ]);
 
             let statistics = physical_file_statistics(&metadata, &logical_schema);
-            let column = &statistics.column_statistics[0];
+            let column = statistics.column(0).unwrap();
             assert_eq!(column.min_row_group_value_bytes_per_row, Some(3));
             assert_eq!(column.min_row_group_value_bytes_per_encoded_byte, Some(1));
         }
@@ -1726,12 +1900,15 @@ mod tests {
 
             assert_eq!(
                 statistics.column_statistics,
-                vec![PhysicalColumnStatistics {
-                    dictionary_distinct_count_upper_bound: None,
-                    native_dictionary_value_type: Some(DataType::Utf8),
-                    min_row_group_value_bytes_per_row: None,
-                    min_row_group_value_bytes_per_encoded_byte: None,
-                }]
+                vec![(
+                    0,
+                    PhysicalColumnStatistics {
+                        dictionary_distinct_count_upper_bound: None,
+                        native_dictionary_value_type: Some(DataType::Utf8),
+                        min_row_group_value_bytes_per_row: None,
+                        min_row_group_value_bytes_per_encoded_byte: None,
+                    }
+                )]
             );
 
             for row_group in [
@@ -1746,7 +1923,8 @@ mod tests {
                 let metadata = make_metadata(vec![row_group]);
                 assert!(
                     physical_file_statistics(&metadata, &logical_schema)
-                        .column_statistics[0]
+                        .column(0)
+                        .unwrap()
                         .dictionary_distinct_count_upper_bound
                         .is_none()
                 );

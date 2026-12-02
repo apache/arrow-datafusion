@@ -187,13 +187,16 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
     ///
     /// The default implementation delegates to
     /// [`Self::infer_stats_and_ordering`]. File formats that can provide
-    /// physical statistics should override this method.
+    /// physical statistics should override this method. Column indices are
+    /// sorted, unique indices into `table_schema`. Omitted evidence must be
+    /// treated as unavailable by consumers.
     async fn infer_stats_and_ordering_with_physical_statistics(
         &self,
         state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         table_schema: SchemaRef,
         object: &ObjectMeta,
+        _physical_column_indices: &[usize],
     ) -> Result<FileMeta> {
         self.infer_stats_and_ordering(state, store, table_schema, object)
             .await

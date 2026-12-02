@@ -51,7 +51,8 @@ use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 
 use crate::metadata::{
-    DFParquetMetadata, lex_ordering_to_sorting_columns, physical_file_statistics,
+    DFParquetMetadata, lex_ordering_to_sorting_columns,
+    physical_file_statistics_for_columns,
 };
 use crate::reader::CachedParquetFileReaderFactory;
 use crate::schema_coercion::{demote_dictionary_columns, dictionary_reads_enabled};
@@ -413,7 +414,7 @@ async fn fetch_stats_and_ordering(
     file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
     file_metadata_cache: Arc<FileMetadataCache>,
     table_schema: &SchemaRef,
-    collect_physical_statistics: bool,
+    physical_column_indices: Option<&[usize]>,
 ) -> Result<datafusion_datasource::file_format::FileMeta> {
     let metadata = DFParquetMetadata::new(store, object)
         .with_metadata_size_hint(metadata_size_hint)
@@ -421,17 +422,27 @@ async fn fetch_stats_and_ordering(
         .with_file_metadata_cache(Some(file_metadata_cache))
         .fetch_metadata()
         .await?;
-    let statistics =
-        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
+    let native_file_schema =
+        DFParquetMetadata::native_schema_from_parquet_metadata(&metadata)?;
+    let statistics = DFParquetMetadata::statistics_from_parquet_metadata_with_schema(
+        &metadata,
+        table_schema,
+        &native_file_schema,
+    )?;
     let ordering =
         crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
     let file_meta = datafusion_datasource::file_format::FileMeta::new(statistics)
         .with_ordering(ordering);
-    Ok(if collect_physical_statistics {
-        file_meta
-            .with_physical_statistics(physical_file_statistics(&metadata, table_schema))
-    } else {
-        file_meta
+    Ok(match physical_column_indices {
+        Some(column_indices) => {
+            file_meta.with_physical_statistics(physical_file_statistics_for_columns(
+                &metadata,
+                table_schema,
+                &native_file_schema,
+                column_indices,
+            ))
+        }
+        None => file_meta,
     })
 }
 
@@ -441,7 +452,7 @@ async fn infer_stats_and_ordering_impl(
     store: &Arc<dyn ObjectStore>,
     table_schema: SchemaRef,
     object: &ObjectMeta,
-    collect_physical_statistics: bool,
+    physical_column_indices: Option<Vec<usize>>,
 ) -> Result<datafusion_datasource::file_format::FileMeta> {
     let file_decryption_properties =
         get_file_decryption_properties(state, &format.options, &object.location).await?;
@@ -464,7 +475,7 @@ async fn infer_stats_and_ordering_impl(
             file_decryption_properties,
             file_metadata_cache,
             &table_schema,
-            collect_physical_statistics,
+            physical_column_indices.as_deref(),
         )
         .await
     };
@@ -685,7 +696,7 @@ impl FileFormat for ParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<datafusion_datasource::file_format::FileMeta> {
-        infer_stats_and_ordering_impl(self, state, store, table_schema, object, false)
+        infer_stats_and_ordering_impl(self, state, store, table_schema, object, None)
             .await
     }
 
@@ -695,9 +706,17 @@ impl FileFormat for ParquetFormat {
         store: &Arc<dyn ObjectStore>,
         table_schema: SchemaRef,
         object: &ObjectMeta,
+        physical_column_indices: &[usize],
     ) -> Result<datafusion_datasource::file_format::FileMeta> {
-        infer_stats_and_ordering_impl(self, state, store, table_schema, object, true)
-            .await
+        infer_stats_and_ordering_impl(
+            self,
+            state,
+            store,
+            table_schema,
+            object,
+            Some(physical_column_indices.to_vec()),
+        )
+        .await
     }
 
     async fn create_physical_plan(

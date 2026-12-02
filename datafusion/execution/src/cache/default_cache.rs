@@ -898,22 +898,27 @@ mod tests {
             table: None,
         };
         let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(&schema));
+        let physical_statistics = Arc::new(PhysicalFileStatistics {
+            num_rows: None,
+            column_statistics: (0..64)
+                .map(|index| (index, PhysicalColumnStatistics::default()))
+                .collect(),
+        });
         let cached_value = CachedFileMetadata::new(
             meta,
             schema_fingerprint,
             Arc::new(Statistics::new_unknown(&schema)),
             None,
         )
-        .with_physical_statistics(PhysicalFileStatistics {
-            num_rows: None,
-            column_statistics: vec![PhysicalColumnStatistics::default(); 64],
-        });
-        let physical_statistics = Arc::clone(
+        .with_shared_physical_statistics(Arc::clone(&physical_statistics));
+
+        assert!(Arc::ptr_eq(
+            &physical_statistics,
             cached_value
                 .physical_statistics
                 .as_ref()
-                .expect("physical statistics should be present"),
-        );
+                .expect("physical statistics should be present")
+        ));
 
         cache.put(&path, cached_value);
         let cached = cache.get(&path).expect("cache entry should be present");

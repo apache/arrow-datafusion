@@ -388,8 +388,35 @@ pub struct PhysicalFileStatistics {
     /// `None` means the format did not provide a valid count or the count
     /// could not be represented by `usize`.
     pub num_rows: Option<usize>,
-    /// One entry for each column in the file schema.
-    pub column_statistics: Vec<PhysicalColumnStatistics>,
+    /// Statistics keyed by column index in the file schema.
+    ///
+    /// Only columns requested by the scan are present. Entries are sorted by
+    /// index so wide schemas do not require a dense vector for every file.
+    pub column_statistics: Vec<(usize, PhysicalColumnStatistics)>,
+}
+
+impl PhysicalFileStatistics {
+    /// Returns statistics for `column_index` when they were collected.
+    pub fn column(&self, column_index: usize) -> Option<&PhysicalColumnStatistics> {
+        if let Ok(index) = self
+            .column_statistics
+            .binary_search_by_key(&column_index, |(index, _)| *index)
+        {
+            return Some(&self.column_statistics[index].1);
+        }
+        // Keep this accessor correct for external/internal-test construction
+        // that does not uphold the sorted representation invariant.
+        self.column_statistics
+            .iter()
+            .find_map(|(index, statistics)| {
+                (*index == column_index).then_some(statistics)
+            })
+    }
+
+    /// Returns the collected column indices.
+    pub fn column_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.column_statistics.iter().map(|(index, _)| *index)
+    }
 }
 
 /// Physical statistics for one column stored in a data file.
@@ -1245,6 +1272,30 @@ mod tests {
     use crate::assert_contains;
     use arrow::datatypes::Field;
     use std::sync::Arc;
+
+    #[test]
+    fn physical_file_statistics_column_handles_sparse_and_unsorted_entries() {
+        let first = PhysicalColumnStatistics {
+            dictionary_distinct_count_upper_bound: Some(1),
+            ..Default::default()
+        };
+        let second = PhysicalColumnStatistics {
+            dictionary_distinct_count_upper_bound: Some(2),
+            ..Default::default()
+        };
+        let statistics = PhysicalFileStatistics {
+            num_rows: None,
+            column_statistics: vec![(17, first), (3, second)],
+        };
+
+        assert_eq!(
+            statistics
+                .column(3)
+                .and_then(|column| column.dictionary_distinct_count_upper_bound),
+            Some(2)
+        );
+        assert!(statistics.column(4).is_none());
+    }
 
     #[test]
     fn test_get_value() {

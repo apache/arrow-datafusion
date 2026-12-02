@@ -58,10 +58,11 @@ const MIN_AGGREGATE_VALUE_BYTES: usize = 8 * 1024 * 1024;
 // distinct values. Keep the NDV signal independent from the byte/work gate so
 // this conservative boundary can be calibrated by end-to-end benchmarks.
 const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize = 10_000;
-// A filter-only rewrite only saves the difference between a 16-byte Utf8View
-// slot and a 4-byte dictionary key. Require enough rows for those savings to
-// matter before paying for a different scan representation.
-const MIN_FILTER_SAVED_BYTES: usize = 64 * 1024 * 1024;
+// For filter-only rewrites, credit only the logical value bytes beyond a
+// 4-byte dictionary key, capped by a 16-byte Utf8View slot. This conservative
+// work proxy avoids changing representation for short inline strings whose
+// direct comparisons are already cheap.
+const MIN_FILTER_VALUE_WORK_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum DictionaryUse {
@@ -80,14 +81,16 @@ impl DictionaryUse {
     fn min_work_bytes(self) -> usize {
         match self {
             Self::Aggregate => MIN_AGGREGATE_VALUE_BYTES,
-            Self::Filter => MIN_FILTER_SAVED_BYTES,
+            Self::Filter => MIN_FILTER_VALUE_WORK_BYTES,
         }
     }
 
     fn work_bytes_per_row(self, value_bytes_per_row: usize) -> usize {
         match self {
             Self::Aggregate => value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES),
-            Self::Filter => UTF8_VIEW_SLOT_BYTES - size_of::<i32>(),
+            Self::Filter => value_bytes_per_row
+                .min(UTF8_VIEW_SLOT_BYTES)
+                .saturating_sub(size_of::<i32>()),
         }
     }
 }
@@ -233,16 +236,35 @@ impl DictionaryPreservation {
             };
             if source_predicate.as_ref().is_some_and(|predicate| {
                 !Self::candidate_has_supported_filter_use(predicate, table_index)
-            }) || !Self::is_profitable(
-                config,
-                table_index,
-                None,
-                DictionaryUse::Filter,
-            ) {
+            }) {
                 continue;
             }
             table_indices.push(table_index);
         }
+        if table_indices.is_empty() {
+            return Ok(None);
+        }
+        table_indices.retain(|table_index| {
+            Self::first_file_may_be_profitable(
+                config,
+                *table_index,
+                DictionaryUse::Filter,
+            )
+        });
+        if table_indices.is_empty() {
+            return Ok(None);
+        }
+        let Some(physical_files) = Self::unique_physical_file_statistics(config) else {
+            return Ok(None);
+        };
+        table_indices.retain(|table_index| {
+            Self::is_profitable_with_physical_files(
+                &physical_files,
+                *table_index,
+                None,
+                DictionaryUse::Filter,
+            )
+        });
         if table_indices.is_empty() {
             return Ok(None);
         }
@@ -358,6 +380,7 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
+        let mut physical_files_by_scan = HashMap::new();
         let group_columns: Vec<_> = group_columns
             .into_iter()
             .filter(|column| {
@@ -388,10 +411,24 @@ impl DictionaryPreservation {
                         return false;
                     }
                 };
-                let distinct_count = Self::dictionary_distinct_count_upper_bound(
+                if !Self::first_file_may_be_profitable(
                     config,
                     column.table_index,
-                );
+                    DictionaryUse::Aggregate,
+                ) {
+                    return false;
+                }
+                let physical_files = physical_files_by_scan
+                    .entry(std::ptr::from_ref(config))
+                    .or_insert_with(|| Self::unique_physical_file_statistics(config));
+                let Some(physical_files) = physical_files.as_deref() else {
+                    return false;
+                };
+                let distinct_count =
+                    Self::dictionary_distinct_count_upper_bound_with_physical_files(
+                        physical_files,
+                        column.table_index,
+                    );
                 let may_have_null = statistics
                     .column_statistics
                     .get(column.aggregate_input_index)
@@ -408,8 +445,8 @@ impl DictionaryPreservation {
                             may_have_null,
                         )
                     })
-                    && Self::is_profitable(
-                        config,
+                    && Self::is_profitable_with_physical_files(
+                        physical_files,
                         column.table_index,
                         Some(input_rows),
                         DictionaryUse::Aggregate,
@@ -942,7 +979,7 @@ impl DictionaryPreservation {
 
     fn unique_physical_file_statistics(
         config: &FileScanConfig,
-    ) -> Option<Vec<PhysicalFileStatistics>> {
+    ) -> Option<Vec<Arc<PhysicalFileStatistics>>> {
         if config.expr_adapter_factory.is_some() || !Self::ranges_cover_full_files(config)
         {
             return None;
@@ -952,13 +989,14 @@ impl DictionaryPreservation {
             if file.arrow_schema.is_some() || file.extensions.len() != 1 {
                 return None;
             }
-            let physical = file.extension::<PhysicalFileStatistics>()?.clone();
+            let physical = file.extensions.get_arc::<PhysicalFileStatistics>()?;
             match files_by_path.entry(file.object_meta.location.clone()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(physical);
                 }
                 std::collections::hash_map::Entry::Occupied(entry)
-                    if entry.get() != &physical =>
+                    if !Arc::ptr_eq(entry.get(), &physical)
+                        && entry.get().as_ref() != physical.as_ref() =>
                 {
                     return None;
                 }
@@ -968,20 +1006,54 @@ impl DictionaryPreservation {
         (!files_by_path.is_empty()).then(|| files_by_path.into_values().collect())
     }
 
-    fn dictionary_distinct_count_upper_bound(
+    /// Cheap reject-only gate before validating and deduplicating every file
+    /// range. Acceptance still requires the full scan-wide checks below.
+    fn first_file_may_be_profitable(
         config: &FileScanConfig,
         table_index: usize,
-    ) -> Option<usize> {
-        Self::unique_physical_file_statistics(config)?
+        dictionary_use: DictionaryUse,
+    ) -> bool {
+        let Some(file) = config
+            .file_groups
             .iter()
-            .try_fold(0usize, |total, physical| {
-                total.checked_add(
-                    physical
-                        .column_statistics
-                        .get(table_index)?
-                        .dictionary_distinct_count_upper_bound?,
-                )
-            })
+            .flat_map(|group| group.iter())
+            .next()
+        else {
+            return false;
+        };
+        if file.arrow_schema.is_some() || file.extensions.len() != 1 {
+            return false;
+        }
+        let Some(column) = file
+            .extension::<PhysicalFileStatistics>()
+            .and_then(|statistics| statistics.column(table_index))
+        else {
+            return false;
+        };
+        let Some(value_bytes_per_row) = column.min_row_group_value_bytes_per_row else {
+            return false;
+        };
+        column.dictionary_distinct_count_upper_bound.is_some()
+            && column.native_dictionary_value_type == Some(DataType::Utf8)
+            && column
+                .min_row_group_value_bytes_per_encoded_byte
+                .is_some_and(|ratio| {
+                    ratio >= dictionary_use.min_value_bytes_per_parquet_byte()
+                })
+            && dictionary_use.work_bytes_per_row(value_bytes_per_row) > 0
+    }
+
+    fn dictionary_distinct_count_upper_bound_with_physical_files(
+        physical_files: &[Arc<PhysicalFileStatistics>],
+        table_index: usize,
+    ) -> Option<usize> {
+        physical_files.iter().try_fold(0usize, |total, physical| {
+            total.checked_add(
+                physical
+                    .column(table_index)?
+                    .dictionary_distinct_count_upper_bound?,
+            )
+        })
     }
 
     fn has_sufficient_aggregation_heaviness(
@@ -1003,6 +1075,7 @@ impl DictionaryPreservation {
                 .is_some_and(|minimum_rows| rows >= minimum_rows)
     }
 
+    #[cfg(test)]
     fn is_profitable(
         config: &FileScanConfig,
         table_index: usize,
@@ -1012,7 +1085,20 @@ impl DictionaryPreservation {
         let Some(physical_files) = Self::unique_physical_file_statistics(config) else {
             return false;
         };
+        Self::is_profitable_with_physical_files(
+            &physical_files,
+            table_index,
+            input_rows,
+            dictionary_use,
+        )
+    }
 
+    fn is_profitable_with_physical_files(
+        physical_files: &[Arc<PhysicalFileStatistics>],
+        table_index: usize,
+        input_rows: Option<usize>,
+        dictionary_use: DictionaryUse,
+    ) -> bool {
         let footer_rows = || {
             physical_files.iter().try_fold(0usize, |total, physical| {
                 total.checked_add(physical.num_rows?)
@@ -1040,9 +1126,9 @@ impl DictionaryPreservation {
 
         let mut saw_file = false;
         let mut min_value_bytes_per_row = usize::MAX;
-        for physical in &physical_files {
+        for physical in physical_files {
             saw_file = true;
-            let Some(column) = physical.column_statistics.get(table_index) else {
+            let Some(column) = physical.column(table_index) else {
                 return false;
             };
             if column.dictionary_distinct_count_upper_bound.is_none() {
@@ -1201,17 +1287,21 @@ mod tests {
             column_statistics: value_bytes
                 .iter()
                 .zip(parquet_uncompressed_bytes)
-                .map(
-                    |(bytes, parquet_uncompressed_bytes)| PhysicalColumnStatistics {
-                        dictionary_distinct_count_upper_bound,
-                        native_dictionary_value_type: Some(DataType::Utf8),
-                        min_row_group_value_bytes_per_row: Some(*bytes / 10_000_000),
-                        min_row_group_value_bytes_per_encoded_byte:
-                            parquet_uncompressed_bytes
-                                .filter(|bytes| *bytes != 0)
-                                .map(|encoded_bytes| *bytes / encoded_bytes),
-                    },
-                )
+                .enumerate()
+                .map(|(index, (bytes, parquet_uncompressed_bytes))| {
+                    (
+                        index,
+                        PhysicalColumnStatistics {
+                            dictionary_distinct_count_upper_bound,
+                            native_dictionary_value_type: Some(DataType::Utf8),
+                            min_row_group_value_bytes_per_row: Some(*bytes / 10_000_000),
+                            min_row_group_value_bytes_per_encoded_byte:
+                                parquet_uncompressed_bytes
+                                    .filter(|bytes| *bytes != 0)
+                                    .map(|encoded_bytes| *bytes / encoded_bytes),
+                        },
+                    )
+                })
                 .collect(),
         };
         let mut file = PartitionedFile::new("data.parquet", 1024);
@@ -1325,7 +1415,7 @@ mod tests {
             num_rows: Some(10_000_000),
             column_statistics: (0..column_count)
                 .map(|index| {
-                    if index == candidate_index {
+                    let statistics = if index == candidate_index {
                         PhysicalColumnStatistics {
                             dictionary_distinct_count_upper_bound,
                             native_dictionary_value_type: Some(native_value_type.clone()),
@@ -1336,7 +1426,8 @@ mod tests {
                         }
                     } else {
                         PhysicalColumnStatistics::default()
-                    }
+                    };
+                    (index, statistics)
                 })
                 .collect(),
         }
@@ -1539,7 +1630,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, _)| {
-                    if index == 1 {
+                    let statistics = if index == 1 {
                         PhysicalColumnStatistics {
                             dictionary_distinct_count_upper_bound: Some(100),
                             native_dictionary_value_type: Some(DataType::Utf8),
@@ -1548,7 +1639,8 @@ mod tests {
                         }
                     } else {
                         PhysicalColumnStatistics::default()
-                    }
+                    };
+                    (index, statistics)
                 })
                 .collect(),
         };
@@ -1939,8 +2031,8 @@ mod tests {
             DataType::Utf8View,
             false,
         )]));
-        let saved_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
-        let rows_at_threshold = MIN_FILTER_SAVED_BYTES.div_ceil(saved_bytes_per_row);
+        let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
+        let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
         for (rows, expected) in [
             (Some(rows_at_threshold - 1), false),
             (Some(rows_at_threshold), true),
@@ -1948,14 +2040,17 @@ mod tests {
         ] {
             let physical_statistics = PhysicalFileStatistics {
                 num_rows: rows,
-                column_statistics: vec![PhysicalColumnStatistics {
-                    dictionary_distinct_count_upper_bound: Some(100),
-                    native_dictionary_value_type: Some(DataType::Utf8),
-                    min_row_group_value_bytes_per_row: Some(16),
-                    min_row_group_value_bytes_per_encoded_byte: Some(
-                        MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
-                    ),
-                }],
+                column_statistics: vec![(
+                    0,
+                    PhysicalColumnStatistics {
+                        dictionary_distinct_count_upper_bound: Some(100),
+                        native_dictionary_value_type: Some(DataType::Utf8),
+                        min_row_group_value_bytes_per_row: Some(16),
+                        min_row_group_value_bytes_per_encoded_byte: Some(
+                            MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
+                        ),
+                    },
+                )],
             };
             let file = PartitionedFile::new("data.parquet", 1024)
                 .with_extension(physical_statistics);
@@ -1971,6 +2066,37 @@ mod tests {
                 expected
             );
         }
+
+        assert_eq!(DictionaryUse::Filter.work_bytes_per_row(3), 0);
+        assert_eq!(DictionaryUse::Filter.work_bytes_per_row(4), 0);
+        assert_eq!(DictionaryUse::Filter.work_bytes_per_row(5), 1);
+        assert_eq!(DictionaryUse::Filter.work_bytes_per_row(16), 12);
+        assert_eq!(DictionaryUse::Filter.work_bytes_per_row(32), 12);
+
+        let short_values = PhysicalFileStatistics {
+            num_rows: Some(usize::MAX),
+            column_statistics: vec![(
+                0,
+                PhysicalColumnStatistics {
+                    dictionary_distinct_count_upper_bound: Some(100),
+                    native_dictionary_value_type: Some(DataType::Utf8),
+                    min_row_group_value_bytes_per_row: Some(size_of::<i32>()),
+                    min_row_group_value_bytes_per_encoded_byte: Some(
+                        MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
+                    ),
+                },
+            )],
+        };
+        let file =
+            PartitionedFile::new("short.parquet", 1024).with_extension(short_values);
+        let scan = scan_plan(schema, vec![file], None, None, None)?;
+        let config = find_scan(&scan).expect("test scan should use FileScanConfig");
+        assert!(!DictionaryPreservation::is_profitable(
+            config,
+            0,
+            None,
+            DictionaryUse::Filter,
+        ));
         Ok(())
     }
 
@@ -2450,9 +2576,9 @@ mod tests {
             PhysicalFileStatistics {
                 num_rows: Some(10_000_000),
                 column_statistics: vec![
-                    PhysicalColumnStatistics::default(),
-                    candidate(),
-                    candidate(),
+                    (0, PhysicalColumnStatistics::default()),
+                    (1, candidate()),
+                    (2, candidate()),
                 ],
             },
         );

@@ -99,6 +99,11 @@ pub struct CachedFileMetadata {
     /// This is shared so cache lookups do not copy the per-column metadata
     /// when a scan only needs the logical statistics.
     pub physical_statistics: Option<Arc<PhysicalFileStatistics>>,
+    /// Column indices for which physical statistics were requested.
+    ///
+    /// This includes columns whose format returned no usable evidence, so a
+    /// cache hit does not repeatedly decode the same footer.
+    pub physical_statistics_coverage: Vec<usize>,
 }
 
 impl CachedFileMetadata {
@@ -115,15 +120,39 @@ impl CachedFileMetadata {
             statistics,
             ordering,
             physical_statistics: None,
+            physical_statistics_coverage: vec![],
         }
     }
 
     /// Attach physical per-column statistics to this cache entry.
     pub fn with_physical_statistics(
-        mut self,
+        self,
         physical_statistics: PhysicalFileStatistics,
     ) -> Self {
-        self.physical_statistics = Some(Arc::new(physical_statistics));
+        self.with_shared_physical_statistics(Arc::new(physical_statistics))
+    }
+
+    /// Attach shared physical per-column statistics to this cache entry.
+    pub fn with_shared_physical_statistics(
+        mut self,
+        physical_statistics: Arc<PhysicalFileStatistics>,
+    ) -> Self {
+        self.physical_statistics_coverage =
+            physical_statistics.column_indices().collect();
+        self.physical_statistics_coverage.sort_unstable();
+        self.physical_statistics_coverage.dedup();
+        self.physical_statistics = Some(physical_statistics);
+        self
+    }
+
+    /// Record columns for which physical statistics were requested.
+    pub fn with_physical_statistics_coverage(
+        mut self,
+        mut column_indices: Vec<usize>,
+    ) -> Self {
+        column_indices.sort_unstable();
+        column_indices.dedup();
+        self.physical_statistics_coverage = column_indices;
         self
     }
 
@@ -159,8 +188,9 @@ impl DFHeapSize for CachedFileMetadata {
             + self.statistics.heap_size(ctx)
             + self.physical_statistics.as_ref().map_or(0, |statistics| {
                 statistics.column_statistics.capacity()
-                    * size_of::<PhysicalColumnStatistics>()
+                    * size_of::<(usize, PhysicalColumnStatistics)>()
             })
+            + self.physical_statistics_coverage.capacity() * size_of::<usize>()
         // Do not deep-count `schema_fingerprint`: each ListingTable shares one
         // fingerprint across all cached files.
         //TODO add ordering once LexOrdering/PhysicalExpr implements DFHeapSize
