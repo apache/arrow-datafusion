@@ -358,8 +358,10 @@ impl ListingTableUrl {
 /// # Cache Behavior:
 /// A full table listing can satisfy a prefix-filtered request by filtering the
 /// cached files. On cache miss, only the requested path is listed and cached.
-/// Once the listing exceeds the cache budget, the buffered prefix and remaining
-/// objects are streamed without caching the incomplete listing.
+/// Once the estimated cache-entry weight exceeds the budget, the buffered prefix
+/// and remaining objects are streamed without caching the incomplete listing.
+/// This estimate does not bound spare vector capacity, the crossing object, or
+/// downstream allocations.
 async fn list_with_cache<'b>(
     ctx: &'b dyn Session,
     store: &'b dyn ObjectStore,
@@ -412,19 +414,13 @@ async fn list_with_cache<'b>(
                 }
                 let mut vec = Vec::new();
                 while let Some(meta) = list.try_next().await? {
-                    // Admission uses the final, right-sized vector, not spare capacity
-                    // from growth. Count only bytes that shrink_to_fit cannot remove.
-                    let next_size = size
-                        .checked_add(size_of::<ObjectMeta>())
-                        .and_then(|size| size.checked_add(meta_heap_bytes(&meta)));
-                    vec.push(meta);
-                    match next_size {
-                        Some(next_size) if next_size <= limit => size = next_size,
-                        _ => {
-                            return Ok(futures::stream::iter(vec.into_iter().map(Ok))
-                                .chain(list)
-                                .boxed());
-                        }
+                    if let Some(meta) =
+                        push_if_cacheable(&mut vec, meta, &mut size, limit)
+                    {
+                        return Ok(futures::stream::iter(vec.into_iter().map(Ok))
+                            .chain(futures::stream::once(async move { Ok(meta) }))
+                            .chain(list)
+                            .boxed());
                     }
                 }
                 vec.shrink_to_fit(); // Right-size before caching
@@ -438,6 +434,26 @@ async fn list_with_cache<'b>(
                     .boxed(),
             )
         }
+    }
+}
+
+// Cache admission is based on a right-sized vector, not its spare capacity.
+fn push_if_cacheable(
+    files: &mut Vec<ObjectMeta>,
+    meta: ObjectMeta,
+    size: &mut usize,
+    limit: usize,
+) -> Option<ObjectMeta> {
+    let next_size = size
+        .checked_add(size_of::<ObjectMeta>())
+        .and_then(|size| size.checked_add(meta_heap_bytes(&meta)));
+    match next_size {
+        Some(next_size) if next_size <= limit => {
+            *size = next_size;
+            files.push(meta);
+            None
+        }
+        _ => Some(meta),
     }
 }
 
@@ -1322,12 +1338,19 @@ mod tests {
                 listing,
                 fitting_objects,
             ))?;
-            let result = match url.list_all_files(&session, &store, "parquet").await {
-                Ok(stream) => stream.try_collect::<Vec<_>>().await,
-                Err(error) => Err(error),
+            let result = url.list_all_files(&session, &store, "parquet").await;
+            let error = if fitting_objects == 1 {
+                let mut stream =
+                    result.expect("oversized listing should return a stream");
+                assert_eq!(stream.try_next().await?, Some(listing.object(0)));
+                assert_eq!(stream.try_next().await?, Some(listing.object(1)));
+                stream.try_next().await.unwrap_err()
+            } else {
+                result
+                    .err()
+                    .expect("cacheable listing should fail during prefetch")
             };
 
-            let error = result.unwrap_err();
             assert!(matches!(&error, DataFusionError::ObjectStore(_)));
             assert!(error.to_string().contains("generated listing failure"));
             let cache = session
@@ -1337,6 +1360,56 @@ mod tests {
                 .unwrap();
             assert!(cache.get(&listing_cache_key(&url)).is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_collecting_near_budget_listing_does_not_grow_prefix_at_cutoff()
+    -> Result<()> {
+        let url = ListingTableUrl::parse("/table/")?;
+        let mut buffered = Vec::with_capacity(4096);
+        let fitting_objects = buffered.capacity();
+        let store =
+            MockObjectStore::with_generated_listing(fitting_objects + 1, 128, None);
+        let listing = store.generated_listing.as_ref().unwrap();
+        let limit = generated_listing_weight(&url, listing, fitting_objects);
+        let mut size = listing_cache_key(&url).size();
+
+        for index in 0..fitting_objects {
+            assert!(
+                push_if_cacheable(&mut buffered, listing.object(index), &mut size, limit)
+                    .is_none(),
+                "object should fit"
+            );
+        }
+        assert_eq!(buffered.len(), buffered.capacity());
+        let original_capacity = buffered.capacity();
+        let crossing = push_if_cacheable(
+            &mut buffered,
+            listing.object(fitting_objects),
+            &mut size,
+            limit,
+        )
+        .expect("crossing object must not fit");
+        assert_eq!(buffered.capacity(), original_capacity);
+        assert_eq!(buffered.len(), fitting_objects);
+
+        let session = session_with_listing_cache(limit)?;
+        let files = url
+            .list_all_files(&session, &store, "parquet")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut expected = buffered;
+        expected.push(crossing);
+        assert_eq!(files, expected);
+        assert_eq!(listing.polled.load(Ordering::Relaxed), fitting_objects + 1);
+        let cache = session
+            .runtime_env
+            .cache_manager
+            .get_list_files_cache()
+            .unwrap();
+        assert!(cache.get(&listing_cache_key(&url)).is_none());
         Ok(())
     }
 
