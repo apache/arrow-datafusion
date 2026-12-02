@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
+use crate::joins::ArrayMap;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::bloom_filter::{
@@ -945,6 +946,10 @@ impl SharedBuildAccumulator {
             self.update_filter(&rest, Some(in_list))?;
             return Ok(None);
         }
+        if self.bounds_are_exact(rest.bounds.as_ref(), num_distinct) {
+            self.update_filter(&rest, None)?;
+            return Ok(None);
+        }
         rest.pruning_bitmap =
             self.merge_pruning_bitmaps(&non_empty, rest.bounds.as_ref());
         let bloom_filter = BloomFilterBuilder::try_new(
@@ -992,6 +997,26 @@ impl SharedBuildAccumulator {
             .unwrap_or_else(|| lit(true));
         self.dynamic_filter
             .update(self.preserve_probe_nulls(filter_expr, rest.keys_have_null)?)
+    }
+
+    /// Whether the build side holds every key between its bounds, so that the
+    /// bounds predicate alone tests membership.
+    ///
+    /// Safe for any `num_distinct`: the bounds keep every build key, so a wrong
+    /// count can only make the filter less selective.
+    fn bounds_are_exact(
+        &self,
+        bounds: Option<&PartitionBounds>,
+        num_distinct: usize,
+    ) -> bool {
+        if self.on_right.len() != 1 {
+            return false;
+        }
+        let span = bounds.and_then(|b| b.get_column_bounds(0)).and_then(|b| {
+            let min = ArrayMap::key_to_u64(&b.min)?;
+            Some(ArrayMap::key_to_u64(&b.max)?.wrapping_sub(min))
+        });
+        span.and_then(|span| span.checked_add(1)) == Some(num_distinct as u64)
     }
 
     /// One [`KeyRangeBitmap`] for the keys of all partitions, so that scans can
@@ -1809,6 +1834,39 @@ mod tests {
             assert_eq!(pass, (0..=3997).contains(&k), "key {k}");
         }
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// The bounds of a build side that holds every key of its range need no bloom
+    /// filter. A range with one missing key does.
+    #[test]
+    fn dense_keys_use_only_the_bounds() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let filter = |parts: Vec<Vec<i32>>| {
+            let mut acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.global_filter_options.memory_pool = Some(Arc::clone(&pool));
+            let parts = parts.into_iter().map(reported_map).collect();
+            acc.build_filter_for_test(FinalizeInput::Partitioned(parts))
+                .unwrap();
+            (current_expr(&acc), acc)
+        };
+        let part = |r: i32| (-2000..2000).filter(|k| k & 1 == r).collect::<Vec<_>>();
+
+        let (expr, _acc) = filter(vec![part(0), part(1)]);
+        assert_eq!(
+            expr.to_string(),
+            "probe_key@0 >= -2000 AND probe_key@0 <= 1999"
+        );
+        assert_eq!(
+            eval_bool(&expr, vec![-2001, -2000, 0, 1999, 2000]),
+            [false, true, true, true, false]
+        );
+        // The unused filter is released while the accumulator is alive
+        assert_eq!(pool.reserved(), 0);
+
+        let mut one_missing = part(1);
+        one_missing.remove(1000);
+        let (expr, _acc) = filter(vec![part(0), one_missing]);
+        assert!(expr.to_string().ends_with("AND bloom_filter"), "{expr}");
     }
 
     /// The bloom filter carries one key-range bitmap for all partitions, so scans
