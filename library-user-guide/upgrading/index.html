@@ -948,6 +948,16 @@ new hook at its default (<code class="docutils literal notranslate"><span class=
 <a class="reference external" href="https://github.com/apache/datafusion/issues/27941">Issue #27941</a> tracks the
 decoder work.</p>
 </section>
+<section id="missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again">
+<h3>Missing Parquet null counts from older parquet-rs writers mean zero again<a class="headerlink" href="#missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again" title="Link to this heading">#</a></h3>
+<p>DataFusion 56.0.0 started treating an omitted Parquet <code class="docutils literal notranslate"><span class="pre">null_count</span></code> as unknown.
+parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
+counts, so DataFusion now reads a missing count as zero for files whose
+<code class="docutils literal notranslate"><span class="pre">created_by</span></code> names one of those writers. <code class="docutils literal notranslate"><span class="pre">IS</span> <span class="pre">NULL</span></code> row-group pruning,
+<code class="docutils literal notranslate"><span class="pre">COUNT(column)</span></code> from metadata, sort elimination and <code class="docutils literal notranslate"><span class="pre">NULLS</span> <span class="pre">FIRST</span></code> TopK pruning
+return for these files without rewriting them. Files from other writers keep
+the 56.0.0 behavior.</p>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1039,6 +1049,7 @@ decoder work.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dataframes-built-from-arrays-derive-field-nullability-from-the-data"><code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>s built from arrays derive field nullability from the data</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result"><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datasource-filesource-and-datasink-serialize-only-their-own-state"><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again">Missing Parquet null counts from older parquet-rs writers mean zero again</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>

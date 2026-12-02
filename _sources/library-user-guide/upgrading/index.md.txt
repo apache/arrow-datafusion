@@ -502,6 +502,16 @@ new hook at its default (`Ok(None)`) and keep encoding and decoding the whole
 [Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
 decoder work.
 
+### Missing Parquet null counts from older parquet-rs writers mean zero again
+
+DataFusion 56.0.0 started treating an omitted Parquet `null_count` as unknown.
+parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
+counts, so DataFusion now reads a missing count as zero for files whose
+`created_by` names one of those writers. `IS NULL` row-group pruning,
+`COUNT(column)` from metadata, sort elimination and `NULLS FIRST` TopK pruning
+return for these files without rewriting them. Files from other writers keep
+the 56.0.0 behavior.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
