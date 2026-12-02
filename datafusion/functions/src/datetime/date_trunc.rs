@@ -1350,7 +1350,7 @@ fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
 }
 
 /// Whether truncating to `granularity` in the local time of `tz` never reverses
-/// two instants. Computed once per timezone name.
+/// two instants. Computed once per timezone name that has transitions.
 fn local_truncation_preserves_order(
     tz_name: &str,
     tz: Tz,
@@ -1362,7 +1362,15 @@ fn local_truncation_preserves_order(
     if let Some(order) = lock().get(tz_name) {
         return order.preserves(granularity);
     }
-    let order = LocalTruncationOrder::new(tz_name, tz);
+    let Some(spans) = UtcOffsetSpans::for_timezone(tz_name) else {
+        return false;
+    };
+    // Without transitions, as in `UTC` and fixed offsets, local time is the
+    // epoch value plus a constant, so truncating it is monotone.
+    if spans.transitions().is_empty() {
+        return true;
+    }
+    let order = LocalTruncationOrder::new(spans.transitions(), tz);
     lock().insert(tz_name.to_owned(), order);
     order.preserves(granularity)
 }
@@ -1381,11 +1389,8 @@ struct LocalTruncationOrder {
 }
 
 impl LocalTruncationOrder {
-    fn new(tz_name: &str, tz: Tz) -> Self {
-        let Some(spans) = UtcOffsetSpans::for_timezone(tz_name) else {
-            return Self::from_fn(|_| false);
-        };
-        let transitions = spans.transitions();
+    /// `transitions` are the UTC offset transitions of `tz`, in epoch seconds.
+    fn new(transitions: &[i64], tz: Tz) -> Self {
         Self::from_fn(|granularity| match granularity {
             DatePart::Hour => transitions.is_empty(),
             _ => transitions.iter().all(|&transition| {
