@@ -335,10 +335,10 @@ impl From<EquivalenceClass> for Vec<Arc<dyn PhysicalExpr>> {
     }
 }
 
-type AugmentedMapping<'a> = IndexMap<
-    &'a Arc<dyn PhysicalExpr>,
-    (&'a ProjectionTargets, Option<&'a EquivalenceClass>),
->;
+struct AugmentedMapping<'a> {
+    mapping: &'a ProjectionMapping,
+    class_entries: Vec<(&'a ProjectionTargets, &'a EquivalenceClass)>,
+}
 
 /// A set of distinct [`EquivalenceClass`]es.
 ///
@@ -701,7 +701,7 @@ impl EquivalenceGroup {
                 .map(|child| {
                     // First, we try to project children with an exact match. If
                     // we are unable to do this, we consult equivalence classes.
-                    if let Some((targets, _)) = aug_mapping.get(child) {
+                    if let Some(targets) = aug_mapping.mapping.get(child) {
                         // If we match the source, we can project directly:
                         let (target, _) = targets.first();
                         Some(Arc::clone(target))
@@ -717,12 +717,12 @@ impl EquivalenceGroup {
 
         // Project expressions whose children could not be projected by consulting
         // equivalence classes.
-        for (targets, eq_class) in aug_mapping.values() {
+        for (targets, eq_class) in &aug_mapping.class_entries {
             // If we match an equivalent expression to a source expression in
             // the mapping, then we can project. For example, if we have the
             // mapping `(a as a1, a + c)` and the equivalence `a == b`,
             // expression `b` projects to `a1`.
-            if eq_class.as_ref().is_some_and(|cls| cls.contains(expr)) {
+            if eq_class.contains(expr) {
                 let (target, _) = targets.first();
                 return Some(Arc::clone(target));
             }
@@ -734,23 +734,31 @@ impl EquivalenceGroup {
         &'a self,
         mapping: &'a ProjectionMapping,
     ) -> AugmentedMapping<'a> {
-        mapping
-            .iter()
-            .map(|(k, v)| {
-                // A source expression may only be in a class in its normalized
-                // form. For example, if `a == b`, `a + c` is in a class, and
-                // the mapping has `b + c`, then the class of `b + c` is found
-                // only through `a + c`. A leaf that is in no class normalizes
-                // to itself, so only expressions with children are normalized.
-                let eq_class = self.get_equivalence_class(k).or_else(|| {
-                    if k.children().is_empty() {
-                        return None;
-                    }
-                    self.get_equivalence_class(&self.normalize_expr(Arc::clone(k)))
-                });
-                (k, (v, eq_class))
-            })
-            .collect()
+        let class_entries = if self.map.is_empty() {
+            Vec::new()
+        } else {
+            mapping
+                .iter()
+                .filter_map(|(k, v)| {
+                    // A source expression may only be in a class in its normalized
+                    // form. For example, if `a == b`, `a + c` is in a class, and
+                    // the mapping has `b + c`, then the class of `b + c` is found
+                    // only through `a + c`. A leaf that is in no class normalizes
+                    // to itself, so only expressions with children are normalized.
+                    let eq_class = self.get_equivalence_class(k).or_else(|| {
+                        if k.children().is_empty() {
+                            return None;
+                        }
+                        self.get_equivalence_class(&self.normalize_expr(Arc::clone(k)))
+                    });
+                    eq_class.map(|cls| (v, cls))
+                })
+                .collect()
+        };
+        AugmentedMapping {
+            mapping,
+            class_entries,
+        }
     }
 
     /// Projects `expr` according to the given projection mapping.
@@ -807,8 +815,9 @@ impl EquivalenceGroup {
         // The key is the source expression, and the value is the equivalence
         // class that contains the corresponding target expression.
         let mut new_constants = vec![];
-        let mut new_classes =
-            IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len());
+        let mut new_classes = (!self.map.is_empty())
+            .then(|| IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len()));
+        let mut direct_classes = Vec::new();
         let mut augmented = None;
         for (source, targets) in mapping.iter() {
             // Each target evaluates a volatile source again, so the targets are
@@ -816,24 +825,40 @@ impl EquivalenceGroup {
             if is_volatile(source) {
                 continue;
             }
-            // We need to find equivalent projected expressions. For example,
-            // consider a table with columns `[a, b, c]` with `a` == `b`, and
-            // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
-            // we first normalize all source expressions in the mapping, then
-            // merge all equivalent expressions into the classes.
-            let normalized_expr = self.normalize_expr(Arc::clone(source));
-            let cls = new_classes.entry(normalized_expr).or_default();
-            for (target, _) in targets.iter() {
-                cls.push(Arc::clone(target));
-            }
             // Retain deterministic expressions as equalities so orderings derived
             // through strict functions can be inferred after a merge clears orderings.
-            if !source.children().is_empty() {
+            let indirect = if !source.children().is_empty() {
                 let augmented = augmented
                     .get_or_insert_with(|| self.augment_projection_mapping(mapping));
-                if let Some(projected) = Self::project_expr_indirect(augmented, source) {
+                Self::project_expr_indirect(augmented, source)
+            } else {
+                None
+            };
+            if let Some(new_classes) = &mut new_classes {
+                // We need to find equivalent projected expressions. For example,
+                // consider a table with columns `[a, b, c]` with `a` == `b`, and
+                // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
+                // we first normalize all source expressions in the mapping, then
+                // merge all equivalent expressions into the classes.
+                let normalized_expr = self.normalize_expr(Arc::clone(source));
+                let cls = new_classes.entry(normalized_expr).or_default();
+                for (target, _) in targets.iter() {
+                    cls.push(Arc::clone(target));
+                }
+                if let Some(projected) = indirect {
                     cls.push(projected);
                 }
+            } else if targets.len() > 1 || indirect.is_some() {
+                // `ProjectionMapping` keys are already distinct and `normalize_expr`
+                // is the identity when there are no input classes, so sources cannot
+                // collide and we only need a class when there are multiple members.
+                let mut cls = EquivalenceClass::new(
+                    targets.iter().map(|(target, _)| Arc::clone(target)),
+                );
+                if let Some(projected) = indirect {
+                    cls.push(projected);
+                }
+                direct_classes.push(cls);
             }
             // Save new constants arising from the projection:
             if let Some(across) = self.is_expr_constant(source) {
@@ -846,7 +871,8 @@ impl EquivalenceGroup {
 
         // Union projected classes with new classes to make up the result:
         let classes = projected_classes
-            .chain(new_classes.into_values())
+            .chain(direct_classes)
+            .chain(new_classes.into_iter().flat_map(|m| m.into_values()))
             .filter(|cls| !cls.is_trivial());
         let mut result = Self::new(classes);
         // Add new constants arising from the projection to the equivalence group:
