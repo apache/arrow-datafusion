@@ -2,12 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! The GlobalOrderRequire optimizer rule either:
-//! - Adds an auxiliary `OutputRequirementExec` operator to keep track of global
-//!   ordering and distribution requirement across rules, or
-//! - Removes the auxiliary `OutputRequirementExec` operator from the physical plan.
-//!   Since the `OutputRequirementExec` operator is only a helper operator, it
-//!   shouldn't occur in the final plan (i.e. the executed plan).
+//! The [`OutputRequirements`] optimizer rule preserves the query's output
+//! ordering and distribution requirements.
 
 use std::sync::Arc;
 
@@ -36,39 +32,79 @@ use datafusion_physical_plan::{
     SendableRecordBatchStream, StatisticsArgs,
 };
 
-/// This rule either adds or removes [`OutputRequirements`]s to/from the physical
-/// plan according to its `mode` attribute, which is set by the constructors
-/// `new_add_mode` and `new_remove_mode`. With this rule, we can keep track of
-/// the global requirements (ordering and distribution) across rules.
+/// OptimizerRule that preserves the final query output ordering and
+/// distribution requirements across physical plan rewrites.
 ///
-/// The primary use case of this node and rule is to specify and preserve the desired output
-/// ordering and distribution the entire plan. When sending to a single client, a single partition may
-/// be desirable, but when sending to a multi-partitioned writer, keeping multiple partitions may be
-/// better.
+/// This rule is needed because global ordering (and distribution) requirements
+/// are not explicitly represented in an [`ExecutionPlan`]. Thus, the optimizer
+/// may rewrite the plan in ways that break the global ordering (and thus
+/// produce wrong results).
+///
+/// # Example
+///
+/// For example, the query `SELECT a FROM t ORDER BY a` requires that the final
+/// output be sorted by `a`.
+///
+/// If a single partition data source is already sorted by `a`, the simplified
+/// physical plan starts with a sort above the scan:
+///
+/// ```text
+/// SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+///   DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
+/// ```
+///
+/// The optimizer then removes the redundant sort because the scan already
+/// produces the requested order.
+///
+/// ```text
+/// DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
+/// ```
+///
+/// However, a later rewrite could split the scan into several partitions to
+/// read it in parallel, and the resulting plan would no longer be globally
+/// sorted (and thus would produce wrong results).
+///
+/// To ensure the output is sorted correctly, this rule adds an
+/// [`OutputRequirementExec`] above the original sort. It reports the overall
+/// query's requirements as its required input ordering and distribution, which
+/// are ensured by [`EnsureRequirements`].
+///
+/// [`EnsureRequirements`]: crate::ensure_requirements::EnsureRequirements
+///
+/// ```text
+/// OutputRequirementExec: order_by=[(a@0, asc)], dist_by=SinglePartition
+///   SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+///     DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
+/// ```
+///
+/// # Add and Remove Modes
+///
+/// At the start of physical optimization, the rule runs in **add** mode and
+/// always places an [`OutputRequirementExec`]. If there is no `SortExec` or
+/// `SortPreservingMergeExec` to take the requirements from, it is placed at the
+/// root with no ordering requirement and an unspecified distribution.
+///
+/// After [`EnsureRequirements`] has made the plan satisfy the requirements, the
+/// rule runs in **remove** mode to take the [`OutputRequirementExec`] out. Rules
+/// that run after remove mode can no longer see the requirements, so they must
+/// keep the plan's output ordering and partitioning themselves.
 #[derive(Debug)]
 pub struct OutputRequirements {
     mode: RuleMode,
 }
 
 impl OutputRequirements {
-    /// Create a new rule which works in `Add` mode; i.e. it simply adds a
-    /// top-level [`OutputRequirementExec`] into the physical plan to keep track
-    /// of global ordering and distribution requirements if there are any.
-    /// Note that this rule should run at the beginning. It is idempotent: when
-    /// invoked on a plan that already contains an `OutputRequirementExec` (at
-    /// the root or below it), it returns the plan unchanged.
+    /// Creates an [`OutputRequirements`] rule in add mode.
+    ///
+    /// Idempotent: on a plan that already contains an [`OutputRequirementExec`]
+    /// (at the root or below it), it returns the plan unchanged.
     pub fn new_add_mode() -> Self {
         Self {
             mode: RuleMode::Add,
         }
     }
 
-    /// Create a new rule which works in `Remove` mode; i.e. it simply removes
-    /// the top-level [`OutputRequirementExec`] from the physical plan if there is
-    /// any. We do this because a `OutputRequirementExec` is an ancillary,
-    /// non-executable operator whose sole purpose is to track global
-    /// requirements during optimization. Therefore, a
-    /// `OutputRequirementExec` should not appear in the final plan.
+    /// Creates an [`OutputRequirements`] rule in remove mode.
     pub fn new_remove_mode() -> Self {
         Self {
             mode: RuleMode::Remove,
@@ -82,12 +118,10 @@ enum RuleMode {
     Remove,
 }
 
-/// An ancillary, non-executable operator whose sole purpose is to track global
-/// requirements during optimization. It imposes
-/// - the ordering requirement in its `order_requirement` attribute.
-/// - the distribution requirement in its `dist_requirement` attribute.
+/// A temporary [`ExecutionPlan`] that encodes a query's output requirements
 ///
-/// See [`OutputRequirements`] for more details
+/// See [`OutputRequirements`] for details. This operator is only used during
+/// optimization and is removed before execution.
 #[derive(Debug)]
 pub struct OutputRequirementExec {
     input: Arc<dyn ExecutionPlan>,
@@ -98,6 +132,7 @@ pub struct OutputRequirementExec {
 }
 
 impl OutputRequirementExec {
+    /// Wraps `input` with the requested ordering, distribution, and optional fetch limit.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         requirements: Option<OrderingRequirements>,
@@ -114,6 +149,7 @@ impl OutputRequirementExec {
         }
     }
 
+    /// Returns the plan that must satisfy the output requirements.
     pub fn input(&self) -> Arc<dyn ExecutionPlan> {
         Arc::clone(&self.input)
     }
@@ -137,7 +173,7 @@ impl OutputRequirementExec {
         )
     }
 
-    /// Get fetch
+    /// Returns the row limit recorded from the sort or merge, if any.
     pub fn fetch(&self) -> Option<usize> {
         self.fetch
     }

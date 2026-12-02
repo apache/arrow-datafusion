@@ -1041,7 +1041,7 @@ mod tests {
         let tmp_dir = TempDir::new()?;
         let path = tmp_dir.path().join("a.csv");
         fs::write(&path, contents)?;
-        let path = path.to_str().unwrap();
+        let path = object_store::path::Path::from_filesystem_path(path.as_path())?;
         let size = contents.len() as u64;
 
         let table_schema = TableSchema::from(&Arc::new(Schema::new(vec![
@@ -1064,7 +1064,8 @@ mod tests {
                 .into_iter()
                 .map(|(start, end)| {
                     FileGroup::new(vec![
-                        PartitionedFile::new(path, size).with_range(start, end),
+                        PartitionedFile::new(path.to_string(), size)
+                            .with_range(start, end),
                     ])
                 })
                 .collect();

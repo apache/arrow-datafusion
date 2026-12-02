@@ -146,4 +146,19 @@ redirects = {
     "library-user-guide/adding-udfs": "functions/index.html",
     "user-guide/runtime_configs": "configs.html",
     "library-user-guide/upgrading": "/library-user-guide/upgrading/index.html",
+    "library-user-guide/upgrading/57.0.0": "index.html",
+    # Upgrade guides for past releases are in the versioned documentation
+    # Keep old permalinks still working
+    "library-user-guide/upgrading/56.0.0": "https://datafusion.apache.org/versions/56.0.0/library-user-guide/upgrading/56.0.0.html",
+    "library-user-guide/upgrading/55.0.0": "https://datafusion.apache.org/versions/55.2.0/library-user-guide/upgrading/55.0.0.html",
+    "library-user-guide/upgrading/54.0.0": "https://datafusion.apache.org/versions/54.1.0/library-user-guide/upgrading/54.0.0.html",
+    "library-user-guide/upgrading/53.0.0": "https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/53.0.0.html",
+    "library-user-guide/upgrading/52.0.0": "https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#datafusion-52-0-0",
+    "library-user-guide/upgrading/51.0.0": "https://datafusion.apache.org/versions/51.0.0/library-user-guide/upgrading.html#datafusion-51-0-0",
+    "library-user-guide/upgrading/50.0.0": "https://datafusion.apache.org/versions/50.0.0/library-user-guide/upgrading.html#datafusion-50-0-0",
+    "library-user-guide/upgrading/49.0.0": "https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/49.0.0.html",
+    "library-user-guide/upgrading/48.0.1": "https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/48.0.1.html",
+    "library-user-guide/upgrading/48.0.0": "https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/48.0.0.html",
+    "library-user-guide/upgrading/47.0.0": "https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/47.0.0.html",
+    "library-user-guide/upgrading/46.0.0": "https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/46.0.0.html",
 }
