@@ -18,6 +18,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+type ExtensionMap =
+    HashMap<TypeId, Arc<dyn Any + Send + Sync>, BuildHasherDefault<IdHasher>>;
+
 /// A type-keyed map of opaque `Arc`'d values. Each Rust type `T` occupies
 /// its own slot, so independent components can each attach their own data
 /// without conflict.
@@ -39,9 +42,6 @@ use std::sync::Arc;
 /// assert_eq!(ext.get::<MyData>().unwrap().0, 42);
 /// assert_eq!(ext.get::<OtherData>().unwrap().0, "hello");
 /// ```
-type ExtensionMap =
-    HashMap<TypeId, Arc<dyn Any + Send + Sync>, BuildHasherDefault<IdHasher>>;
-
 #[derive(Debug, Clone, Default)]
 pub struct Extensions {
     // Keep empty extension sets allocation-free while sharing populated maps

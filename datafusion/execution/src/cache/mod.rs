@@ -10,11 +10,13 @@ pub mod default_cache;
 use datafusion_common::arrow::datatypes::{DataType, Schema};
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion_common::instant::Instant;
-use datafusion_common::{HashMap, TableReference};
+use datafusion_common::{HashMap, PhysicalFileStatistics, TableReference};
 use object_store::path::Path;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
+use std::mem::size_of;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Base trait for cache implementations with common operations.
@@ -155,21 +157,39 @@ impl Display for TableScopedPath {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct CachedPhysicalStatistics {
+    statistics: Option<Arc<PhysicalFileStatistics>>,
+    coverage: Vec<usize>,
+}
+
+impl DFHeapSize for CachedPhysicalStatistics {
+    fn heap_size(&self, ctx: &mut DFHeapSizeCtx) -> usize {
+        self.statistics.heap_size(ctx) + self.coverage.heap_size(ctx)
+    }
+}
+
 /// A fingerprint of the `file_schema` used to compute a file's statistics.
 ///
-/// Captures exactly the attributes that determine the layout and meaning of
-/// `Statistics::column_statistics`: each column's name, data type and
-/// nullability, in order. It deliberately excludes field/schema metadata, which
-/// cannot affect statistics — including it would needlessly fragment the cache.
-#[derive(Clone, Debug)]
+/// Its identity captures exactly the attributes that determine the layout and
+/// meaning of `Statistics::column_statistics`: each column's name, data type
+/// and nullability, in order. It deliberately excludes field/schema metadata,
+/// which cannot affect statistics — including it would needlessly fragment the
+/// cache.
+#[derive(Clone)]
 pub struct SchemaFingerprint {
-    columns: Vec<(String, DataType, bool)>,
+    // Share the wide part of the fingerprint when a cached file entry attaches
+    // private physical metadata through `Arc::make_mut`.
+    columns: Arc<Vec<(String, DataType, bool)>>,
     /// Precomputed hash of `columns`, so hashing a key on every cache lookup is
     /// O(1) rather than O(schema width). Computed once in `from_schema` with a
     /// fixed-seed hasher so it is stable across keys; `PartialEq` still compares
     /// `columns` exactly, so a hash collision can never make two different
     /// schemas share a cache entry.
     hash: u64,
+    // Ancillary cache data is intentionally excluded from Eq and Hash. Keeping
+    // it here preserves CachedFileMetadata's exhaustive public struct shape.
+    physical_statistics: Option<Arc<CachedPhysicalStatistics>>,
 }
 
 impl SchemaFingerprint {
@@ -185,16 +205,72 @@ impl SchemaFingerprint {
         let mut hasher = DefaultHasher::new();
         columns.hash(&mut hasher);
         Self {
-            columns,
+            columns: Arc::new(columns),
             hash: hasher.finish(),
+            physical_statistics: None,
         }
+    }
+
+    fn physical_statistics(&self) -> Option<&Arc<PhysicalFileStatistics>> {
+        self.physical_statistics.as_deref()?.statistics.as_ref()
+    }
+
+    fn physical_statistics_coverage(&self) -> &[usize] {
+        self.physical_statistics
+            .as_deref()
+            .map_or(&[], |statistics| statistics.coverage.as_slice())
+    }
+
+    fn set_physical_statistics(&mut self, statistics: Arc<PhysicalFileStatistics>) {
+        let mut coverage: Vec<_> = statistics.column_indices().collect();
+        coverage.sort_unstable();
+        coverage.dedup();
+        self.physical_statistics = Some(Arc::new(CachedPhysicalStatistics {
+            statistics: Some(statistics),
+            coverage,
+        }));
+    }
+
+    fn set_physical_statistics_coverage(&mut self, mut coverage: Vec<usize>) {
+        coverage.sort_unstable();
+        coverage.dedup();
+        if coverage.is_empty() && self.physical_statistics.is_none() {
+            return;
+        }
+        Arc::make_mut(
+            self.physical_statistics
+                .get_or_insert_with(|| Arc::new(CachedPhysicalStatistics::default())),
+        )
+        .coverage = coverage;
+    }
+
+    fn physical_statistics_cache_heap_size(&self, ctx: &mut DFHeapSizeCtx) -> usize {
+        if self.physical_statistics.is_none() {
+            return 0;
+        }
+        // A sidecar-bearing fingerprint is detached from the table's shared
+        // fingerprint by Arc::make_mut, so count that outer allocation too.
+        2 * size_of::<usize>()
+            + size_of::<Self>()
+            + self.physical_statistics.heap_size(ctx)
+    }
+}
+
+impl Debug for SchemaFingerprint {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaFingerprint")
+            .field("columns", &self.columns)
+            .field("hash", &self.hash)
+            .finish()
     }
 }
 
 impl PartialEq for SchemaFingerprint {
     fn eq(&self, other: &Self) -> bool {
         // Cheap hash gate first, then an exact comparison so collisions are safe.
-        self.hash == other.hash && self.columns == other.columns
+        self.hash == other.hash
+            && (Arc::ptr_eq(&self.columns, &other.columns)
+                || self.columns == other.columns)
     }
 }
 
@@ -208,7 +284,7 @@ impl Hash for SchemaFingerprint {
 
 impl DFHeapSize for SchemaFingerprint {
     fn heap_size(&self, ctx: &mut DFHeapSizeCtx) -> usize {
-        self.columns.heap_size(ctx)
+        self.columns.heap_size(ctx) + self.physical_statistics.heap_size(ctx)
     }
 }
 

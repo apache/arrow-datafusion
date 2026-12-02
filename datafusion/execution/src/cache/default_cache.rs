@@ -906,11 +906,32 @@ mod tests {
         });
         let cached_value = CachedFileMetadata::new(
             meta,
-            schema_fingerprint,
+            Arc::clone(&schema_fingerprint),
             Arc::new(Statistics::new_unknown(&schema)),
             None,
-        )
-        .with_shared_physical_statistics(Arc::clone(&physical_statistics));
+        );
+        let logical_size = cached_value.size();
+        let empty_coverage = cached_value
+            .clone()
+            .with_physical_statistics_coverage(vec![]);
+        assert!(Arc::ptr_eq(
+            &schema_fingerprint,
+            &empty_coverage.schema_fingerprint
+        ));
+        assert_eq!(empty_coverage.size(), logical_size);
+
+        let cached_value = cached_value
+            .with_shared_physical_statistics(Arc::clone(&physical_statistics));
+
+        assert!(!Arc::ptr_eq(
+            &schema_fingerprint,
+            &cached_value.schema_fingerprint
+        ));
+        assert_eq!(
+            schema_fingerprint.as_ref(),
+            cached_value.schema_fingerprint.as_ref()
+        );
+        assert!(cached_value.size() > logical_size);
 
         assert!(Arc::ptr_eq(
             &physical_statistics,
