@@ -76,7 +76,10 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // narrows and holds a computed one. `RepartitionExec` declines both, it
         // is not removable because it renames, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
-        split_projections(plan)
+        // Before `OutputRequirementExec` is removed, it declares the ordering of the
+        // query. After, an operator that needs a global ordering, such as a sort or a
+        // merge, declares it, because the round robin repartition loses it.
+        split_projections(plan, false)
     }
 
     fn name(&self) -> &str {
@@ -504,14 +507,25 @@ fn leaf_column_name(index: usize) -> String {
 }
 
 /// Calls [`try_split_leaf_projection`] on each node of `plan`, from the root down.
+///
+/// `order_matters` is true if something above `plan` can rely on its ordering:
+/// an ancestor requires one, and every operator in between maintains it.
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn split_projections(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let plan = try_split_leaf_projection(&plan)?.unwrap_or(plan);
+fn split_projections(
+    plan: Arc<dyn ExecutionPlan>,
+    order_matters: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let plan = try_split_leaf_projection(&plan, order_matters)?.unwrap_or(plan);
 
+    let required = plan.required_input_ordering();
+    let maintains = plan.maintains_input_order();
     let mut changed = false;
     let mut children = vec![];
-    for child in plan.children() {
-        let new_child = split_projections(Arc::clone(child))?;
+    for ((child, required), maintains) in
+        plan.children().into_iter().zip(required).zip(maintains)
+    {
+        let order_matters = required.is_some() || (maintains && order_matters);
+        let new_child = split_projections(Arc::clone(child), order_matters)?;
         changed |= !Arc::ptr_eq(child, &new_child);
         children.push(new_child);
     }
@@ -534,6 +548,7 @@ fn split_projections(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPl
 /// computation above the repartition, still parallelised.
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
+    order_matters: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(None);
@@ -554,7 +569,8 @@ fn try_split_leaf_projection(
     }
 
     let child = repartition.input();
-    let passthrough_indices = choose_passthrough(plan, projection, child, &leaves)?;
+    let passthrough_indices =
+        choose_passthrough(plan, projection, child, &leaves, order_matters)?;
     let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
     // Only commit the split if the child really absorbs the leaf projection.
@@ -567,10 +583,9 @@ fn try_split_leaf_projection(
         rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
     // The columns were chosen before the lower projection moved, and the operator
     // that absorbs it recomputes its own properties.
-    Ok(
-        (keeps_equivalences(plan, &split)? && keeps_orderings(plan, &split)?)
-            .then_some(split),
-    )
+    Ok((keeps_equivalences(plan, &split)?
+        && (!order_matters || keeps_orderings(plan, &split)?))
+    .then_some(split))
 }
 
 /// Returns the sorted indices of the `child` columns that a split passes through.
@@ -579,6 +594,7 @@ fn choose_passthrough(
     projection: &ProjectionExec,
     child: &Arc<dyn ExecutionPlan>,
     leaves: &[Arc<dyn PhysicalExpr>],
+    order_matters: bool,
 ) -> Result<Vec<usize>> {
     // Pass through only the child columns the outer expressions still need. A
     // column used *only* inside an extracted leaf must be dropped, otherwise the
@@ -586,7 +602,8 @@ fn choose_passthrough(
     // alongside the extracted field, which is worse than not splitting at all.
     let mut indices = collect_outer_columns(projection.expr(), leaves)?;
     let properties = plan.equivalence_properties();
-    if properties.oeq_class().is_empty() && properties.eq_group().is_empty() {
+    let has_ordering = order_matters && !properties.oeq_class().is_empty();
+    if !has_ordering && properties.eq_group().is_empty() {
         return Ok(indices);
     }
     let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
@@ -605,7 +622,7 @@ fn choose_passthrough(
             class.iter().for_each(&mut add_columns);
         }
     }
-    if !keeps_orderings(plan, &split)? {
+    if order_matters && !keeps_orderings(plan, &split)? {
         for ordering in child_properties.oeq_class().iter() {
             for sort_expr in ordering.iter() {
                 add_columns(&sort_expr.expr);
