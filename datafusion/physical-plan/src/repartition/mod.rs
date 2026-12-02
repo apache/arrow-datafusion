@@ -169,8 +169,15 @@ struct OutputChannel {
     shared_coalescer: Option<SharedCoalescer>,
 }
 
+/// A batch routed to one output partition, either already materialized or as
+/// a selection over the original input batch.
+///
+/// Keeping the selection as indices lets the output coalescer copy each row
+/// once into its final batch instead of materializing an intermediate batch.
 enum PartitionedBatch {
+    /// A batch whose rows already belong to the output partition.
     Batch(RecordBatch),
+    /// Rows selected from `batch` by an owned, reusable index buffer.
     Indexed {
         batch: RecordBatch,
         indices: Vec<u32>,
@@ -178,6 +185,8 @@ enum PartitionedBatch {
 }
 
 impl PartitionedBatch {
+    /// Materializes an indexed selection and returns its index allocation for
+    /// reuse. An already materialized batch has no allocation to return.
     fn materialize(self) -> Result<(RecordBatch, Option<Vec<u32>>)> {
         match self {
             Self::Batch(batch) => Ok((batch, None)),
@@ -193,6 +202,9 @@ impl PartitionedBatch {
         }
     }
 
+    /// Recovers the uniquely owned `Vec<u32>` backing an index array.
+    ///
+    /// This fails if the array no longer owns a complete, unshared allocation.
     fn recycle_indices(indices: UInt32Array) -> Result<Vec<u32>> {
         let (_, values, nulls) = indices.into_parts();
         debug_assert!(nulls.is_none());
@@ -202,20 +214,31 @@ impl PartitionedBatch {
     }
 }
 
+/// Internal partitioning result used by the materializing public API.
+///
+/// Hash and range partitioning first group row indices by output partition.
+/// Those groups can share one reordered batch until callers request the
+/// individual partition batches.
 enum PartitioningOutput {
+    /// The entire input batch belongs to one partition.
     Batch {
         partition: usize,
         batch: RecordBatch,
     },
+    /// One index array grouped into contiguous ranges for multiple partitions.
     Grouped {
         batch: RecordBatch,
         indices: UInt32Array,
+        /// `(partition, start, len)` ranges into the reordered batch.
         partition_ranges: Vec<(usize, usize, usize)>,
     },
+    /// No rows were routed to an output partition.
     Empty,
 }
 
 impl PartitioningOutput {
+    /// Materializes the grouped indices once and slices the reordered batch
+    /// into one batch per non-empty output partition.
     fn materialize(self) -> Result<Vec<(usize, RecordBatch)>> {
         match self {
             Self::Batch { partition, batch } => Ok(vec![(partition, batch)]),
@@ -241,11 +264,15 @@ impl PartitioningOutput {
     }
 }
 
+/// Result of assigning an input batch to output partitions before rows are
+/// materialized.
 enum RoutedBatch<'a> {
+    /// The whole batch is routed to a single partition.
     Batch {
         partition: usize,
         batch: RecordBatch,
     },
+    /// Row selections grouped into the partitioner's reusable index buffers.
     Indices {
         batch: RecordBatch,
         indices: &'a mut [Vec<u32>],
@@ -283,7 +310,8 @@ impl PartitionSpillWriters {
 }
 
 impl OutputChannel {
-    /// Appends the batches that are ready to send to `out`.
+    /// Appends the batches that are ready to send to `out` and returns an
+    /// index allocation when the input selection can be reused.
     fn coalesce(
         &mut self,
         batch: PartitionedBatch,
@@ -391,6 +419,8 @@ impl SharedCoalescer {
         Ok(())
     }
 
+    /// Push indexed rows into the coalescer and drain any completed batches
+    /// into `out` without materializing an intermediate batch.
     fn push_indices_and_drain(
         &self,
         batch: RecordBatch,
@@ -1065,6 +1095,7 @@ enum StrengthReducedU64 {
 }
 
 impl StrengthReducedU64 {
+    /// Precomputes the representation used to reduce hashes into `divisor`.
     fn new(divisor: u64) -> Self {
         debug_assert!(divisor > 0);
 
@@ -1079,6 +1110,7 @@ impl StrengthReducedU64 {
         }
     }
 
+    /// Appends each row position to the output selected by its hash.
     fn partition_indices(self, hash_buffer: &[u64], indices: &mut [Vec<u32>]) {
         match self {
             Self::PowerOfTwo { mask } => {
@@ -1111,6 +1143,7 @@ impl StrengthReducedU64 {
     }
 
     #[inline]
+    /// Computes the high half of `value * reciprocal` without overflowing.
     fn quotient(value: u64, reciprocal: u128) -> u64 {
         let reciprocal_low = reciprocal as u64;
         let reciprocal_high = (reciprocal >> 64) as u64;
@@ -1355,6 +1388,8 @@ impl BatchPartitioner {
         Ok(batches.into_iter().map(Ok))
     }
 
+    /// Returns routed batches while preserving hash and range selections as
+    /// owned index buffers for the output coalescer.
     fn partition_iter_with_indices(
         &mut self,
         batch: RecordBatch,
@@ -1369,6 +1404,7 @@ impl BatchPartitioner {
         }
     }
 
+    /// Builds the intermediate representation used by [`Self::partition_iter`].
     fn partition_output(&mut self, batch: RecordBatch) -> Result<PartitioningOutput> {
         match self.route_batch(batch)? {
             RoutedBatch::Batch { partition, batch } => {
@@ -1380,6 +1416,8 @@ impl BatchPartitioner {
         }
     }
 
+    /// Routes rows into the partitioner's reusable index buffers without
+    /// materializing per-partition batches.
     fn route_batch(&mut self, batch: RecordBatch) -> Result<RoutedBatch<'_>> {
         let output = match &mut self.state {
             BatchPartitionerState::RoundRobin {
@@ -1460,6 +1498,10 @@ impl BatchPartitioner {
         Ok(output)
     }
 
+    /// Moves each non-empty partition selection into a [`PartitionedBatch`].
+    ///
+    /// If every row belongs to one partition, the original batch is returned
+    /// directly and its temporary index buffer is retained by the partitioner.
     fn partition_indices(
         batch: RecordBatch,
         indices: &mut [Vec<u32>],
@@ -1489,6 +1531,7 @@ impl BatchPartitioner {
             .collect()
     }
 
+    /// Restores an index allocation after the output coalescer has consumed it.
     fn recycle_indices(&mut self, partition: usize, mut recycled: Vec<u32>) {
         recycled.clear();
         match &mut self.state {
