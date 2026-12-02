@@ -285,34 +285,42 @@ pub fn parse_physical_expr_with_converter(
         ExprType::Cast(_) => CastExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::TryCast(_) => TryCastExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::ScalarUdf(e) => {
-            let udf = match &e.fun_definition {
-                Some(buf) => ctx.codec().try_decode_udf(&e.name, buf)?,
+            let protobuf::PhysicalScalarUdfNode {
+                name,
+                args,
+                fun_definition,
+                return_type,
+                nullable,
+                return_field_name,
+                return_field_metadata,
+            } = e;
+            let udf = match fun_definition {
+                Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
                 None => ctx
                     .task_ctx()
-                    .udf(e.name.as_str())
-                    .or_else(|_| ctx.codec().try_decode_udf(&e.name, &[]))?,
+                    .udf(name.as_str())
+                    .or_else(|_| ctx.codec().try_decode_udf(name, &[]))?,
             };
             let scalar_fun_def = Arc::clone(&udf);
 
-            let args = parse_physical_exprs(&e.args, ctx, input_schema, proto_converter)?;
+            let args = parse_physical_exprs(args, ctx, input_schema, proto_converter)?;
 
             let config_options = Arc::clone(ctx.task_ctx().session_config().options());
 
-            Arc::new(
-                ScalarFunctionExpr::new(
-                    e.name.as_str(),
-                    scalar_fun_def,
-                    args,
-                    Field::new(
-                        &e.return_field_name,
-                        convert_required!(e.return_type)?,
-                        true,
-                    )
-                    .into(),
-                    config_options,
-                )
-                .with_nullable(e.nullable),
+            let return_field = Field::new(
+                return_field_name,
+                convert_required!(return_type)?,
+                *nullable,
             )
+            .with_metadata(return_field_metadata.clone());
+
+            Arc::new(ScalarFunctionExpr::new(
+                name.as_str(),
+                scalar_fun_def,
+                args,
+                Arc::new(return_field),
+                config_options,
+            ))
         }
         ExprType::HigherOrderUdf(e) => {
             let func = match &e.fun_definition {
