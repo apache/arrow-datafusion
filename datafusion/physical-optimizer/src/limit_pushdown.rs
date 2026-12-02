@@ -169,6 +169,14 @@ enum Step {
 fn step(plan: &Arc<dyn ExecutionPlan>) -> Step {
     match plan.limit_behavior() {
         LimitBehavior::Limit { skip, fetch } => Step::Limit(RowBound { skip, fetch }),
+        // A leaf has no input to pass the bound to, e.g. a custom scan that
+        // reports the deprecated `supports_limit_pushdown`. Passing it would
+        // drop the limit.
+        LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput
+            if plan.children().is_empty() =>
+        {
+            Step::Stop
+        }
         // Below a node whose children have more partitions than it outputs,
         // the bound would apply to each of them and keep too many rows. The
         // node takes the bound like a merge: it stays above, and each child
@@ -194,6 +202,15 @@ fn combines_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
         .map(|child| child.output_partitioning().partition_count())
         .sum();
     input_partitions > plan.output_partitioning().partition_count()
+}
+
+/// Runs [`LimitPushdown`] on `plan`, for rules that add a limit node to a
+/// subtree after `LimitPushdown` has run.
+pub(crate) fn push_down_limits(
+    plan: Arc<dyn ExecutionPlan>,
+    stats_ctx: &StatisticsContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    push_limits(plan, Above::Nothing, stats_ctx)
 }
 
 /// Pushes the bounds of all limit nodes in `plan` down as far as they pass,

@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+"""Run a baseline and a branch benchmark with interleaved iterations.
+
+Both commands are `dfbench` invocations that accept `--lockstep-in` and
+`--lockstep-out`. This script starts both processes, then for each query it
+alternates single iterations between them, in ABBA order:
+
+    pair 0: A B    pair 1: B A    pair 2: A B ...
+
+It stops a query only after an even number of pairs, so both sides have the same
+number of iterations. An iteration that follows one of the same side can be
+faster than one that follows the other side. Each ABBA block has the same number
+of both kinds for each side. An odd number of pairs shifts the medians apart.
+
+A query stops once it has at least `--iterations` pairs and one of these holds:
+
+* both sides together used `--max-time` seconds on it,
+* the 95% CI of the median per-pair ratio (B / A) is within
+  `--target-precision` of the median,
+* the next even number of pairs would exceed `--max-iterations`.
+
+Without `--max-time`, each query runs `--iterations` pairs, rounded up to an even
+number. The exception is `--iterations 1`: a query can stop after its first pair,
+so a single iteration longer than `--max-time` gives one iteration per side.
+
+If a query fails on one side, the script ends that query on both sides and
+moves on, like a sequential run does.
+
+Each process writes its own results file (pass `-o` in each command), so
+`compare.py` reads the output as usual.
+
+Example:
+
+    ./interleave.py --iterations 3 --max-time 30 \\
+        --baseline "../base/target/release/dfbench sort-pushdown ... -o base.json" \\
+        --branch "../target/release/dfbench sort-pushdown ... -o branch.json"
+"""
+
+import argparse
+import contextlib
+import errno
+import math
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+MIN_SAMPLES_FOR_CI = 6
+
+
+def median(values):
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    return s[mid] if n % 2 else (s[mid - 1] + s[mid]) / 2
+
+
+def median_ci_rel_half_width(samples):
+    """Distribution-free 95% CI of the median, as a fraction of the median.
+
+    Matches `median_ci_rel_half_width` in `src/util/sampler.rs`.
+    """
+    n = len(samples)
+    if n < MIN_SAMPLES_FOR_CI:
+        return None
+    s = sorted(samples)
+    spread = 0.98 * math.sqrt(n)
+    lo = max(0, math.floor(n / 2 - spread))
+    hi = min(n - 1, math.ceil(n / 2 + spread))
+    m = median(s)
+    if m <= 0:
+        return 0.0
+    return (s[hi] - s[lo]) / 2 / m
+
+
+class Side:
+    def __init__(self, name, command, workdir):
+        self.name = name
+        to_proc = os.path.join(workdir, f"{name}.in")
+        from_proc = os.path.join(workdir, f"{name}.out")
+        os.mkfifo(to_proc)
+        os.mkfifo(from_proc)
+        argv = shlex.split(command) + [
+            "--lockstep-in",
+            to_proc,
+            "--lockstep-out",
+            from_proc,
+        ]
+        self.proc = subprocess.Popen(argv)
+        self.to_proc_path = to_proc
+        self.from_proc_path = from_proc
+        self.writer = None
+        self.reader = None
+
+    def open(self):
+        # A blocking open of a FIFO waits forever if the process exits
+        # first (for example a `dfbench` that rejects `--lockstep-in`). So
+        # open both without blocking, and poll for the first byte.
+        reader = os.open(self.from_proc_path, os.O_RDONLY | os.O_NONBLOCK)
+        self.reader = os.fdopen(reader, "r")
+        while True:
+            # Read the exit status before the FIFOs: a process can write
+            # its last line between the two checks.
+            exit_code = self.proc.poll()
+            if self.writer is None:
+                try:
+                    fd = os.open(self.to_proc_path, os.O_WRONLY | os.O_NONBLOCK)
+                    os.set_blocking(fd, True)
+                    self.writer = os.fdopen(fd, "w", buffering=1)
+                except OSError as e:
+                    if e.errno != errno.ENXIO:
+                        raise
+            try:
+                self.first = os.read(reader, 1).decode()
+            except BlockingIOError:
+                self.first = ""
+            if self.first and self.writer:
+                break
+            if exit_code is not None:
+                raise RuntimeError(
+                    f"{self.name}: exited with code {exit_code} "
+                    "before it started a query"
+                )
+            time.sleep(0.01)
+        os.set_blocking(reader, True)
+
+    def read_line(self):
+        line = self.first + self.reader.readline()
+        self.first = ""
+        return line.strip() if line else None
+
+    def start_query(self):
+        """Returns `ready`, `failed`, or None when the process has finished."""
+        line = self.read_line()
+        if line not in ("ready", "failed", None):
+            raise RuntimeError(f"{self.name}: expected 'ready', got {line!r}")
+        return line
+
+    def run_one(self):
+        """Returns the elapsed seconds, or None when the query failed."""
+        self.writer.write("run\n")
+        line = self.read_line()
+        if line == "failed":
+            return None
+        if line is None or not line.startswith("elapsed "):
+            raise RuntimeError(f"{self.name}: expected 'elapsed', got {line!r}")
+        elapsed = float(line.split()[1])
+        line = self.read_line()
+        if line == "failed":
+            return None
+        if line != "ready":
+            raise RuntimeError(f"{self.name}: expected 'ready', got {line!r}")
+        return elapsed
+
+    def stop(self):
+        self.writer.write("stop\n")
+
+
+def should_stop(args, pairs, spent, ratios):
+    if pairs < args.iterations or (pairs % 2 and pairs != 1):
+        return False
+    if args.max_time is None:
+        return True
+    if pairs + 2 - pairs % 2 > args.max_iterations or spent >= args.max_time:
+        return True
+    width = median_ci_rel_half_width(ratios)
+    return width is not None and width <= args.target_precision
+
+
+def run_query(args, a, b, query, states):
+    times = {a.name: [], b.name: []}
+    ratios = []
+    spent = 0.0
+    pairs = 0
+    active = [side for side in (a, b) if states[side.name] == "ready"]
+    while len(active) == 2 and not should_stop(args, pairs, spent, ratios):
+        order = (a, b) if pairs % 2 == 0 else (b, a)
+        for side in order:
+            elapsed = side.run_one()
+            if elapsed is None:
+                active.remove(side)
+                break
+            times[side.name].append(elapsed)
+            spent += elapsed
+        else:
+            ratios.append(times[b.name][-1] / times[a.name][-1])
+            pairs += 1
+    if len(active) < 2:
+        # A query with zero iterations looks like a success in the results
+        # file, so the remaining side runs at least one.
+        for side in list(active):
+            if not times[side.name]:
+                elapsed = side.run_one()
+                if elapsed is None:
+                    active.remove(side)
+    for side in active:
+        side.stop()
+    if len(active) < 2:
+        failed = [side.name for side in (a, b) if side not in active]
+        print(
+            f"[interleave] query {query}: failed on {' and '.join(failed)}",
+            file=sys.stderr,
+        )
+        return
+    width = median_ci_rel_half_width(ratios)
+    width_text = "n/a" if width is None else f"±{width * 100:.1f}%"
+    print(
+        f"[interleave] query {query}: {pairs} pairs in {spent:.1f}s, "
+        f"median ratio {b.name}/{a.name} {median(ratios):.3f} ({width_text})",
+        file=sys.stderr,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--baseline", required=True, help="baseline command")
+    parser.add_argument("--branch", required=True, help="branch command")
+    parser.add_argument("--iterations", type=int, default=3,
+                        help="minimum iterations per side, rounded up to an "
+                             "even number unless it is 1 (default: 3)")
+    parser.add_argument("--max-time", type=float, default=None,
+                        help="seconds per query, summed over both sides")
+    parser.add_argument("--target-precision", type=float, default=0.02,
+                        help="stop when the ratio CI is within this fraction")
+    parser.add_argument("--max-iterations", type=int, default=1000,
+                        help="maximum iterations per side (default: 1000)")
+    args = parser.parse_args()
+    if args.iterations < 1:
+        parser.error("--iterations must be at least 1")
+
+    with tempfile.TemporaryDirectory() as workdir:
+        a = Side("baseline", args.baseline, workdir)
+        b = Side("branch", args.branch, workdir)
+        try:
+            a.open()
+            b.open()
+            query = 0
+            while True:
+                states = {side.name: side.start_query() for side in (a, b)}
+                if states[a.name] is None and states[b.name] is None:
+                    break
+                if None in states.values():
+                    raise RuntimeError(
+                        "the two commands ran a different number of queries"
+                    )
+                query += 1
+                run_query(args, a, b, query, states)
+        except BaseException:
+            for side in (a, b):
+                side.proc.kill()
+            raise
+        finally:
+            for side in (a, b):
+                if side.writer:
+                    with contextlib.suppress(BrokenPipeError):
+                        side.writer.close()
+            codes = [a.proc.wait(), b.proc.wait()]
+    if any(codes):
+        sys.exit(f"benchmark exit codes: baseline={codes[0]} branch={codes[1]}")
+
+
+if __name__ == "__main__":
+    main()
