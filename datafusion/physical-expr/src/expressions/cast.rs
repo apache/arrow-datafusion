@@ -15,6 +15,7 @@ use arrow::util::display::{ArrayFormatterFactory, DurationFormat, FormatOptions}
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
+use datafusion_common::metadata::has_extension_type_metadata;
 use datafusion_common::nested_struct::{
     requires_nested_struct_cast, validate_data_type_compatibility,
 };
@@ -857,10 +858,7 @@ pub fn cast_with_target_field(
     // Otherwise we need the CastExpr to strip extension metadata from the source.
     if expr_type == *cast_type && is_type_only {
         let source_field = expr.return_field(input_schema)?;
-        let has_extension_metadata = source_field
-            .metadata()
-            .contains_key(EXTENSION_TYPE_NAME_KEY);
-        if !has_extension_metadata {
+        if !has_extension_type_metadata(source_field.metadata()) {
             return Ok(Arc::clone(&expr));
         }
     }
