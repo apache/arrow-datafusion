@@ -120,6 +120,18 @@ semantics.
 
 When a change requires DataFusion users to modify their code as part of an
 upgrade, please consider documenting it in the version-specific [Upgrade Guide].
+Skip the entry if an API's deprecation message already tells users which API to use.
+
+Explain what users need to change and give a simple example. Link to existing
+documentation for anything it already covers. Keep background to at most one
+sentence and link to the relevant PR or issue for details.
+
+For example, this entry shows callers how to update a catalog lookup.
+
+> `CatalogProvider::schema_names` can now fail. In a function that returns a
+> `Result`, change `let names = catalog.schema_names();` to
+> `let names = catalog.schema_names()?;` to propagate the error. See
+> [PR #27644](https://github.com/apache/datafusion/pull/27644).
 
 [upgrade guide]: ../library-user-guide/upgrading/index.md
 
