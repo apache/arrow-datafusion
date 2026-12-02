@@ -228,7 +228,7 @@ pub trait AggregateWindowExpr: WindowExpr {
     }
 
     /// Evaluates the window function on `partitions` in one call, or returns
-    /// `None` where evaluating them one at a time is cheaper (see
+    /// `None` to have them evaluated one at a time (see
     /// [`WindowExpr::evaluate_partitions`]). The arguments, FILTER and ORDER BY
     /// are evaluated once for all partitions.
     fn aggregate_evaluate_partitions(
@@ -237,7 +237,8 @@ pub trait AggregateWindowExpr: WindowExpr {
         partitions: &[Range<usize>],
     ) -> Result<Option<ArrayRef>> {
         // `iter_to_array` gives each value of a dictionary its own key, so the
-        // keys of one array for many partitions can overflow
+        // keys of one array for many partitions can overflow, see
+        // https://github.com/apache/datafusion/issues/16550
         if matches!(self.field()?.data_type(), DataType::Dictionary(_, _)) {
             return Ok(None);
         }
@@ -692,14 +693,14 @@ fn is_row_ahead(
     Ok(ahead)
 }
 
-/// The rows of `partitions`, consecutive ranges of whole partitions
+/// The rows from the start of the first of `partitions` to the end of the last
 pub(crate) fn partition_span(partitions: &[Range<usize>]) -> Range<usize> {
     partitions.first().map_or(0, |p| p.start)..partitions.last().map_or(0, |p| p.end)
 }
 
-/// Calculates the frame of every row of `partitions`, consecutive ranges of
-/// whole partitions, relative to the start of the first partition.
-/// `order_bys` holds the ORDER BY values of the rows of `partitions`.
+/// Calculates the frame of every row of `partitions` (see
+/// [`WindowExpr::evaluate_partitions`]), relative to the start of the first
+/// partition, where `order_bys` also start.
 pub(crate) fn calculate_frames(
     window_frame: &Arc<WindowFrame>,
     order_by: &[PhysicalSortExpr],

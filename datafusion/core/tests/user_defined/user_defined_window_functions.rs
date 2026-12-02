@@ -217,14 +217,12 @@ async fn test_udwf_bounded_window() {
     // and x = 2 has 7 of the 10 rows
     assert_eq!(test_state.max_values_len(), 7);
 
-    // With it, one call sees both partitions, with the same results. With
-    // 4-row batches, a call gets at most `batch_size` rows or one larger
-    // partition, so that the frames of `WindowAggExec` stay batch-sized.
+    // With it, one call sees both partitions, with the same results. At
+    // `batch_size = 4` the run cap gives each partition its own call.
     for (batch_size, max_values_len) in [(8192, 10), (4, 7)] {
-        let test_state = TestState {
-            evaluates_frames_independently: true,
-            ..TestState::new().with_uses_window_frame()
-        };
+        let test_state = TestState::new()
+            .with_uses_window_frame()
+            .with_evaluates_frames_independently();
         let TestContext { ctx, test_state } = TestContext::new(test_state);
         execute(&ctx, "SET datafusion.execution.target_partitions = 1")
             .await
@@ -530,6 +528,12 @@ impl TestState {
     /// Set that this function should include rank
     fn with_include_rank(mut self) -> Self {
         self.include_rank = true;
+        self
+    }
+
+    /// Set that this function should evaluate frames independently
+    fn with_evaluates_frames_independently(mut self) -> Self {
+        self.evaluates_frames_independently = true;
         self
     }
 

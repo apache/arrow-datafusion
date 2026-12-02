@@ -79,8 +79,8 @@ impl StandardWindowExpr {
     }
 
     /// Evaluates `evaluator`, which uses the window frame, on the frame of every
-    /// row of `partitions`, consecutive ranges of whole partitions, in one call.
-    /// `batch` holds the rows of `partitions`.
+    /// row of `partitions` in one call. `batch` starts at the first row of
+    /// `partitions`.
     fn evaluate_frames(
         &self,
         mut evaluator: Box<dyn PartitionEvaluator>,

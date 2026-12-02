@@ -41,10 +41,9 @@ pub(crate) fn compute_window_aggregates(
 ) -> Result<Vec<ArrayRef>> {
     // The arrays to concatenate for each expression
     let mut results = vec![vec![]; window_expr.len()];
-    // The expressions that declined the current run
-    let mut per_partition = vec![];
+    let mut declined = Vec::with_capacity(window_expr.len());
     for run in partition_runs(partitions, batch_size) {
-        per_partition.clear();
+        declined.clear();
         for (idx, expr) in window_expr.iter().enumerate() {
             let result = if run.len() > 1 {
                 expr.evaluate_partitions(batch, run)?
@@ -53,15 +52,15 @@ pub(crate) fn compute_window_aggregates(
             };
             match result {
                 Some(result) => results[idx].push(result),
-                None => per_partition.push(idx),
+                None => declined.push(idx),
             }
         }
-        if per_partition.is_empty() {
+        if declined.is_empty() {
             continue;
         }
         for range in run {
             let partition = batch.slice(range.start, range.len());
-            for &idx in &per_partition {
+            for &idx in &declined {
                 results[idx].push(window_expr[idx].evaluate(&partition)?);
             }
         }
@@ -75,8 +74,8 @@ pub(crate) fn compute_window_aggregates(
         .collect()
 }
 
-/// Splits `partitions`, consecutive row ranges, into runs of at most
-/// `max_rows` rows, or of one larger partition
+/// Splits `partitions` into runs of at most `max_rows` rows, or of one larger
+/// partition
 fn partition_runs(
     partitions: &[Range<usize>],
     max_rows: usize,
