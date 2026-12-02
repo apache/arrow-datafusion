@@ -74,7 +74,7 @@ use datafusion_expr::dml::{
 };
 use datafusion_expr::expr::{
     self, Between, BinaryExpr, Case, Cast, GroupingSet, InList, LambdaVariable, Like,
-    NullTreatment, ScalarFunction, Unnest, WildcardOptions,
+    NullTreatment, ScalarFunction, Unnest,
 };
 use datafusion_expr::logical_plan::{
     ExplainOption, Extension, UserDefinedLogicalNodeCore,
@@ -643,6 +643,51 @@ async fn roundtrip_logical_plan_limit_skip() -> Result<()> {
     Ok(())
 }
 
+/// A listing scan in the Avro format decodes when the `avro` feature is
+/// enabled, and returns an error rather than panicking when it is not.
+#[tokio::test]
+async fn listing_scan_avro_format_decode() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_csv("t1", "tests/testdata/test.csv", CsvReadOptions::default())
+        .await?;
+    let plan = ctx.table("t1").await?.into_optimized_plan()?;
+
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let mut node = protobuf::LogicalPlanNode::decode(bytes.as_ref())
+        .map_err(|e| internal_datafusion_err!("{e}"))?;
+    let Some(protobuf::logical_plan_node::LogicalPlanType::ListingScan(scan)) =
+        node.logical_plan_type.as_mut()
+    else {
+        unreachable!("expected a ListingScan")
+    };
+    scan.file_format_type = Some(
+        protobuf::listing_table_scan_node::FileFormatType::Avro(protobuf::AvroFormat {}),
+    );
+
+    let result = logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx());
+    #[cfg(feature = "avro")]
+    {
+        use datafusion_catalog::default_table_source::source_as_provider;
+        use datafusion_datasource_avro::file_format::AvroFormat;
+
+        let LogicalPlan::TableScan(scan) = result? else {
+            unreachable!("expected a TableScan");
+        };
+        let provider = source_as_provider(&scan.source)?;
+        let listing_table = provider
+            .downcast_ref::<ListingTable>()
+            .expect("expected a ListingTable");
+        assert!(listing_table.options().format.is::<AvroFormat>());
+    }
+    #[cfg(not(feature = "avro"))]
+    datafusion_common::assert_contains!(
+        result.unwrap_err().to_string(),
+        "`avro` feature is not enabled"
+    );
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn roundtrip_logical_plan_dml() -> Result<()> {
     let ctx = SessionContext::new();
@@ -1066,6 +1111,34 @@ async fn roundtrip_logical_plan_copy_to_csv() -> Result<()> {
         _ => panic!(),
     }
 
+    Ok(())
+}
+
+/// Unset and `false` must stay distinct so that an unset table option still
+/// falls back to the session default
+#[test]
+fn roundtrip_csv_options_match_columns_by_header() -> Result<()> {
+    let ctx = SessionContext::new();
+    let codec = CsvLogicalExtensionCodec {};
+    for value in [None, Some(false), Some(true)] {
+        let mut options = TableOptions::default().csv;
+        options.match_columns_by_header = value;
+
+        let mut buf = vec![];
+        codec.try_encode_file_format(
+            &mut buf,
+            Arc::new(CsvFormatFactory::new_with_options(options)),
+        )?;
+        let decoded = codec.try_decode_file_format(&buf, &ctx.task_ctx())?;
+        let decoded = decoded
+            .as_ref()
+            .downcast_ref::<CsvFormatFactory>()
+            .unwrap()
+            .options
+            .as_ref()
+            .unwrap();
+        assert_eq!(decoded.match_columns_by_header, value);
+    }
     Ok(())
 }
 
@@ -2845,30 +2918,6 @@ fn roundtrip_unnest_outer() {
 }
 
 #[test]
-fn roundtrip_wildcard() {
-    #[expect(deprecated)]
-    let test_expr = Expr::Wildcard {
-        qualifier: None,
-        options: Box::new(WildcardOptions::default()),
-    };
-
-    let ctx = SessionContext::new();
-    roundtrip_expr_test(test_expr, ctx);
-}
-
-#[test]
-fn roundtrip_qualified_wildcard() {
-    #[expect(deprecated)]
-    let test_expr = Expr::Wildcard {
-        qualifier: Some("foo".into()),
-        options: Box::new(WildcardOptions::default()),
-    };
-
-    let ctx = SessionContext::new();
-    roundtrip_expr_test(test_expr, ctx);
-}
-
-#[test]
 fn roundtrip_like() {
     fn like(negated: bool, escape_char: Option<char>) {
         let test_expr = Expr::Like(Like::new(
@@ -2908,21 +2957,23 @@ fn roundtrip_ilike() {
 
 #[test]
 fn roundtrip_similar_to() {
-    fn similar_to(negated: bool, escape_char: Option<char>) {
+    fn similar_to(negated: bool, escape_char: Option<char>, case_insensitive: bool) {
         let test_expr = Expr::SimilarTo(Like::new(
             negated,
             Box::new(col("col")),
             Box::new(lit("[0-9]+")),
             escape_char,
-            false,
+            case_insensitive,
         ));
         let ctx = SessionContext::new();
         roundtrip_expr_test(test_expr, ctx);
     }
-    similar_to(true, Some('X'));
-    similar_to(false, Some('\\'));
-    similar_to(true, None);
-    similar_to(false, None);
+    similar_to(true, Some('X'), false);
+    similar_to(false, Some('\\'), false);
+    similar_to(true, None, false);
+    similar_to(false, None, false);
+    similar_to(false, None, true);
+    similar_to(true, Some('X'), true);
 }
 
 #[test]

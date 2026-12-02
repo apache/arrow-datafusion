@@ -22,7 +22,6 @@ use arrow::record_batch::RecordBatch;
 use datafusion::catalog::{
     CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider, Session,
 };
-use datafusion::common::config::Dialect;
 use datafusion::common::stats::Precision;
 use datafusion::common::{DataFusionError, Result, not_impl_err};
 use datafusion::functions::math::abs;
@@ -32,16 +31,13 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility, create_udf,
 };
-use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::*;
 use datafusion::{
     datasource::{MemTable, TableProvider, TableType},
     prelude::{CsvReadOptions, SessionContext},
 };
-use datafusion_spark::SessionStateBuilderSpark;
 
-use crate::is_spark_path;
 use range_partitioning::{
     register_range_partitioned_table, register_range_sorted_day_bin_table,
     register_range_sorted_time_bin_table,
@@ -62,6 +58,7 @@ use tempfile::TempDir;
 
 mod custom_sort_pushdown;
 mod evaluation_counter;
+mod exact_sort_pushdown;
 mod range_partitioning;
 
 /// Context for running tests
@@ -110,13 +107,6 @@ impl TestContext {
             .with_runtime_env(runtime)
             .with_default_features();
 
-        if is_spark_path(relative_path) {
-            state_builder = state_builder.with_spark_features();
-            if let Some(config) = state_builder.config() {
-                config.options_mut().sql_parser.dialect = Dialect::Spark;
-            }
-        }
-
         if file_name == "sql_extension_types.slt" {
             state_builder = state_builder.with_extension_type_registry(Arc::new(
                 MemoryExtensionTypeRegistry::new_with_canonical_extension_types(),
@@ -154,19 +144,6 @@ impl TestContext {
             state_builder = state_builder.with_statistics_registry(registry);
         }
 
-        if file_name == "sort_pushdown.slt" {
-            let mut rules = PhysicalOptimizer::new().rules;
-            let ensure_requirements = rules
-                .iter()
-                .position(|rule| rule.name() == "EnsureRequirements")
-                .expect("default optimizer includes EnsureRequirements");
-            rules.insert(
-                ensure_requirements,
-                Arc::new(custom_sort_pushdown::CustomLimitRule),
-            );
-            state_builder = state_builder.with_physical_optimizer_rules(rules);
-        }
-
         let state = state_builder.build();
 
         let mut test_ctx = TestContext::new(SessionContext::new_with_state(state));
@@ -178,6 +155,8 @@ impl TestContext {
                     test_ctx.session_ctx(),
                 )
                 .expect("register custom projection table");
+                exact_sort_pushdown::register_exact_sort_source(test_ctx.session_ctx())
+                    .expect("register exact sort source");
             }
             "parquet_missing_bounds.slt" => {
                 register_parquet_missing_bounds(&mut test_ctx).await;
@@ -330,8 +309,8 @@ struct StrictOrdersSchema {
 
 #[async_trait]
 impl SchemaProvider for StrictOrdersSchema {
-    fn table_names(&self) -> Vec<String> {
-        vec!["orders".to_string()]
+    fn table_names(&self) -> Result<Vec<String>> {
+        Ok(vec!["orders".to_string()])
     }
 
     async fn table(
@@ -347,8 +326,8 @@ impl SchemaProvider for StrictOrdersSchema {
         }
     }
 
-    fn table_exist(&self, name: &str) -> bool {
-        name == "orders"
+    fn table_exist(&self, name: &str) -> Result<bool> {
+        Ok(name == "orders")
     }
 }
 
