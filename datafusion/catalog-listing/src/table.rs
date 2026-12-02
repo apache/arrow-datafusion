@@ -685,15 +685,15 @@ impl ListingTable {
         }
 
         let file_fields = self.file_schema.fields();
-        let mut columns: Vec<_> = match projection {
-            Some(projection) => projection.to_vec(),
-            None => (0..file_fields.len()).collect(),
-        };
-        columns.retain(|index| {
+        let is_utf8_view = |index: &usize| {
             file_fields
                 .get(*index)
                 .is_some_and(|field| field.data_type() == &DataType::Utf8View)
-        });
+        };
+        let mut columns: Vec<_> = match projection {
+            Some(projection) => projection.iter().copied().filter(is_utf8_view).collect(),
+            None => (0..file_fields.len()).filter(is_utf8_view).collect(),
+        };
         columns.sort_unstable();
         columns.dedup();
 
@@ -754,16 +754,15 @@ impl ListingTable {
             filters.iter().cloned().partition(|filter| {
                 can_be_evaluated_for_partition_pruning(&table_partition_col_names, filter)
             });
-        let physical_statistics_columns = limit
-            .is_none()
-            .then(|| {
-                // A data filter can remain transparent to a dictionary grouping
-                // column when it does not reference that column. Equality and
-                // `IN` filters can also benefit when the string is discarded
-                // immediately afterwards.
-                self.physical_statistics_columns(state, projection.as_deref(), &filters)
-            })
-            .unwrap_or_default();
+        let physical_statistics_columns = if limit.is_none() {
+            // A data filter can remain transparent to a dictionary grouping
+            // column when it does not reference that column. Equality and
+            // `IN` filters can also benefit when the string is discarded
+            // immediately afterwards.
+            self.physical_statistics_columns(state, projection.as_deref(), &filters)
+        } else {
+            vec![]
+        };
 
         let declared_output_partitioning = self.options.output_partitioning.as_ref();
 
@@ -1044,10 +1043,11 @@ impl ListingTable {
         filters: &'a [Expr],
         limit: Option<usize>,
     ) -> datafusion_common::Result<ListFilesResult> {
-        let physical_statistics_columns = limit
-            .is_none()
-            .then(|| self.physical_statistics_columns(ctx, None, filters))
-            .unwrap_or_default();
+        let physical_statistics_columns = if limit.is_none() {
+            self.physical_statistics_columns(ctx, None, filters)
+        } else {
+            vec![]
+        };
         self.list_files_for_scan_inner(
             ctx,
             filters,
@@ -1404,7 +1404,7 @@ impl ListingTable {
         let physical_coverage_complete = cached.as_ref().is_some_and(|cached| {
             physical_statistics_columns.iter().all(|column| {
                 cached
-                    .physical_statistics_coverage
+                    .physical_statistics_coverage()
                     .binary_search(column)
                     .is_ok()
             })
@@ -1417,7 +1417,7 @@ impl ListingTable {
                 Arc::clone(&cached.statistics),
                 cached.ordering.clone(),
                 (!physical_statistics_columns.is_empty())
-                    .then(|| cached.physical_statistics.as_ref().map(Arc::clone))
+                    .then(|| cached.physical_statistics().map(Arc::clone))
                     .flatten(),
             ));
         }
@@ -1426,7 +1426,7 @@ impl ListingTable {
             physical_statistics_columns,
             cached
                 .as_ref()
-                .map(|cached| cached.physical_statistics_coverage.as_slice()),
+                .map(|cached| cached.physical_statistics_coverage()),
         );
 
         // Cache miss or invalid: fetch both statistics and ordering in a single metadata read

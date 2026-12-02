@@ -915,16 +915,33 @@ mod tests {
         assert!(Arc::ptr_eq(
             &physical_statistics,
             cached_value
-                .physical_statistics
-                .as_ref()
+                .physical_statistics()
                 .expect("physical statistics should be present")
+        ));
+        assert_eq!(
+            cached_value.physical_statistics_coverage(),
+            (0..64).collect::<Vec<_>>()
+        );
+
+        let updated = cached_value
+            .clone()
+            .with_physical_statistics_coverage(vec![1, 3]);
+        assert_eq!(updated.physical_statistics_coverage(), &[1, 3]);
+        assert_eq!(
+            cached_value.physical_statistics_coverage(),
+            (0..64).collect::<Vec<_>>()
+        );
+        assert!(Arc::ptr_eq(
+            &physical_statistics,
+            updated
+                .physical_statistics()
+                .expect("physical statistics should remain shared")
         ));
 
         cache.put(&path, cached_value);
         let cached = cache.get(&path).expect("cache entry should be present");
         let cached_physical_statistics = cached
-            .physical_statistics
-            .as_ref()
+            .physical_statistics()
             .expect("physical statistics should be present");
 
         assert!(Arc::ptr_eq(

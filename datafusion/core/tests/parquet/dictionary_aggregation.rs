@@ -232,7 +232,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     assert!(
         cached
             .values()
-            .all(|entry| entry.value.physical_statistics.is_none())
+            .all(|entry| entry.value.physical_statistics().is_none())
     );
 
     let mut config = SessionConfig::new();
@@ -263,7 +263,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     assert!(
         cached
             .values()
-            .all(|entry| entry.value.physical_statistics.is_none())
+            .all(|entry| entry.value.physical_statistics().is_none())
     );
 
     // Unsupported data filters and scan limits make the dictionary rewrite
@@ -283,7 +283,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     assert!(
         cached
             .values()
-            .all(|entry| entry.value.physical_statistics.is_none())
+            .all(|entry| entry.value.physical_statistics().is_none())
     );
 
     // An equality-filtered column can be profitable when filtering is its last
@@ -311,7 +311,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     assert!(
         cached
             .values()
-            .all(|entry| entry.value.physical_statistics.is_some())
+            .all(|entry| entry.value.physical_statistics().is_some())
     );
 
     // The dictionary is an internal physical choice. SQL-visible output stays

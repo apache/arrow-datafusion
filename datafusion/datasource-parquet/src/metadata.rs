@@ -88,32 +88,11 @@ fn strict_dictionary_ndv_upper_bound(
         })
 }
 
-fn strict_dictionary_ndv_upper_bounds(
-    metadata: &ParquetMetaData,
-    schema_descr: &SchemaDescriptor,
-) -> HashMap<String, usize> {
-    (0..schema_descr.num_columns())
-        .filter_map(|col_idx| {
-            let column = schema_descr.column(col_idx);
-            let parts = column.path().parts();
-            (parts.len() == 1)
-                .then_some(parts[0].clone())
-                .and_then(|name| {
-                    strict_dictionary_ndv_upper_bound(metadata, col_idx)
-                        .map(|upper_bound| (name, upper_bound))
-                })
-        })
-        .collect()
-}
-
 fn dictionary_promotion_candidates(
     metadata: &ParquetMetaData,
     schema_descr: &SchemaDescriptor,
     max_distinct_values: Option<usize>,
 ) -> HashSet<String> {
-    let strict_upper_bounds = max_distinct_values
-        .is_some()
-        .then(|| strict_dictionary_ndv_upper_bounds(metadata, schema_descr));
     (0..schema_descr.num_columns())
         .filter_map(|col_idx| {
             let column = schema_descr.column(col_idx);
@@ -127,10 +106,8 @@ fn dictionary_promotion_candidates(
                 None => row_groups
                     .iter()
                     .any(|rg| rg.column(col_idx).dictionary_page_offset().is_some()),
-                Some(max) => strict_upper_bounds
-                    .as_ref()
-                    .and_then(|bounds| bounds.get(parts[0].as_str()))
-                    .is_some_and(|upper_bound| *upper_bound <= max),
+                Some(max) => strict_dictionary_ndv_upper_bound(metadata, col_idx)
+                    .is_some_and(|upper_bound| upper_bound <= max),
             };
             eligible.then(|| parts[0].clone())
         })

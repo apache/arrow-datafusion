@@ -39,9 +39,14 @@ use std::sync::Arc;
 /// assert_eq!(ext.get::<MyData>().unwrap().0, 42);
 /// assert_eq!(ext.get::<OtherData>().unwrap().0, "hello");
 /// ```
+type ExtensionMap =
+    HashMap<TypeId, Arc<dyn Any + Send + Sync>, BuildHasherDefault<IdHasher>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Extensions {
-    inner: HashMap<TypeId, Arc<dyn Any + Send + Sync>, BuildHasherDefault<IdHasher>>,
+    // Keep empty extension sets allocation-free while sharing populated maps
+    // across the many clones of plans and per-file metadata.
+    inner: Option<Arc<ExtensionMap>>,
 }
 
 impl Extensions {
@@ -52,12 +57,12 @@ impl Extensions {
 
     /// Returns true if no extensions are set.
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner.as_ref().is_none_or(|inner| inner.is_empty())
     }
 
     /// Number of extensions set.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.as_ref().map_or(0, |inner| inner.len())
     }
 
     /// Insert an extension keyed by its concrete type `T`. Returns the
@@ -74,9 +79,12 @@ impl Extensions {
     /// already-allocated [`Arc<T>`]. Returns the previous value of that type,
     /// if any.
     pub fn insert_arc<T: Any + Send + Sync>(&mut self, value: Arc<T>) -> Option<Arc<T>> {
-        self.inner
-            .insert(TypeId::of::<T>(), value)
-            .map(|p| Arc::downcast::<T>(p).expect("TypeId matches T"))
+        Arc::make_mut(
+            self.inner
+                .get_or_insert_with(|| Arc::new(ExtensionMap::default())),
+        )
+        .insert(TypeId::of::<T>(), value)
+        .map(|p| Arc::downcast::<T>(p).expect("TypeId matches T"))
     }
 
     /// Insert an already-type-erased value, keyed by its dynamic
@@ -95,12 +103,17 @@ impl Extensions {
         value: Arc<dyn Any + Send + Sync>,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
         let id = (*value).type_id();
-        self.inner.insert(id, value)
+        Arc::make_mut(
+            self.inner
+                .get_or_insert_with(|| Arc::new(ExtensionMap::default())),
+        )
+        .insert(id, value)
     }
 
     /// Borrow the extension of type `T`, if set.
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
         self.inner
+            .as_deref()?
             .get(&TypeId::of::<T>())
             .and_then(|a| a.downcast_ref::<T>())
     }
@@ -108,20 +121,31 @@ impl Extensions {
     /// Get a cloned `Arc<T>` of the extension, if set.
     pub fn get_arc<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.inner
+            .as_deref()?
             .get(&TypeId::of::<T>())
             .map(|a| Arc::downcast::<T>(Arc::clone(a)).expect("TypeId matches T"))
     }
 
     /// Returns true if an extension of type `T` is set.
     pub fn contains<T: Any + Send + Sync>(&self) -> bool {
-        self.inner.contains_key(&TypeId::of::<T>())
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.contains_key(&TypeId::of::<T>()))
     }
 
     /// Merge entries from `other` into `self`. Entries in `other` take
     /// precedence over existing entries with the same type.
     pub fn merge(&mut self, other: &Extensions) {
-        for (id, ext) in &other.inner {
-            self.inner.insert(*id, Arc::clone(ext));
+        let Some(other) = other.inner.as_ref() else {
+            return;
+        };
+        let Some(inner) = self.inner.as_mut() else {
+            self.inner = Some(Arc::clone(other));
+            return;
+        };
+        let inner = Arc::make_mut(inner);
+        for (id, ext) in other.as_ref() {
+            inner.insert(*id, Arc::clone(ext));
         }
     }
 }
@@ -194,5 +218,27 @@ mod tests {
         a.merge(&b);
         assert_eq!(a.get::<A>(), Some(&A(2)));
         assert_eq!(a.get::<B>(), Some(&B("hi")));
+    }
+
+    #[test]
+    fn clone_is_copy_on_write() {
+        let mut original = Extensions::new();
+        original.insert(A(1));
+        let mut cloned = original.clone();
+        assert!(Arc::ptr_eq(
+            original.inner.as_ref().unwrap(),
+            cloned.inner.as_ref().unwrap()
+        ));
+
+        cloned.insert(A(2));
+        cloned.insert(B("clone"));
+        assert!(!Arc::ptr_eq(
+            original.inner.as_ref().unwrap(),
+            cloned.inner.as_ref().unwrap()
+        ));
+        assert_eq!(original.get::<A>(), Some(&A(1)));
+        assert_eq!(original.get::<B>(), None);
+        assert_eq!(cloned.get::<A>(), Some(&A(2)));
+        assert_eq!(cloned.get::<B>(), Some(&B("clone")));
     }
 }
