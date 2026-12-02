@@ -218,3 +218,18 @@ DROP TABLE arrow_field_leaves;
 
 statement ok
 SET datafusion.optimizer.enable_leaf_expression_pushdown = true;
+
+# Merging projections must preserve the fields of the replaced column references.
+statement ok
+CREATE TABLE arrow_field_merge(id INT NOT NULL, x TEXT) AS VALUES (1, 'ab'), (2, 'Cd'), (3, NULL);
+
+query ITT rowsort
+SELECT id, arrow_field(y)['name'], arrow_field(z)['name']
+FROM (SELECT id, upper(x) AS y, lower(x) AS z FROM arrow_field_merge);
+----
+1 y z
+2 y z
+3 y z
+
+statement ok
+DROP TABLE arrow_field_merge;
