@@ -15,7 +15,7 @@ use datafusion_common::{
 };
 use datafusion_datasource::file::{FileSource, decode_extension_file_source};
 use datafusion_datasource::file_scan_config::FileScanConfig;
-use datafusion_datasource::sink::{DataSink, DataSinkExec};
+use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
 use datafusion_datasource::source::{
     DataSource, DataSourceExec, decode_extension_data_source,
 };
@@ -2285,14 +2285,17 @@ fn decode_data_sink(
         .ok_or_else(|| proto_error("DataSinkExecNode is missing its sink"))?;
     build_data_sink(
         Some(input),
-        decode_sink_type(sink)?,
+        decode_sink_type(sink, ctx)?,
         sort_order.as_ref(),
         ctx,
     )
 }
 
-/// Decode one of the built-in sink types.
-fn decode_sink_type(sink: &SinkType) -> Result<Arc<dyn DataSink>> {
+/// Decode a `DataSinkNode` into its sink.
+fn decode_sink_type(
+    sink: &SinkType,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn DataSink>> {
     Ok(match sink {
         SinkType::Json(sink) => Arc::new(JsonSink::try_from(sink)?),
         SinkType::Csv(sink) => Arc::new(CsvSink::try_from(sink)?),
@@ -2303,7 +2306,24 @@ fn decode_sink_type(sink: &SinkType) -> Result<Arc<dyn DataSink>> {
             return not_impl_err!("ParquetSink requires the `parquet` feature");
         }
         SinkType::Extension(ext) => {
-            return not_impl_err!("No decoder for extension DataSink '{}'", ext.name);
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_sink(registry, &ext.name, &ext.payload, ctx)
+            });
+            return match decoded {
+                Some(sink) => sink,
+                None => Err(unregistered_extension_err(
+                    "DataSink",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSink>().collect())
+                        .unwrap_or_default(),
+                )),
+            };
         }
     })
 }

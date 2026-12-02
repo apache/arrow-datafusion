@@ -247,7 +247,7 @@ fn extension_nodes_without_decoder_error() -> Result<()> {
         }),
     ));
     assert!(
-        err.contains("No decoder for extension DataSink 'my_sink'"),
+        err.contains("No decoder is registered for the extension DataSink 'my_sink'"),
         "{err}"
     );
     Ok(())
