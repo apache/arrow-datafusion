@@ -11,7 +11,6 @@ use crate::metadata::{
     has_untrusted_byte_array_stats, has_untrusted_min_max_order,
     missing_null_counts_are_zero,
 };
-use crate::pruning::build_inverted_predicate;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
 use arrow::datatypes::Schema;
@@ -19,7 +18,7 @@ use datafusion_common::parquet_config::RowGroupRangeAssignment;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_datasource::FileRange;
-use datafusion_pruning::PruningPredicate;
+use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::ColumnOrder;
 use parquet::file::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
@@ -420,7 +419,12 @@ impl RowGroupAccessPlanFilter {
         }
         let arrow_schema = pruning_stats.arrow_schema;
 
-        let Some(inverted_predicate) = build_inverted_predicate(predicate, arrow_schema)
+        let Some(inverted_predicate) = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(predicate.schema()))
+            .with_max_in_list_size(predicate.max_in_list_size())
+            .try_build_inverse(Arc::clone(predicate.orig_expr()))
+            .ok()
+            .flatten()
         else {
             return;
         };
@@ -668,7 +672,6 @@ mod tests {
         expressions::{BinaryExpr, CastExpr, Column as PhysicalColumn, Literal},
     };
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-    use datafusion_pruning::PruningPredicateBuilder;
     use parquet::arrow::ArrowSchemaConverter;
     use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
     use parquet::basic::LogicalType;

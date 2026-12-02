@@ -4,7 +4,9 @@ SPDX-FileCopyrightText: See the NOTICE file distributed with this work for addit
 SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
-# Upgrade Guides
+# Upgrade Guide
+
+For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 
 ## DataFusion 57.0.0
 
@@ -25,6 +27,25 @@ Remove any explicit setting of this flag from your configuration, including any
 use of the `ExecutionOptions::enable_migration_aggregate` Rust field. No replacement
 is needed. The new implementation was already enabled by default, so default query
 behavior is unchanged.
+
+### `ParquetSink`s created by `ParquetFormat` no longer retain written file metadata
+
+`ParquetSink` keeps the `ParquetMetaData` of every file it writes so that it can
+be read back with `ParquetSink::written()`. That is unchanged for sinks you
+construct yourself. Retention can now be turned off with
+`ParquetSink::with_retain_written_metadata(false)`, and the sinks that
+`ParquetFormat::create_writer_physical_plan` builds for `COPY` and `INSERT` do
+so: nothing on that path reads the metadata, and keeping it made the memory of a
+statement grow with the number of files written (see [#27026]). If you relied on
+downcasting the sink of such a plan to call `written()`, construct the
+`ParquetSink` yourself instead.
+
+The retention setting is not part of the protobuf encoding of a `ParquetSink`.
+A sink decoded with `datafusion-proto`, for example on a remote executor of a
+distributed engine, is built with `ParquetSink::new` and retains metadata again,
+even if the sink that was encoded had turned it off.
+
+[#27026]: https://github.com/apache/datafusion/issues/27026
 
 ### Range partitioning accepts equal split points
 
@@ -382,3 +403,20 @@ counts, so DataFusion now reads a missing count as zero for files whose
 `COUNT(column)` from metadata, sort elimination and `NULLS FIRST` TopK pruning
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
+
+## Past Upgrade Guides
+
+The upgrade guides for released versions can be found here:
+
+- [DataFusion 56.0.0](https://datafusion.apache.org/versions/56.0.0/library-user-guide/upgrading/56.0.0.html)
+- [DataFusion 55.0.0](https://datafusion.apache.org/versions/55.2.0/library-user-guide/upgrading/55.0.0.html)
+- [DataFusion 54.0.0](https://datafusion.apache.org/versions/54.1.0/library-user-guide/upgrading/54.0.0.html)
+- [DataFusion 53.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/53.0.0.html)
+- [DataFusion 52.0.0](https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#datafusion-52-0-0)
+- [DataFusion 51.0.0](https://datafusion.apache.org/versions/51.0.0/library-user-guide/upgrading.html#datafusion-51-0-0)
+- [DataFusion 50.0.0](https://datafusion.apache.org/versions/50.0.0/library-user-guide/upgrading.html#datafusion-50-0-0)
+- [DataFusion 49.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/49.0.0.html)
+- [DataFusion 48.0.1](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/48.0.1.html)
+- [DataFusion 48.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/48.0.0.html)
+- [DataFusion 47.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/47.0.0.html)
+- [DataFusion 46.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/46.0.0.html)
