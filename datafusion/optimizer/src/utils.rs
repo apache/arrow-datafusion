@@ -11,7 +11,9 @@ use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
@@ -39,11 +41,10 @@ pub(crate) fn bind_scalar_function_fields(
     schema: &DFSchema,
     execution_props: Option<&ExecutionProps>,
 ) -> Result<Expr> {
-    let Expr::ScalarFunction(function) = &expr else {
-        return Ok(expr);
-    };
-    if function.func.argument_fields().is_some() {
-        return Ok(expr);
+    match &expr {
+        Expr::ScalarFunction(function) if function.func.argument_fields().is_none() => {}
+        Expr::HigherOrderFunction(_) => {}
+        _ => return Ok(expr),
     }
     let mut indexes = datafusion_common::HashMap::new();
     expr.apply(|node| {
@@ -63,17 +64,78 @@ pub(crate) fn bind_scalar_function_fields(
             &default_props
         }
     };
+    bind_scalar_function_fields_in_scope(expr, schema, execution_props, &planning_ctx)
+}
+
+fn bind_scalar_function_fields_in_scope(
+    expr: Expr,
+    schema: &DFSchema,
+    execution_props: &ExecutionProps,
+    planning_ctx: &PhysicalPlanningContext,
+) -> Result<Expr> {
+    if let Expr::HigherOrderFunction(mut function) = expr {
+        let mut parameters = function.lambda_parameters(schema)?.into_iter();
+        let num_lambdas = function
+            .args
+            .iter()
+            .filter(|arg| matches!(arg, Expr::Lambda(_)))
+            .count();
+        if num_lambdas > parameters.len() {
+            return datafusion_common::plan_err!(
+                "{} lambda_parameters returned only {} values for {num_lambdas} lambdas",
+                function.func.name(),
+                parameters.len()
+            );
+        }
+        function.args = function
+            .args
+            .into_iter()
+            .map(|arg| {
+                let (schema, context) = if let Expr::Lambda(lambda) = &arg {
+                    planning_ctx.with_lambda_scope(
+                        schema,
+                        &lambda.params,
+                        parameters.next().unwrap(),
+                    )?
+                } else {
+                    (schema.clone(), planning_ctx.clone())
+                };
+                arg.transform_down(|expr| {
+                    let recursion = if matches!(expr, Expr::HigherOrderFunction(_)) {
+                        TreeNodeRecursion::Jump
+                    } else {
+                        TreeNodeRecursion::Continue
+                    };
+                    Ok(Transformed::new(
+                        bind_scalar_function_fields_in_scope(
+                            expr,
+                            &schema,
+                            execution_props,
+                            &context,
+                        )?,
+                        false,
+                        recursion,
+                    ))
+                })
+                .data()
+            })
+            .collect::<Result<_>>()?;
+        return Ok(Expr::HigherOrderFunction(function));
+    }
+    let Expr::ScalarFunction(mut function) = expr else {
+        return Ok(expr);
+    };
+    if function.func.argument_fields().is_some() {
+        return Ok(Expr::ScalarFunction(function));
+    }
     let fields = function
         .args
         .iter()
         .map(|arg| {
-            create_physical_expr(arg, schema, execution_props, &planning_ctx)?
+            create_physical_expr(arg, schema, execution_props, planning_ctx)?
                 .return_field(schema.as_arrow())
         })
         .collect::<Result<Vec<_>>>()?;
-    let Expr::ScalarFunction(mut function) = expr else {
-        unreachable!()
-    };
     function.func = Arc::new(
         function
             .func

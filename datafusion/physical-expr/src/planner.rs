@@ -16,8 +16,8 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::datatype::FieldExt;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    DFSchema, Result, ScalarValue, TableReference, ToDFSchema, exec_err,
-    internal_datafusion_err, not_impl_err, plan_datafusion_err, plan_err,
+    DFSchema, Result, ScalarValue, ToDFSchema, exec_err, internal_datafusion_err,
+    not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{
@@ -550,49 +550,22 @@ pub fn create_physical_expr(
                 );
             }
 
-            let lambda_qualifier = 1 + input_dfschema
-                .iter()
-                .filter_map(|(qualifier, _field)| {
-                    qualifier.and_then(|tbl| {
-                        tbl.table().strip_prefix("lambda_")?.parse::<usize>().ok()
-                    })
-                })
-                .max()
-                .unwrap_or_default();
-
-            let qualifier = TableReference::bare(format!("lambda_{lambda_qualifier}"));
-
             let physical_args = args
                 .iter()
                 .map(|arg| match arg {
                     Expr::Lambda(lambda) => {
-                        let lambda_parameters = lambda_parameters
-                            .next()
-                            .ok_or_else(|| {
+                        let lambda_parameters =
+                            lambda_parameters.next().ok_or_else(|| {
                                 internal_datafusion_err!(
                                     "lambda_parameters len should have been checked above"
                                 )
-                            })?
-                            .into_iter()
-                            .zip(&lambda.params)
-                            .map(|(field, name)| {
-                                (Some(qualifier.clone()), field.renamed(name.as_str()))
-                            });
-
-                        let new_fields = input_dfschema
-                            .iter()
-                            .map(|(tbl, field)| (tbl.cloned(), Arc::clone(field)))
-                            .chain(lambda_parameters)
-                            .collect();
-
-                        let lambda_schema = DFSchema::new_with_metadata(
-                            new_fields,
-                            input_dfschema.metadata().clone(),
-                        )?;
-
-                        let planning_ctx = planning_ctx
-                            .clone()
-                            .with_qualified_lambda_variables(&qualifier, &lambda.params);
+                            })?;
+                        let (lambda_schema, planning_ctx) = planning_ctx
+                            .with_lambda_scope(
+                                input_dfschema,
+                                &lambda.params,
+                                lambda_parameters,
+                            )?;
 
                         create_physical_expr(
                             arg,

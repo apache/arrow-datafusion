@@ -187,3 +187,34 @@ x@0 + y@1 y@1 + x@0 7
 
 statement ok
 SET datafusion.optimizer.enable_leaf_expression_pushdown = true;
+
+# Two extracted leaves share a field name but carry different values.
+statement ok
+CREATE TABLE arrow_field_leaves AS
+SELECT column1 AS id, column2 AS s, column3 AS q, column4 AS value
+FROM VALUES (1, {value: 100}, {value: 700}, 11), (2, {value: 200}, {value: NULL}, 22), (3, {value: 300}, {value: 900}, 33);
+
+query IIII rowsort
+SELECT id, s['value'], q['value'], value FROM arrow_field_leaves
+WHERE arrow_field(s['value'])['name'] = 'value'
+  AND arrow_field(q['value'])['name'] = 'value' AND s['value'] < 250;
+----
+1 100 700 11
+2 200 NULL 22
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query IIII rowsort
+SELECT id, s['value'], q['value'], value FROM arrow_field_leaves
+WHERE arrow_field(s['value'])['name'] = 'value'
+  AND arrow_field(q['value'])['name'] = 'value' AND s['value'] < 250;
+----
+1 100 700 11
+2 200 NULL 22
+
+statement ok
+DROP TABLE arrow_field_leaves;
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = true;
