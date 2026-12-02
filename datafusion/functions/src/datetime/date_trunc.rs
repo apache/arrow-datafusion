@@ -1419,6 +1419,12 @@ impl UtcOffsetSpans {
 
 /// [`UtcOffsetSpans`] of `tz`, computed once per timezone name.
 fn cached_utc_offset_spans(tz_name: &str, tz: Tz) -> Option<Arc<UtcOffsetSpans>> {
+    if let Some(offset) = constant_utc_offset(tz_name, &tz) {
+        return Some(Arc::new(UtcOffsetSpans {
+            transitions: vec![],
+            offsets: vec![offset],
+        }));
+    }
     static CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<UtcOffsetSpans>>>>> =
         LazyLock::new(Default::default);
     let lock = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1428,6 +1434,17 @@ fn cached_utc_offset_spans(tz_name: &str, tz: Tz) -> Option<Arc<UtcOffsetSpans>>
     // Scan without holding the lock, which takes milliseconds.
     let spans = UtcOffsetSpans::new(&tz).map(Arc::new);
     lock().entry(tz_name.to_owned()).or_insert(spans).clone()
+}
+
+/// The UTC offset of `tz` if `tz` is `UTC` or a fixed offset such as `+05:30`,
+/// which have no transitions to scan for. Arrow parses a name that starts with
+/// `+` or `-` as a fixed offset, and no tz database name starts with either.
+fn constant_utc_offset(tz_name: &str, tz: &Tz) -> Option<i32> {
+    (is_utc(tz_name) || tz_name.starts_with(['+', '-'])).then(|| {
+        tz.offset_from_utc_datetime(&DateTime::UNIX_EPOCH.naive_utc())
+            .fix()
+            .local_minus_utc()
+    })
 }
 
 /// 1800-01-01 and 2200-01-01 in epoch seconds; chrono-tz has no transitions
@@ -1537,8 +1554,8 @@ mod tests {
     use crate::datetime::date_trunc::{
         DateTruncFunc, NANOS_PER_MICROSECOND, NANOS_PER_SECOND, SECONDS_PER_DAY,
         TRANSITION_SCAN_END, TRANSITION_SCAN_START, UtcOffsetSpan, UtcOffsetSpans,
-        date_trunc_coarse, date_trunc_coarse_with_spans, general_date_trunc,
-        general_date_trunc_array_fine_granularity, parse_granularity,
+        constant_utc_offset, date_trunc_coarse, date_trunc_coarse_with_spans,
+        general_date_trunc, general_date_trunc_array_fine_granularity, parse_granularity,
     };
 
     use arrow::array::cast::as_primitive_array;
@@ -1593,6 +1610,27 @@ mod tests {
                     offset: if tz == "UTC" { 0 } else { 19_800 },
                 }
             );
+        }
+    }
+
+    #[test]
+    fn constant_utc_offset_matches_transition_scan() {
+        for (name, expected) in [
+            ("UTC", Some(0)),
+            ("+00:00", Some(0)),
+            ("+05:30", Some(19_800)),
+            ("-0930", Some(-34_200)),
+            ("+14", Some(50_400)),
+            ("Etc/GMT+5", None),
+            ("America/New_York", None),
+        ] {
+            let tz: Tz = name.parse().unwrap();
+            assert_eq!(constant_utc_offset(name, &tz), expected, "{name}");
+            if let Some(offset) = expected {
+                let spans = UtcOffsetSpans::new(&tz).unwrap();
+                assert!(spans.transitions.is_empty(), "{name}");
+                assert_eq!(spans.offsets, [offset], "{name}");
+            }
         }
     }
 
