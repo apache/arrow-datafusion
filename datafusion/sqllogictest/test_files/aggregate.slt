@@ -1238,11 +1238,11 @@ FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE))
 0.0000005 0.0000005
 
 # Issue #25267: percentile_cont does not overflow for finite Float64 extremes
-query RR
-SELECT percentile_cont(x, 0.5), percentile_cont(0.5) WITHIN GROUP (ORDER BY x)
+query RRR
+SELECT percentile_cont(x, 0.5), percentile_cont(0.5) WITHIN GROUP (ORDER BY x), median(x)
 FROM (VALUES (CAST(-1.7976931348623157e308 AS DOUBLE)), (CAST(1.7976931348623157e308 AS DOUBLE))) AS t(x);
 ----
-0 0
+0 0 0
 
 query IR
 SELECT id, percentile_cont(x, 0.5) OVER (

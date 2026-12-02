@@ -55,7 +55,7 @@ use datafusion_macros::user_doc;
 
 use crate::utils::PercentileParam;
 
-/// Precision multiplier for linear interpolation calculations.
+/// Precision multiplier for decimal linear interpolation.
 ///
 /// This value of 1,000,000 was chosen to balance precision with overflow safety:
 /// - Provides 6 decimal places of precision for the fractional component
@@ -66,8 +66,9 @@ use crate::utils::PercentileParam;
 /// is computed as: `lower + ((upper - lower) * (fraction * PRECISION)) / PRECISION`
 /// to avoid floating-point operations on integer types while maintaining precision.
 ///
-/// The interpolation arithmetic for floats is performed in f64 and then cast back to the
-/// native type to avoid overflowing Float16 intermediates.
+/// Only decimal interpolation is quantized this way. Float interpolation uses the
+/// unquantized fraction in f64 and casts back to the native type, which avoids
+/// overflowing Float16 intermediates.
 const INTERPOLATION_PRECISION: usize = 1_000_000;
 
 create_func!(PercentileCont, percentile_cont_udaf);
@@ -1060,7 +1061,7 @@ where
         upper: T::Native,
         fraction: f64,
     ) -> Result<T::Native> {
-        // Linear interpolation with the exact fraction. The arithmetic is done in f64
+        // Linear interpolation with the unquantized fraction. The arithmetic is done in f64
         // and cast back to avoid overflowing Float16 intermediates.
         let lower_f: f64 = lower.as_();
         let upper_f: f64 = upper.as_();
