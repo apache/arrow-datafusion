@@ -813,6 +813,71 @@ simplify expressions such as <code class="docutils literal notranslate"><span cl
 the resulting schema against a hand-written one with <code class="docutils literal notranslate"><span class="pre">nullable:</span> <span class="pre">true</span></code> for
 every field needs to be updated.</p>
 </section>
+<section id="catalogprovider-and-schemaprovider-lookup-methods-now-return-result">
+<h3><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code><a class="headerlink" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result" title="Link to this heading">#</a></h3>
+<p>The following methods could not report errors, so implementations backed by a
+remote catalog had to return an empty list, <code class="docutils literal notranslate"><span class="pre">None</span></code>, or <code class="docutils literal notranslate"><span class="pre">false</span></code> when a request
+failed. That was indistinguishable from “no schemas”, “schema not found”, or
+“table not found”. They now return <code class="docutils literal notranslate"><span class="pre">Result</span></code>:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Trait</p></th>
+<th class="head"><p>Method</p></th>
+<th class="head"><p>56.0.0</p></th>
+<th class="head"><p>57.0.0</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">schema_names()</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Vec&lt;String&gt;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;Vec&lt;String&gt;&gt;</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">schema()</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Option&lt;Arc&lt;dyn</span> <span class="pre">SchemaProvider&gt;&gt;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;Option&lt;Arc&lt;dyn</span> <span class="pre">SchemaProvider&gt;&gt;&gt;</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">table_names()</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Vec&lt;String&gt;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;Vec&lt;String&gt;&gt;</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">table_exist()</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;bool&gt;</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Implementations that cannot fail can wrap their existing return value in <code class="docutils literal notranslate"><span class="pre">Ok</span></code>:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">table_exist</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="bp">self</span><span class="p">.</span><span class="n">tables</span><span class="p">.</span><span class="n">contains_key</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
+<span class="p">}</span>
+
+<span class="c1">// 57.0.0</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">table_exist</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="kt">bool</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nb">Ok</span><span class="p">(</span><span class="bp">self</span><span class="p">.</span><span class="n">tables</span><span class="p">.</span><span class="n">contains_key</span><span class="p">(</span><span class="n">name</span><span class="p">))</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>Callers need to handle the error, typically with <code class="docutils literal notranslate"><span class="pre">?</span></code>:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
+<span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">catalog</span><span class="p">.</span><span class="n">schema</span><span class="p">(</span><span class="s">&quot;public&quot;</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">table</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">schema</span><span class="p">.</span><span class="n">table_names</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+
+<span class="c1">// 57.0.0</span>
+<span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">catalog</span><span class="p">.</span><span class="n">schema</span><span class="p">(</span><span class="s">&quot;public&quot;</span><span class="p">)</span><span class="o">?</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">table</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">schema</span><span class="p">.</span><span class="n">table_names</span><span class="p">()</span><span class="o">?</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>The FFI wrappers (<code class="docutils literal notranslate"><span class="pre">FFI_CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">FFI_SchemaProvider</span></code>) carry these
+errors across the FFI boundary instead of dropping them.</p>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -902,6 +967,7 @@ every field needs to be updated.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#createfunction-argument-and-return-types-are-fieldrefs"><code class="docutils literal notranslate"><span class="pre">CreateFunction</span></code> argument and return types are <code class="docutils literal notranslate"><span class="pre">FieldRef</span></code>s</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#new-match-columns-by-header-field-on-csv-options">New <code class="docutils literal notranslate"><span class="pre">match_columns_by_header</span></code> field on CSV options</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dataframes-built-from-arrays-derive-field-nullability-from-the-data"><code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>s built from arrays derive field nullability from the data</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result"><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
