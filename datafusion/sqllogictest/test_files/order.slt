@@ -2660,3 +2660,225 @@ statement ok
 DROP TABLE volatile_eq_t;
 
 
+
+# ORDER BY an output column whose name is also an unqualified input column
+# read by another SELECT item must sort by the output column.
+# https://github.com/apache/datafusion/issues/27795
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY price;
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY 2;
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5) AS s
+ORDER BY price;
+----
+5 5
+1 9
+
+query II
+SELECT column1 AS column2, column2 AS column1
+FROM (VALUES (1, 20), (2, 10))
+ORDER BY column1;
+----
+2 10
+1 20
+
+query II
+SELECT column1 AS column2, column2 AS column1
+FROM (VALUES (1, 20), (2, 10))
+ORDER BY column2 DESC;
+----
+2 10
+1 20
+
+# ORDER BY an input column that is not in the output still resolves to its alias
+query I
+SELECT price AS old_price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY price DESC;
+----
+5
+1
+
+# A colliding name inside an ORDER BY expression also means the output
+# column, with or without an alias on the subquery.
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY 10 - price;
+----
+1 9
+5 5
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5) AS s
+ORDER BY 10 - price;
+----
+1 9
+5 5
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY -price;
+----
+1 9
+5 5
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5) AS s
+ORDER BY -price;
+----
+1 9
+5 5
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY price + 0;
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5) AS s
+ORDER BY price + 0;
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY CAST(price AS BIGINT);
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5) AS s
+ORDER BY CAST(price AS BIGINT);
+----
+5 5
+1 9
+
+# With GROUP BY, ORDER BY a SELECT alias that reuses another group key's
+# name must also sort by the output column.
+# https://github.com/apache/datafusion/issues/27814
+query II
+SELECT column1 AS column2, column2 AS column1
+FROM (VALUES (1, 20), (2, 10))
+GROUP BY column1, column2
+ORDER BY column1;
+----
+2 10
+1 20
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+GROUP BY price
+ORDER BY price;
+----
+5 5
+1 9
+
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+GROUP BY price
+ORDER BY 2;
+----
+5 5
+1 9
+
+# With GROUP BY, a SELECT alias inside an ORDER BY expression also means the
+# output column, even when the expression equals another SELECT item.
+query II
+SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+GROUP BY price
+ORDER BY 10 - price;
+----
+1 9
+5 5
+
+query II
+SELECT column1 AS column2, column2 + 0 AS column1
+FROM (VALUES (1, 20), (2, 10))
+GROUP BY column1, column2
+ORDER BY column2 + 0;
+----
+1 20
+2 10
+
+# A qualified name is the input column, even if an alias shares its name.
+query II
+SELECT DISTINCT t.column1 AS a2, t.column2 AS column1
+FROM (VALUES (3, 1), (1, 2), (2, 3)) AS t
+GROUP BY t.column1, t.column2
+ORDER BY t.column1;
+----
+1 2
+2 3
+3 1
+
+# A name inside an aggregate argument is the input column, so an expression
+# that equals a SELECT item still sorts by it.
+query II
+SELECT DISTINCT sum(price) + 1 AS total, max(price) AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY sum(price) + 1;
+----
+7 5
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY price;
+----
+logical_plan
+01)Sort: price ASC NULLS LAST
+02)--Projection: price AS old_price, Int64(10) - price AS price
+03)----Union
+04)------Projection: Int64(1) AS price
+05)--------EmptyRelation: rows=1
+06)------Projection: Int64(5) AS price
+07)--------EmptyRelation: rows=1
+
+# A pass-through column means the same above and below the projection, so an
+# expression over it still sorts by the matching SELECT item (s), with no
+# hidden column added.
+query TT
+EXPLAIN SELECT a, a + b AS s FROM (VALUES (1, 2), (3, 4)) AS u(a, b)
+ORDER BY a + b;
+----
+logical_plan
+01)Sort: s ASC NULLS LAST
+02)--Projection: u.a, u.a + u.b AS s
+03)----SubqueryAlias: u
+04)------Projection: column1 AS a, column2 AS b
+05)--------Values: (Int64(1), Int64(2)), (Int64(3), Int64(4))
+
+statement ok
+set datafusion.explain.logical_plan_only = false;

@@ -1486,6 +1486,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let rewritten_expr =
                     rebase_expr(&sort_expr.expr, &aggr_projection_exprs, input)?;
 
+                // A SELECT alias in ORDER BY names that output column, also
+                // inside an expression (`ORDER BY 10 - price`). The SELECT
+                // expressions below are written over the input, so matching
+                // against them would read a same-named input column instead.
+                if references_select_alias(&sort_expr.expr, select_exprs)? {
+                    return Ok(sort_expr.with_expr(rewritten_expr));
+                }
+
                 // Check if this ORDER BY expression matches any aliased SELECT expression
                 // If so, use the SELECT's alias instead of the raw expression
                 let final_expr = select_exprs_post_aggr
@@ -1714,6 +1722,31 @@ fn check_conflicting_windows(window_defs: &[NamedWindowDefinition]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Does `expr` read a SELECT alias by its unqualified name? The arguments of
+/// an aggregate or window function are evaluated over the input, so a name
+/// inside them is the input column.
+fn references_select_alias(expr: &Expr, select_exprs: &[Expr]) -> Result<bool> {
+    let mut found = false;
+    expr.apply(|e| {
+        Ok(match e {
+            Expr::AggregateFunction(_) | Expr::WindowFunction(_) => {
+                TreeNodeRecursion::Jump
+            }
+            Expr::Column(c)
+                if c.relation.is_none()
+                    && select_exprs
+                        .iter()
+                        .any(|s| matches!(s, Expr::Alias(a) if a.name == c.name)) =>
+            {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
 }
 
 /// Returns true if the expression recursively contains an `Expr::Unnest` expression

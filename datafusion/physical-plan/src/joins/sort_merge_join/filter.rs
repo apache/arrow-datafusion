@@ -299,7 +299,7 @@ pub fn filter_record_batch_by_join_type(
     corrected_mask: &BooleanArray,
     join_type: JoinType,
     schema: &SchemaRef,
-    buffered_schema: &SchemaRef,
+    buffered_width: usize,
 ) -> Result<RecordBatch> {
     match join_type {
         JoinType::Left | JoinType::Right | JoinType::Full => {
@@ -329,25 +329,15 @@ pub fn filter_record_batch_by_join_type(
             // For false entries: replace the non-preserved side with nulls.
             // This preserves row ordering unlike filter+concat.
             let (null_side_start, null_side_len) = match join_type {
-                JoinType::Left => {
-                    // Left join: null out right (buffered) columns
-                    let left_cols =
-                        schema.fields().len() - buffered_schema.fields().len();
-                    (left_cols, buffered_schema.fields().len())
+                // Null out the right (buffered) columns. For a Full join these
+                // are streamed rows that matched but failed the filter.
+                // Unmatched buffered rows are null-joined on the streamed side
+                // separately when the buffered batch is drained.
+                JoinType::Left | JoinType::Full => {
+                    (schema.fields().len() - buffered_width, buffered_width)
                 }
-                JoinType::Right => {
-                    // Right join: null out left (buffered) columns
-                    (0, buffered_schema.fields().len())
-                }
-                JoinType::Full => {
-                    // Full join: null out buffered columns for streamed rows
-                    // that matched but failed the filter. Unmatched buffered
-                    // rows are null-joined on the streamed side separately
-                    // when the buffered batch is drained.
-                    let left_cols =
-                        schema.fields().len() - buffered_schema.fields().len();
-                    (left_cols, buffered_schema.fields().len())
-                }
+                // Right join: null out left (buffered) columns
+                JoinType::Right => (0, buffered_width),
                 _ => unreachable!(),
             };
 

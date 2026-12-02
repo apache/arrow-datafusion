@@ -1128,6 +1128,7 @@ message PhysicalScalarUdfNode {
   datafusion_common.ArrowType return_type = 4;
   bool nullable = 5;
   string return_field_name = 6;
+  map<string, string> return_field_metadata = 7;
 }
 
 message PhysicalHigherOrderUdfNode {
