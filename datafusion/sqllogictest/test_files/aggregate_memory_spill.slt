@@ -596,6 +596,48 @@ FROM (
 04)------AggregateExec: mode=Single, gby=[__common_expr_1@0 % 32 as t.v / Int64(50) % Int64(32)], aggr=[<slt:ignore>], metrics=[<slt:ignore>spilled_bytes=<slt:ignore> MB, spilled_rows=<slt:ignore>]
 05)--------ProjectionExec: <slt:ignore>
 
+# Each dictionary value repeats 10 times within one group, with no sharing across
+# groups. Spilled chunks must still compact the dictionary so replay fits in 24M.
+statement ok
+SET datafusion.runtime.memory_limit = '24M'
+
+query II
+SELECT count(*), sum(n)
+FROM (
+  SELECT (v / 10) % 32 AS k, cardinality(array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)'))) AS n
+  FROM generate_series(1, 500000) AS t(v)
+  GROUP BY (v / 10) % 32
+)
+----
+32 500000
+
+# Assert spill happened, the `spilled_bytes` metric must be in MB
+query TT
+EXPLAIN ANALYZE
+SELECT count(*), sum(n)
+FROM (
+  SELECT (v / 10) % 32 AS k, cardinality(array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)'))) AS n
+  FROM generate_series(1, 500000) AS t(v)
+  GROUP BY (v / 10) % 32
+)
+----
+<slt:ignore>
+04)------AggregateExec: mode=Single, gby=[__common_expr_1@0 % 32 as t.v / Int64(10) % Int64(32)], aggr=[<slt:ignore>], metrics=[<slt:ignore>spilled_bytes=<slt:ignore> MB, spilled_rows=<slt:ignore>]
+05)--------ProjectionExec: <slt:ignore>
+
+statement ok
+SET datafusion.execution.target_partitions = 2
+
+query II
+SELECT count(*), sum(n)
+FROM (
+  SELECT (v / 10) % 32 AS k, cardinality(array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)'))) AS n
+  FROM generate_series(1, 500000) AS t(v)
+  GROUP BY (v / 10) % 32
+)
+----
+32 500000
+
 # Restore settings to slt runner defaults
 statement ok
 RESET datafusion.runtime.memory_limit
