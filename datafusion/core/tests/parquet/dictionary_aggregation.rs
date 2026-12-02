@@ -197,11 +197,13 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
             >= MIN_AGGREGATE_VALUE_BYTES_FOR_TEST,
         "test input must satisfy the aggregate workload threshold"
     );
-    assert!(
-        FILE_COUNT * ROWS_PER_ROW_GROUP * 2
-            >= FILE_COUNT * 2 * MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST,
-        "test input must satisfy the aggregate rows-per-distinct-value threshold"
-    );
+    const {
+        assert!(
+            FILE_COUNT * ROWS_PER_ROW_GROUP * 2
+                >= FILE_COUNT * 2 * MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST,
+            "test input must satisfy the aggregate rows-per-distinct-value threshold"
+        );
+    }
 
     let mut baseline_config = SessionConfig::new();
     baseline_config
