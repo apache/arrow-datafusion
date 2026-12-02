@@ -1596,9 +1596,8 @@ impl RepartitionMetrics {
         let metrics = &self.metrics;
         let input_partition = self.input_partition;
         self.send_time[output_partition].get_or_insert_with(|| {
-            let label = send_time_labels[output_partition].get_or_init(|| {
-                metrics::Label::new("outputPartition", output_partition.to_string())
-            });
+            let label = send_time_labels[output_partition]
+                .get_or_init(|| metrics::Label::new("outputPartition", output_partition));
             MetricBuilder::new(metrics)
                 .with_label(label.clone())
                 .subset_time("send_time", input_partition)
