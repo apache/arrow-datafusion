@@ -158,10 +158,9 @@ type InputPartitionsToCurrentPartitionReceiver = Vec<DistributionReceiver<MaybeB
 
 /// Output channel with its associated memory reservation and spill writer.
 ///
-/// `coalescer` is `None` for preserve-order mode, where downstream
-/// [`StreamingMergeBuilder`] performs the batching; otherwise it's a
-/// [`SharedCoalescer`] cloned from the per-partition one held by
-/// [`PartitionChannels`].
+/// `shared_coalescer` is `None` for preserve-order mode, where downstream
+/// [`StreamingMergeBuilder`] performs the batching, and for unbounded input,
+/// where holding a residual batch could block output indefinitely.
 struct OutputChannel {
     sender: DistributionSender<MaybeBatch>,
     reservation: SharedMemoryReservation,
@@ -217,8 +216,8 @@ impl PartitionedBatch {
 /// Internal partitioning result used by the materializing public API.
 ///
 /// Hash and range partitioning first group row indices by output partition.
-/// Those groups can share one reordered batch until callers request the
-/// individual partition batches.
+/// They can be materialized once into a reordered batch whose per-partition
+/// slices share the same array buffers.
 enum PartitioningOutput {
     /// The entire input batch belongs to one partition.
     Batch {
@@ -337,9 +336,9 @@ impl OutputChannel {
         }
     }
 
-    /// Send a single batch through the channel for `partition`, applying
-    /// the memory reservation / spill-writer fallback. Removes the channel
-    /// from `self.inner` if the receiver has hung up.
+    /// Send a single batch through the channel, applying the memory reservation
+    /// and spill-writer fallback. A disconnected receiver is returned to the
+    /// caller so it can remove this output channel.
     ///
     /// Used after [`OutputChannel::coalesce`] for performance purposes.
     async fn send(&mut self, batch: RecordBatch) -> Result<(), SendError<MaybeBatch>> {
@@ -364,6 +363,7 @@ impl OutputChannel {
         result
     }
 
+    /// Finalizes the shared coalescer, if present, and sends its residual batch.
     async fn finalize(mut self) -> Result<()> {
         let Some(shared) = self.shared_coalescer.take() else {
             return Ok(());
@@ -382,8 +382,8 @@ impl OutputChannel {
 ///
 /// Bundles the [`LimitedBatchCoalescer`] (behind a [`Mutex`]) with the
 /// active-sender counter that tracks how many input tasks may still push
-/// into it. The last task to call [`Self::finalize`] is the one that
-/// finalizes the coalescer and ships the residual batch.
+/// into it. The last task to call [`Self::finalize`] finalizes the coalescer
+/// and returns its residual batches to the corresponding [`OutputChannel`].
 ///
 /// Cheap to [`Clone`]: both fields are [`Arc`]s.
 #[derive(Clone)]
@@ -404,8 +404,8 @@ impl SharedCoalescer {
         }
     }
 
-    /// Push `batch` into the coalescer and drain any newly completed
-    /// batches into `out`. The mutex is held only briefly.
+    /// Push `batch` into the coalescer and drain any newly completed batches
+    /// into `out`. The mutex is released before the caller performs async I/O.
     fn push_and_drain(
         &self,
         batch: RecordBatch,
@@ -436,8 +436,8 @@ impl SharedCoalescer {
     }
 
     /// Decrement the active-senders counter. If this caller was the last
-    /// sender, finalize the coalescer and return its residual batches; if
-    /// other senders are still active, return `Ok(None)`.
+    /// sender, finalize the coalescer and return its residual batches;
+    /// otherwise return an empty vector.
     fn finalize(&self) -> Result<Vec<RecordBatch>> {
         let was_last = self.active_senders.fetch_sub(1, AtomicOrdering::AcqRel) == 1;
         if !was_last {
@@ -456,20 +456,20 @@ impl SharedCoalescer {
 /// Channels and resources for a single output partition.
 ///
 /// Each output partition has channels to receive data from all input partitions.
-/// To handle memory pressure, each (input, output) pair gets its own
-/// [`SpillPool`](crate::spill::spill_pool) channel via [`spill_pool::channel`].
+/// Preserve-order mode uses one spill channel per (input, output) pair. Unordered
+/// mode uses one multi-producer spill channel shared by all inputs targeting the
+/// output partition.
 ///
 /// # Structure
 ///
 /// For an output partition receiving from N input partitions:
 /// - `tx`: N senders (one per input) for sending batches to this output
 /// - `rx`: N receivers (one per input) for receiving batches at this output
-/// - `spill_writers`: N spill writers (one per input) for writing spilled data
-/// - `spill_readers`: N spill readers (one per input) for reading spilled data
+/// - `spill_writers`: per-input writers or one shared writer, depending on mode
+/// - `spill_readers`: N ordered readers or one shared unordered reader
 ///
-/// This 1:1 mapping between input partitions and spill channels ensures that
-/// batches from each input are processed in FIFO order, even when some batches
-/// are spilled to disk and others remain in memory.
+/// The per-input spill channels preserve FIFO order when ordered output is
+/// required. Unordered output does not require that 1:1 topology.
 ///
 /// See [`RepartitionExec`] for the overall N×M architecture.
 ///
@@ -483,7 +483,7 @@ struct PartitionChannels {
     reservation: SharedMemoryReservation,
     /// Shared coalescer used by all input tasks targeting this output
     /// partition. `None` in preserve-order mode (downstream
-    /// `StreamingMergeBuilder` handles batching).
+    /// `StreamingMergeBuilder` handles batching) and for unbounded input.
     shared_coalescer: Option<SharedCoalescer>,
     /// Spill writers for writing spilled data, before they are handed to the per-input tasks.
     /// The variant is chosen by the repartition mode (see [`PartitionSpillWriters`]): a dedicated
@@ -781,17 +781,21 @@ pub struct BatchPartitioner {
     timer: metrics::Time,
 }
 
+/// Strategy-specific routing state and reusable scratch buffers.
 enum BatchPartitionerState {
+    /// Hash expressions, row hashes, and per-output row selections.
     Hash {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
         partition_reducer: StrengthReducedU64,
         hash_buffer: Vec<u64>,
         indices: Vec<Vec<u32>>,
     },
+    /// Whole batches assigned to successive output partitions.
     RoundRobin {
         num_partitions: usize,
         next_idx: usize,
     },
+    /// Range routing metadata and per-output row selections.
     Range {
         /// Ordered partitioning key.
         ordering: LexOrdering,
@@ -1142,8 +1146,8 @@ impl StrengthReducedU64 {
         }
     }
 
+    /// Computes `floor(value * reciprocal / 2^128)` without a 192-bit integer.
     #[inline]
-    /// Computes the high half of `value * reciprocal` without overflowing.
     fn quotient(value: u64, reciprocal: u128) -> u64 {
         let reciprocal_low = reciprocal as u64;
         let reciprocal_high = (reciprocal >> 64) as u64;
@@ -1437,7 +1441,8 @@ impl BatchPartitioner {
                 hash_buffer,
                 indices,
             } => {
-                // Tracking time required for distributing indexes across output partitions
+                // Include expression evaluation, hashing, and index routing in the
+                // repartition metric, but not optional output materialization.
                 let timer = self.timer.timer();
 
                 let arrays = evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
@@ -1457,7 +1462,6 @@ impl BatchPartitioner {
 
                 partition_reducer.partition_indices(hash_buffer, indices);
 
-                // Finished building index-arrays for output partitions
                 timer.done();
 
                 RoutedBatch::Indices { batch, indices }
@@ -1467,7 +1471,8 @@ impl BatchPartitioner {
                 router,
                 indices,
             } => {
-                // Tracking time required for distributing indexes across output partitions
+                // Include expression evaluation and index routing in the repartition
+                // metric, but not optional output materialization.
                 let timer = self.timer.timer();
                 if router.num_split_points() == 0 {
                     timer.done();
@@ -1487,7 +1492,6 @@ impl BatchPartitioner {
 
                     router.route_indices(&arrays, indices)?;
 
-                    // Finished building index-arrays for output partitions
                     timer.done();
 
                     RoutedBatch::Indices { batch, indices }
@@ -1555,11 +1559,12 @@ impl BatchPartitioner {
         }
     }
 
-    /// Build repartitioned hash/range output selections using one index array per input batch.
+    /// Builds the grouped selection used by the materializing public API.
     ///
-    /// The routers first fills one index vector per output partition. This method
-    /// concatenates those index vectors, then returns each output partition as a
-    /// slice of the combined index array.
+    /// The router first fills one index vector per output partition. This method
+    /// concatenates them and records each partition's range so
+    /// [`PartitioningOutput::materialize`] can perform one `take_arrays` and
+    /// return slices of the reordered batch.
     ///
     /// For example, given partition indices:
     ///
@@ -1569,8 +1574,8 @@ impl BatchPartitioner {
     /// partition 2: [0, 3, 4]
     /// ```
     ///
-    /// this method creates indices in `[2, 5, 0, 3, 4]` order once, then returns
-    /// `partition 0 = slice(0, 2)` and `partition 2 = slice(2, 3)`.
+    /// this method creates indices in `[2, 5, 0, 3, 4]` order and records
+    /// `partition 0 = (0, 2)` and `partition 2 = (2, 3)`.
     fn partition_grouped_indices(
         batch: RecordBatch,
         indices: &mut [Vec<u32>],
@@ -2553,8 +2558,8 @@ impl RepartitionExec {
                     if let Some(indices) =
                         output_channel.coalesce(batch, &mut coalesced)?
                     {
-                        // The coalescer borrows the indices synchronously, so restore the
-                        // values allocation before any channel send can yield.
+                        // Coalescing or materialization consumes the indices synchronously,
+                        // so restore the allocation before any channel send can yield.
                         partitioner.recycle_indices(partition, indices);
                     }
                     for batch in coalesced.drain(..) {
@@ -2595,10 +2600,9 @@ impl RepartitionExec {
             }
         }
 
-        // End of input for this task. For each output partition we still
-        // have a channel to, decrement the active-senders counter; whoever
-        // sees the count drop to zero is the last input task and must
-        // finalize the shared coalescer and ship its residual.
+        // End of input for this task. For every remaining shared coalescer,
+        // decrement its active-sender count. The last input task finalizes it
+        // and sends its residual batch. Other modes have nothing to finalize.
         for (_, output_channel) in output_channels.drain() {
             output_channel.finalize().await?;
         }
