@@ -30,6 +30,9 @@ pub async fn temperature_example() -> Result<()> {
     let ctx = create_session_context()?;
     register_temperature_table(&ctx).await?;
 
+    // Print the schema of the example table
+    ctx.sql("DESCRIBE example").await?.show().await?;
+
     // Print the example table with the custom pretty-printer.
     ctx.table("example").await?.show().await
 }
