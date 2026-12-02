@@ -11,7 +11,7 @@ use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
 };
 use crate::optimizer::ApplyOrder;
-use crate::utils::evaluates_to_null;
+use crate::utils::{bind_scalar_function_fields, evaluates_to_null};
 use crate::{OptimizerConfig, OptimizerRule};
 
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
@@ -19,7 +19,10 @@ use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
-use datafusion_common::{Column, Result, ScalarValue, assert_or_internal_err, plan_err};
+use datafusion_common::{
+    Column, DFSchema, Result, ScalarValue, assert_or_internal_err, plan_err,
+};
+use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit, when};
@@ -57,11 +60,15 @@ impl ScalarSubqueryToJoin {
         predicate: &Expr,
         alias_gen: &Arc<AliasGenerator>,
         physical_uncorrelated: bool,
+        schema: &DFSchema,
+        execution_props: Option<&ExecutionProps>,
     ) -> Result<(Vec<(Subquery, String)>, Expr)> {
         let mut extract = ExtractScalarSubQuery {
             sub_query_info: vec![],
             alias_gen,
             physical_uncorrelated,
+            schema,
+            execution_props,
         };
         predicate
             .clone()
@@ -96,6 +103,8 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                     &filter.predicate,
                     config.alias_generator(),
                     physical_uncorrelated,
+                    filter.input.schema(),
+                    config.execution_props(),
                 )?;
 
                 assert_or_internal_err!(
@@ -161,6 +170,8 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                         expr,
                         config.alias_generator(),
                         physical_uncorrelated,
+                        projection.input.schema(),
+                        config.execution_props(),
                     )?;
                     for (_, alias) in &subqueries {
                         alias_to_index.insert(alias.clone(), idx);
@@ -254,6 +265,8 @@ struct ExtractScalarSubQuery<'a> {
     sub_query_info: Vec<(Subquery, String)>,
     alias_gen: &'a Arc<AliasGenerator>,
     physical_uncorrelated: bool,
+    schema: &'a DFSchema,
+    execution_props: Option<&'a ExecutionProps>,
 }
 
 impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
@@ -283,6 +296,17 @@ impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
                     true,
                     TreeNodeRecursion::Jump,
                 ))
+            }
+            _ if contains_scalar_subquery_to_rewrite(
+                &expr,
+                self.physical_uncorrelated,
+            ) =>
+            {
+                Ok(Transformed::no(bind_scalar_function_fields(
+                    expr,
+                    self.schema,
+                    self.execution_props,
+                )?))
             }
             _ => Ok(Transformed::no(expr)),
         }
