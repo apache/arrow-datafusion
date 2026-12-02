@@ -755,7 +755,9 @@ async fn run_simple_benchmark(
         let start = Instant::now();
         let row_count = benchmark.run(ctx, false).await?;
         let elapsed = start.elapsed();
-        sampler.record(elapsed);
+        if !sampler.record(elapsed) {
+            continue;
+        }
         let ms = elapsed.as_secs_f64() * 1000.0;
 
         println!("{case_name} iteration {iteration}: {ms:.1} ms, {row_count} rows");

@@ -234,7 +234,9 @@ impl RunOpt {
             let row_count = self.execute_query(&ctx, sql.as_str()).await?;
 
             let elapsed = start.elapsed(); //.as_secs_f64() * 1000.0;
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             let ms = elapsed.as_secs_f64() * 1000.0;
             millis.push(ms);
 
