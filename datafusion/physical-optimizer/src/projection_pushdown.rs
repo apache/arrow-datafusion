@@ -746,16 +746,86 @@ fn rewrite_outer_expr(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::output_requirements::OutputRequirementExec;
     use arrow::datatypes::{DataType, Field, FieldRef, Schema};
     use datafusion_expr_common::operator::Operator;
+    use datafusion_functions::core::get_field;
     use datafusion_functions::math::random;
-    use datafusion_physical_expr::ScalarFunctionExpr;
     use datafusion_physical_expr::expressions::{binary, lit};
+    use datafusion_physical_expr::{Distribution, ScalarFunctionExpr};
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
     use datafusion_physical_plan::displayable;
     use datafusion_physical_plan::empty::EmptyExec;
+    use datafusion_physical_plan::filter::FilterExec;
+    use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
+    use datafusion_physical_plan::sorts::sort::SortExec;
     use insta::assert_snapshot;
     use std::sync::Arc;
+
+    /// `PartialSortExec` requires that its input is sorted by the common prefix.
+    #[test]
+    fn split_keeps_partial_sort_prefix() -> Result<()> {
+        let v = Field::new("v", DataType::Int32, false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new_struct("s", vec![v], false),
+        ]));
+        let column = |name: &str, index| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(name, index))
+        };
+        let sum = binary(column("a", 1), Operator::Plus, column("b", 2), &schema)?;
+        let predicate = binary(column("c", 0), Operator::Eq, Arc::clone(&sum), &schema)?;
+        let get_v = Arc::new(ScalarFunctionExpr::try_new(
+            get_field(),
+            vec![column("s", 3), lit("v")],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let leaf = binary(get_v, Operator::Plus, lit(1), &schema)?;
+
+        let sort_c = [PhysicalSortExpr::new_default(column("c", 0))].into();
+        let plan = Arc::new(SortExec::new(sort_c, Arc::new(EmptyExec::new(schema))));
+        let plan = Arc::new(FilterExec::try_new(predicate, plan)?);
+        // Absorbs the lower part of the split. The rename keeps it from being removed.
+        let exprs = [("c", "c2"), ("a", "a"), ("b", "b"), ("s", "s")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, alias))| (column(name, index), alias.to_string()));
+        let plan = Arc::new(ProjectionExec::try_new(exprs, plan)?);
+        let partitioning = Partitioning::RoundRobinBatch(4);
+        let plan = Arc::new(RepartitionExec::try_new(plan, partitioning)?);
+        let exprs = [(sum, "k"), (column("a", 1), "a"), (leaf, "v")]
+            .map(|(expr, alias)| (expr, alias.to_string()));
+        let plan = Arc::new(ProjectionExec::try_new(exprs, plan)?);
+        let sort_k = [("k", 0), ("a", 1)]
+            .map(|(name, index)| PhysicalSortExpr::new_default(column(name, index)));
+        let plan =
+            PartialSortExec::new(sort_k.into(), plan, 1).with_preserve_partitioning(true);
+
+        // The query needs no ordering, so only the `PartialSortExec` can protect it.
+        let plan = OutputRequirementExec::new(
+            Arc::new(plan),
+            None,
+            Distribution::UnspecifiedDistribution,
+            None,
+        );
+        let plan = ProjectionPushdown::new()
+            .optimize(Arc::new(plan), &ConfigOptions::default())?;
+        assert_snapshot!(displayable(plan.as_ref()).indent(false), @"
+        OutputRequirementExec: order_by=[], dist_by=Unspecified
+          PartialSortExec: expr=[k@0 ASC, a@1 ASC], common_prefix_length=[1]
+            ProjectionExec: expr=[a@0 + b@1 as k, a@0 as a, __datafusion_leaf_0@2 + 1 as v]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                ProjectionExec: expr=[a@0 as a, b@1 as b, get_field(s@2, v) as __datafusion_leaf_0]
+                  FilterExec: c@0 = a@1 + b@2, projection=[a@1, b@2, s@3]
+                    SortExec: expr=[c@0 ASC], preserve_partitioning=[false]
+                      EmptyExec
+        ");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn no_computation_does_not_project() -> Result<()> {
