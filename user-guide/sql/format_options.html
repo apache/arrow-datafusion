@@ -617,7 +617,7 @@ a<span class="p">;</span>b
 <td><p>None</p></td>
 </tr>
 <tr class="row-odd"><td><p>ESCAPE</p></td>
-<td><p>Sets the character which should be used for escaping special characters within the CSV file.</p></td>
+<td><p>Sets the character which should be used for escaping special characters within the CSV file. When writing, it only takes effect when <code class="docutils literal notranslate"><span class="pre">DOUBLE_QUOTE</span></code> is false, and the escape character itself is not escaped (<a class="reference external" href="https://github.com/BurntSushi/rust-csv/issues/443">rust-csv#443</a>), so such a file may not read back with the same options.</p></td>
 <td><p>None</p></td>
 </tr>
 <tr class="row-even"><td><p>DOUBLE_QUOTE</p></td>
