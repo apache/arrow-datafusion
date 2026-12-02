@@ -6,6 +6,7 @@ mod tests {
     use arrow::array::{Array, AsArray, record_batch};
     use arrow::datatypes::DataType;
     use arrow_schema::SortOptions;
+    use datafusion::common::assert_contains;
     use datafusion::common::config::ConfigOptions;
     use datafusion::error::Result;
     use datafusion::logical_expr::{ExpressionPlacement, ScalarUDF, ScalarUDFImpl};
@@ -117,7 +118,11 @@ mod tests {
                 nulls_first: true,
             })
         );
-        assert!(foreign_func.output_ordering(&[]).is_err());
+        let err = foreign_func.output_ordering(&[]).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "output_ordering requires exactly one input"
+        );
 
         Ok(())
     }

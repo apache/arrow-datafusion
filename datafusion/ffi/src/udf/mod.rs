@@ -737,6 +737,7 @@ mod tests {
     #[test]
     fn test_ffi_udf_output_ordering_round_trip() -> Result<()> {
         use arrow_schema::SortOptions;
+        use datafusion_common::assert_contains;
         use datafusion_expr::Volatility;
 
         let original_udf = Arc::new(ScalarUDF::from(PlacementUDF {
@@ -782,7 +783,11 @@ mod tests {
                 udf.output_ordering(&[input(SortProperties::Unordered)])?,
                 SortProperties::Unordered
             );
-            assert!(udf.output_ordering(&[]).is_err());
+            let err = udf.output_ordering(&[]).unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                "output_ordering requires exactly one input"
+            );
         }
 
         Ok(())
