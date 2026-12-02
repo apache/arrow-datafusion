@@ -506,13 +506,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
             }
             Disallowed::WindowFunctions { operator, help } => {
-                let window = find_window_exprs(
-                    select_exprs
-                        .iter()
-                        .chain(order_by_rex.iter().map(|s| &s.expr)),
-                )
-                .into_iter()
-                .next();
+                let window = find_window_exprs(select_exprs.iter()).into_iter().next();
                 if let Some(window) = window {
                     return Err(window_function_not_allowed_err(
                         &window, operator, None, help,
