@@ -198,8 +198,107 @@ physical_plan
 06)----------LocalLimitExec: fetch=3
 07)------------ExactSortSource
 
+# The custom source keeps a ProjectionExec above it. After the sort is removed,
+# its limit must pass the projection: into the source as a fetch when the
+# source takes one, or as a LocalLimitExec right above it otherwise.
+query TT
+EXPLAIN SELECT group_id, value + 1 AS v
+FROM exact_sort_fetch_source
+ORDER BY group_id, value
+LIMIT 3;
+----
+physical_plan
+01)ProjectionExec: expr=[group_id@0 as group_id, v@1 as v]
+02)--SortPreservingMergeExec: [group_id@0 ASC NULLS LAST, value@2 ASC NULLS LAST], fetch=3
+03)----BufferExec: capacity=1073741824
+04)------ProjectionExec: expr=[group_id@0 as group_id, CAST(value@1 AS Int64) + 1 as v, value@1 as value]
+05)--------ExactSortSource: fetch=3
+
+query TT
+EXPLAIN SELECT group_id, value + 1 AS v
+FROM exact_sort_source
+ORDER BY group_id, value
+LIMIT 3;
+----
+physical_plan
+01)ProjectionExec: expr=[group_id@0 as group_id, v@1 as v]
+02)--SortPreservingMergeExec: [group_id@0 ASC NULLS LAST, value@2 ASC NULLS LAST], fetch=3
+03)----BufferExec: capacity=1073741824
+04)------ProjectionExec: expr=[group_id@0 as group_id, CAST(value@1 AS Int64) + 1 as v, value@1 as value]
+05)--------LocalLimitExec: fetch=3
+06)----------ExactSortSource
+
+query TT
+EXPLAIN SELECT group_id, value + 1 AS v
+FROM exact_sort_fetch_source
+ORDER BY group_id, value
+LIMIT 3 OFFSET 2;
+----
+physical_plan
+01)ProjectionExec: expr=[group_id@0 as group_id, v@1 as v]
+02)--GlobalLimitExec: skip=2, fetch=3
+03)----SortPreservingMergeExec: [group_id@0 ASC NULLS LAST, value@2 ASC NULLS LAST], fetch=5
+04)------BufferExec: capacity=1073741824
+05)--------ProjectionExec: expr=[group_id@0 as group_id, CAST(value@1 AS Int64) + 1 as v, value@1 as value]
+06)----------ExactSortSource: fetch=5
+
+query TT
+EXPLAIN SELECT group_id, value + 1 AS v
+FROM exact_sort_source
+ORDER BY group_id, value
+LIMIT 3 OFFSET 2;
+----
+physical_plan
+01)ProjectionExec: expr=[group_id@0 as group_id, v@1 as v]
+02)--GlobalLimitExec: skip=2, fetch=3
+03)----SortPreservingMergeExec: [group_id@0 ASC NULLS LAST, value@2 ASC NULLS LAST], fetch=5
+04)------BufferExec: capacity=1073741824
+05)--------ProjectionExec: expr=[group_id@0 as group_id, CAST(value@1 AS Int64) + 1 as v, value@1 as value]
+06)----------LocalLimitExec: fetch=5
+07)------------ExactSortSource
+
 statement ok
 RESET datafusion.explain.physical_plan_only;
+
+query II
+SELECT group_id, value + 1 AS v
+FROM exact_sort_fetch_source
+ORDER BY group_id, value
+LIMIT 3;
+----
+0 1
+0 2
+0 3
+
+query II
+SELECT group_id, value + 1 AS v
+FROM exact_sort_fetch_source
+ORDER BY group_id, value
+LIMIT 3 OFFSET 2;
+----
+0 3
+0 4
+0 5
+
+query II
+SELECT group_id, value + 1 AS v
+FROM exact_sort_source
+ORDER BY group_id, value
+LIMIT 3;
+----
+0 1
+0 2
+0 3
+
+query II
+SELECT group_id, value + 1 AS v
+FROM exact_sort_source
+ORDER BY group_id, value
+LIMIT 3 OFFSET 2;
+----
+0 3
+0 4
+0 5
 
 # Test 1: Sort Pushdown for ordered Parquet files
 # Create a sorted dataset
@@ -1321,6 +1420,47 @@ SELECT * FROM reversed_parquet ORDER BY id ASC;
 7 700
 8 800
 9 900
+
+# Test 4.3: A repeated expression leaves a ProjectionExec above the scan. The
+# scan absorbs the common subexpression, but not the projection that uses it
+# twice, since that would compute it twice. After the sort is removed, its
+# limit must pass the projection and reach the scan.
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT id, (value + 1) * 2 AS a, (value + 1) * 3 AS b
+FROM reversed_parquet ORDER BY id ASC LIMIT 2;
+----
+physical_plan
+01)ProjectionExec: expr=[id@1 as id, __common_expr_1@0 * 2 as a, __common_expr_1@0 * 3 as b]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/c_low.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/b_mid.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/a_high.parquet]]}, projection=[CAST(value@1 AS Int64) + 1 as __common_expr_1, id], limit=2, file_type=parquet
+
+query TT
+EXPLAIN SELECT id, (value + 1) * 2 AS a, (value + 1) * 3 AS b
+FROM reversed_parquet ORDER BY id ASC LIMIT 2 OFFSET 3;
+----
+physical_plan
+01)GlobalLimitExec: skip=3, fetch=2
+02)--ProjectionExec: expr=[id@1 as id, __common_expr_1@0 * 2 as a, __common_expr_1@0 * 3 as b]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/c_low.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/b_mid.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/a_high.parquet]]}, projection=[CAST(value@1 AS Int64) + 1 as __common_expr_1, id], limit=5, file_type=parquet
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+query III
+SELECT id, (value + 1) * 2 AS a, (value + 1) * 3 AS b
+FROM reversed_parquet ORDER BY id ASC LIMIT 2;
+----
+1 202 303
+2 402 603
+
+query III
+SELECT id, (value + 1) * 2 AS a, (value + 1) * 3 AS b
+FROM reversed_parquet ORDER BY id ASC LIMIT 2 OFFSET 3;
+----
+4 802 1203
+5 1002 1503
 
 # Test 5: Overlapping files with inferred ordering
 # Create files with overlapping id ranges

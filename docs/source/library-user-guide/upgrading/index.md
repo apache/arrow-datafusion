@@ -4,7 +4,9 @@ SPDX-FileCopyrightText: See the NOTICE file distributed with this work for addit
 SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
-# Upgrade Guides
+# Upgrade Guide
+
+For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 
 ## DataFusion 57.0.0
 
@@ -25,6 +27,25 @@ Remove any explicit setting of this flag from your configuration, including any
 use of the `ExecutionOptions::enable_migration_aggregate` Rust field. No replacement
 is needed. The new implementation was already enabled by default, so default query
 behavior is unchanged.
+
+### `ParquetSink`s created by `ParquetFormat` no longer retain written file metadata
+
+`ParquetSink` keeps the `ParquetMetaData` of every file it writes so that it can
+be read back with `ParquetSink::written()`. That is unchanged for sinks you
+construct yourself. Retention can now be turned off with
+`ParquetSink::with_retain_written_metadata(false)`, and the sinks that
+`ParquetFormat::create_writer_physical_plan` builds for `COPY` and `INSERT` do
+so: nothing on that path reads the metadata, and keeping it made the memory of a
+statement grow with the number of files written (see [#27026]). If you relied on
+downcasting the sink of such a plan to call `written()`, construct the
+`ParquetSink` yourself instead.
+
+The retention setting is not part of the protobuf encoding of a `ParquetSink`.
+A sink decoded with `datafusion-proto`, for example on a remote executor of a
+distributed engine, is built with `ParquetSink::new` and retains metadata again,
+even if the sink that was encoded had turned it off.
+
+[#27026]: https://github.com/apache/datafusion/issues/27026
 
 ### Range partitioning accepts equal split points
 
@@ -372,3 +393,128 @@ simplify expressions such as `col IS NULL` on them.
 Row values are unchanged, but schema inspection can differ: code that compares
 the resulting schema against a hand-written one with `nullable: true` for
 every field needs to be updated.
+
+### `CatalogProvider` and `SchemaProvider` lookup methods now return `Result`
+
+The following methods could not report errors, so implementations backed by a
+remote catalog had to return an empty list, `None`, or `false` when a request
+failed. That was indistinguishable from "no schemas", "schema not found", or
+"table not found". They now return `Result`:
+
+| Trait             | Method           | 56.0.0                            | 57.0.0                                    |
+| ----------------- | ---------------- | --------------------------------- | ----------------------------------------- |
+| `CatalogProvider` | `schema_names()` | `Vec<String>`                     | `Result<Vec<String>>`                     |
+| `CatalogProvider` | `schema()`       | `Option<Arc<dyn SchemaProvider>>` | `Result<Option<Arc<dyn SchemaProvider>>>` |
+| `SchemaProvider`  | `table_names()`  | `Vec<String>`                     | `Result<Vec<String>>`                     |
+| `SchemaProvider`  | `table_exist()`  | `bool`                            | `Result<bool>`                            |
+
+Implementations that cannot fail can wrap their existing return value in `Ok`:
+
+```rust
+// 56.0.0
+fn table_exist(&self, name: &str) -> bool {
+    self.tables.contains_key(name)
+}
+
+// 57.0.0
+fn table_exist(&self, name: &str) -> Result<bool> {
+    Ok(self.tables.contains_key(name))
+}
+```
+
+Callers need to handle the error, typically with `?`:
+
+```rust
+// 56.0.0
+if let Some(schema) = catalog.schema("public") {
+    for table in schema.table_names() { /* ... */ }
+}
+
+// 57.0.0
+if let Some(schema) = catalog.schema("public")? {
+    for table in schema.table_names()? { /* ... */ }
+}
+```
+
+The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
+errors across the FFI boundary instead of dropping them.
+
+### `DataSource`, `FileSource` and `DataSink` serialize only their own state
+
+This change affects you if you serialize physical plans with `datafusion-proto`
+and you have your own `DataSource`, `FileSource` or `DataSink`. See
+[issue #27941](https://github.com/apache/datafusion/issues/27941) for the use
+case and the design.
+
+**Migration guide:** replace each whole-plan hook with the hook for its level,
+and return only your own state. DataFusion writes the wrappers
+(`DataSourceExec`, `FileScanConfig`, `DataSinkExec`). A type that DataFusion
+does not define uses the `extension` arm, which carries a name and an opaque
+payload.
+
+| Removed                                                    | Replacement                                                    |
+| ---------------------------------------------------------- | -------------------------------------------------------------- |
+| `DataSource::try_to_proto` → `PhysicalPlanNode`            | `DataSource::try_to_proto_source` → `DataSourceNode`           |
+| `FileSource::try_to_proto(base, ctx)` → `PhysicalPlanNode` | `FileSource::try_to_proto_file_source(ctx)` → `FileSourceNode` |
+| `DataSink::try_to_proto(exec, ctx)` → `PhysicalPlanNode`   | `DataSink::try_to_proto_sink(ctx)` → `DataSinkNode`            |
+
+Before:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto(
+        &self,
+        base: &FileScanConfig,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalPlanNode>> {
+        let my_msg = MyScan {
+            base_conf: Some(base.try_to_proto(ctx)?),
+            predicate: self.encode_predicate(ctx)?,
+        };
+        Ok(Some(PhysicalPlanNode { /* a plan-level extension node */ }))
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto_file_source(
+        &self,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<FileSourceNode>> {
+        Ok(Some(FileSourceNode {
+            file_source_type: Some(FileSourceType::Extension(
+                ExtensionFileSourceNode {
+                    name: "my_source".into(),
+                    payload: self.encode_predicate(ctx)?,
+                },
+            )),
+        }))
+    }
+}
+```
+
+DataFusion does not decode the `extension` arms yet. Until it does, leave the
+new hook at its default (`Ok(None)`) and keep encoding and decoding the whole
+`DataSourceExec` or `DataSinkExec` in your `PhysicalExtensionCodec`.
+[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
+decoder work.
+
+## Past Upgrade Guides
+
+The upgrade guides for released versions can be found here:
+
+- [DataFusion 56.0.0](https://datafusion.apache.org/versions/56.0.0/library-user-guide/upgrading/56.0.0.html)
+- [DataFusion 55.0.0](https://datafusion.apache.org/versions/55.2.0/library-user-guide/upgrading/55.0.0.html)
+- [DataFusion 54.0.0](https://datafusion.apache.org/versions/54.1.0/library-user-guide/upgrading/54.0.0.html)
+- [DataFusion 53.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/53.0.0.html)
+- [DataFusion 52.0.0](https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#datafusion-52-0-0)
+- [DataFusion 51.0.0](https://datafusion.apache.org/versions/51.0.0/library-user-guide/upgrading.html#datafusion-51-0-0)
+- [DataFusion 50.0.0](https://datafusion.apache.org/versions/50.0.0/library-user-guide/upgrading.html#datafusion-50-0-0)
+- [DataFusion 49.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/49.0.0.html)
+- [DataFusion 48.0.1](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/48.0.1.html)
+- [DataFusion 48.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/48.0.0.html)
+- [DataFusion 47.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/47.0.0.html)
+- [DataFusion 46.0.0](https://datafusion.apache.org/versions/53.0.0/library-user-guide/upgrading/46.0.0.html)

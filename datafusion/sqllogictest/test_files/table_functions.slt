@@ -828,5 +828,7 @@ DataFusion error: Error during planning: Unsupported function argument type: *
 
 
 
-statement error DataFusion error: Error during planning: Unsupported function argument type: t\.\*
+statement error
 SELECT * FROM generate_series(t.*)
+----
+DataFusion error: Error during planning: Unsupported function argument type: t.*
