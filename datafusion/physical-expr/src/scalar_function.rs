@@ -40,6 +40,7 @@ pub struct ScalarFunctionExpr {
     fun: Arc<ScalarUDF>,
     name: String,
     args: Vec<Arc<dyn PhysicalExpr>>,
+    arg_fields: Option<Arc<[FieldRef]>>,
     return_field: FieldRef,
     config_options: Arc<ConfigOptions>,
 }
@@ -50,6 +51,7 @@ impl Debug for ScalarFunctionExpr {
             .field("fun", &"<FUNC>")
             .field("name", &self.name)
             .field("args", &self.args)
+            .field("arg_fields", &self.arg_fields)
             .field("return_field", &self.return_field)
             .finish()
     }
@@ -68,6 +70,7 @@ impl ScalarFunctionExpr {
             fun,
             name: name.to_owned(),
             args,
+            arg_fields: None,
             return_field,
             config_options,
         }
@@ -102,9 +105,31 @@ impl ScalarFunctionExpr {
             fun,
             name,
             args,
+            arg_fields: Some(arg_fields.into()),
             return_field,
             config_options,
         })
+    }
+
+    /// The argument fields bound before physical expression rewrites.
+    ///
+    /// Expressions built with [`Self::new`] resolve fields at evaluation time
+    /// unless the caller supplies them with [`Self::with_arg_fields`].
+    pub fn arg_fields(&self) -> Option<&[FieldRef]> {
+        self.arg_fields.as_deref()
+    }
+
+    /// Bind the fields observed by the function independently of the expressions
+    /// used to compute its arguments. Supply one field per argument, with the
+    /// same data type as the corresponding argument.
+    pub fn with_arg_fields(mut self, arg_fields: Vec<FieldRef>) -> Result<Self> {
+        if arg_fields.len() != self.args.len() {
+            return internal_err!(
+                "Scalar function argument field count does not match its arguments"
+            );
+        }
+        self.arg_fields = Some(arg_fields.into());
+        Ok(self)
     }
 
     /// Get the scalar function implementation
@@ -200,12 +225,14 @@ impl PartialEq for ScalarFunctionExpr {
             fun,
             name,
             args,
+            arg_fields,
             return_field,
             config_options,
         } = self;
         fun.eq(&o.fun)
             && name.eq(&o.name)
             && args.eq(&o.args)
+            && arg_fields.eq(&o.arg_fields)
             && return_field.eq(&o.return_field)
             && (Arc::ptr_eq(config_options, &o.config_options)
                 || sorted_config_entries(config_options)
@@ -219,12 +246,14 @@ impl Hash for ScalarFunctionExpr {
             fun,
             name,
             args,
+            arg_fields,
             return_field,
             config_options: _, // expensive to hash, and often equal
         } = self;
         fun.hash(state);
         name.hash(state);
         args.hash(state);
+        arg_fields.hash(state);
         return_field.hash(state);
     }
 }
@@ -251,11 +280,14 @@ impl PhysicalExpr for ScalarFunctionExpr {
             .map(|e| e.evaluate(batch))
             .collect::<Result<Vec<_>>>()?;
 
-        let arg_fields = self
-            .args
-            .iter()
-            .map(|e| e.return_field(batch.schema_ref()))
-            .collect::<Result<Vec<_>>>()?;
+        let arg_fields = match &self.arg_fields {
+            Some(fields) => fields.to_vec(),
+            None => self
+                .args
+                .iter()
+                .map(|e| e.return_field(batch.schema_ref()))
+                .collect::<Result<Vec<_>>>()?,
+        };
 
         let input_empty = args.is_empty();
         let input_all_scalar = args
@@ -303,13 +335,14 @@ impl PhysicalExpr for ScalarFunctionExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(ScalarFunctionExpr::new(
-            &self.name,
-            Arc::clone(&self.fun),
-            children,
-            Arc::clone(&self.return_field),
-            Arc::clone(&self.config_options),
-        )))
+        Ok(Arc::new(Self {
+            name: self.name.clone(),
+            fun: Arc::clone(&self.fun),
+            args: children,
+            arg_fields: self.arg_fields.clone(),
+            return_field: Arc::clone(&self.return_field),
+            config_options: Arc::clone(&self.config_options),
+        }))
     }
 
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {

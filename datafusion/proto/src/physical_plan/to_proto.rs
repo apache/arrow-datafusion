@@ -299,6 +299,10 @@ pub fn serialize_physical_expr_with_converter(
                         .return_field(&Schema::empty())?
                         .name()
                         .to_string(),
+                    arg_fields: expr
+                        .arg_fields()
+                        .map(|fields| (&Schema::new(fields.to_vec())).try_into())
+                        .transpose()?,
                 },
             )),
         })
