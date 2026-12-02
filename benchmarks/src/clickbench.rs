@@ -235,11 +235,12 @@ impl RunOpt {
         query_id: usize,
         ctx: &SessionContext,
     ) -> Result<Vec<QueryResult>> {
+        // Before the setup, so that a setup error reports `failed` in lockstep mode.
+        let mut sampler = self.common.sampler();
         println!("Q{query_id}: {sql}");
 
         let mut millis = vec![];
         let mut query_results = vec![];
-        let mut sampler = self.common.sampler();
         while let Some(i) = sampler.next_iteration() {
             let start = Instant::now();
             let results = ctx.sql(sql).await?.collect().await?;
