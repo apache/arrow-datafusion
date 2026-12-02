@@ -155,15 +155,19 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(0)]
-    #[case(8)]
-    fn test_reprobe_backoff_is_bounded(#[case] probe_rows_threshold: usize) {
+    #[case::zero_threshold(0, 8)]
+    #[case::exact_window(8, 8)]
+    #[case::oversized_batch(8, 32)]
+    fn test_reprobe_backoff_is_bounded(
+        #[case] probe_rows_threshold: usize,
+        #[case] batch_rows: usize,
+    ) {
         let mut probe =
             SkipAggregationProbe::new(probe_rows_threshold, 0.8, metrics::Count::new());
         for multiplier in [4, 8, 16, 16, 16] {
-            probe.update_state(8, 8);
+            probe.update_state(batch_rows, batch_rows);
             assert!(probe.should_skip());
-            skip_rows(&mut probe, 8 * multiplier - 1);
+            skip_rows(&mut probe, batch_rows * multiplier - 1);
             assert!(probe.should_skip());
             skip_rows(&mut probe, 0);
             assert!(probe.should_skip());
