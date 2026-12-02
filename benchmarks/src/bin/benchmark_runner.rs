@@ -44,6 +44,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
     if let Err(error) = run_cli().await {
         eprintln!("Error: {error}");

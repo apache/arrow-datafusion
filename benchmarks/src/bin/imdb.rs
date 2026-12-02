@@ -40,6 +40,7 @@ enum BenchmarkSubCommandOpt {
 
 #[tokio::main]
 pub async fn main() -> Result<()> {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
     match Cli::parse().command {
         ImdbOpt::Benchmark(BenchmarkSubCommandOpt::DataFusionBenchmark(opt)) => {
