@@ -168,6 +168,9 @@ struct OutputChannel {
     shared_coalescer: Option<SharedCoalescer>,
 }
 
+/// Avoid constructing many tiny Arrow slices when the indexed coalescer is cheaper.
+const MIN_ROWS_PER_CONTIGUOUS_SLICE: usize = 64;
+
 /// A batch routed to one output partition, either already materialized or as
 /// a selection over the original input batch.
 ///
@@ -709,11 +712,18 @@ impl RepartitionExecState {
                 .iter()
                 .map(|e| e.expr.data_type(input.schema().as_ref()))
                 .collect::<Result<Vec<_>>>()?;
-            Some(Arc::new(RangeRouter::try_new_with_data_types(
-                &sort_options,
-                range_partitioning.split_points(),
-                &data_types,
-            )?))
+            let use_contiguous_slices = coalesce_batches
+                && input
+                    .equivalence_properties()
+                    .ordering_satisfy(range_partitioning.ordering().clone())?;
+            Some((
+                Arc::new(RangeRouter::try_new_with_data_types(
+                    &sort_options,
+                    range_partitioning.split_points(),
+                    &data_types,
+                )?),
+                use_contiguous_slices,
+            ))
         } else {
             None
         };
@@ -1397,14 +1407,17 @@ impl BatchPartitioner {
     fn partition_iter_with_indices(
         &mut self,
         batch: RecordBatch,
+        use_contiguous_slices: bool,
     ) -> Result<Vec<(usize, PartitionedBatch)>> {
         match self.route_batch(batch)? {
             RoutedBatch::Batch { partition, batch } => {
                 Ok(vec![(partition, PartitionedBatch::Batch(batch))])
             }
-            RoutedBatch::Indices { batch, indices } => {
-                Ok(Self::partition_indices(batch, indices))
-            }
+            RoutedBatch::Indices { batch, indices } => Ok(Self::partition_indices(
+                batch,
+                indices,
+                use_contiguous_slices,
+            )),
         }
     }
 
@@ -1509,6 +1522,7 @@ impl BatchPartitioner {
     fn partition_indices(
         batch: RecordBatch,
         indices: &mut [Vec<u32>],
+        use_contiguous_slices: bool,
     ) -> Vec<(usize, PartitionedBatch)> {
         if let Some(partition) = indices
             .iter()
@@ -1516,6 +1530,30 @@ impl BatchPartitioner {
         {
             indices[partition].clear();
             return vec![(partition, PartitionedBatch::Batch(batch))];
+        }
+
+        if use_contiguous_slices
+            && batch.num_rows() / indices.len() >= MIN_ROWS_PER_CONTIGUOUS_SLICE
+            && indices.iter().all(|indices| {
+                indices
+                    .first()
+                    .zip(indices.last())
+                    .is_none_or(|(&first, &last)| {
+                        last.checked_sub(first)
+                            .is_some_and(|span| span as usize + 1 == indices.len())
+                    })
+            })
+        {
+            return indices
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(partition, indices)| {
+                    let start = *indices.first()? as usize;
+                    let len = indices.len();
+                    indices.clear();
+                    Some((partition, PartitionedBatch::Batch(batch.slice(start, len))))
+                })
+                .collect();
         }
 
         indices
@@ -2507,28 +2545,35 @@ impl RepartitionExec {
         mut stream: SendableRecordBatchStream,
         mut output_channels: HashMap<usize, OutputChannel>,
         partitioning: Partitioning,
-        range_router: Option<Arc<RangeRouter>>,
+        range_router: Option<(Arc<RangeRouter>, bool)>,
         metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
     ) -> Result<()> {
-        let mut partitioner = match (partitioning, range_router) {
-            (Partitioning::Range(range_partitioning), Some(router)) => {
+        let (mut partitioner, use_contiguous_slices) = match (partitioning, range_router)
+        {
+            (Partitioning::Range(range_partitioning), Some((router, use_slices))) => {
                 let ordering = range_partitioning.ordering().clone();
                 let num_partitions = range_partitioning.partition_count();
-                BatchPartitioner::new_range_partitioner_with_router(
-                    ordering,
-                    router,
-                    num_partitions,
-                    metrics.repartition_time.clone(),
+                (
+                    BatchPartitioner::new_range_partitioner_with_router(
+                        ordering,
+                        router,
+                        num_partitions,
+                        metrics.repartition_time.clone(),
+                    ),
+                    use_slices,
                 )
             }
-            (partitioning, _) => BatchPartitioner::try_new(
-                partitioning,
-                metrics.repartition_time.clone(),
-                input_partition,
-                num_input_partitions,
-            )?,
+            (partitioning, _) => (
+                BatchPartitioner::try_new(
+                    partitioning,
+                    metrics.repartition_time.clone(),
+                    input_partition,
+                    num_input_partitions,
+                )?,
+                false,
+            ),
         };
 
         // While there are still outputs to send to, keep pulling inputs
@@ -2551,7 +2596,9 @@ impl RepartitionExec {
                 continue;
             }
 
-            for (partition, batch) in partitioner.partition_iter_with_indices(batch)? {
+            for (partition, batch) in
+                partitioner.partition_iter_with_indices(batch, use_contiguous_slices)?
+            {
                 let timer = metrics.send_time[partition].timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
@@ -3111,7 +3158,7 @@ mod tests {
         let batch = create_batch();
 
         let (partition, PartitionedBatch::Indexed { indices, .. }) = partitioner
-            .partition_iter_with_indices(batch.clone())?
+            .partition_iter_with_indices(batch.clone(), false)?
             .remove(0)
         else {
             panic!("expected indexed batch")
@@ -3126,8 +3173,9 @@ mod tests {
         assert_eq!(indices.capacity(), capacity);
         partitioner.recycle_indices(0, indices);
 
-        let (partition, PartitionedBatch::Indexed { indices, .. }) =
-            partitioner.partition_iter_with_indices(batch)?.remove(0)
+        let (partition, PartitionedBatch::Indexed { indices, .. }) = partitioner
+            .partition_iter_with_indices(batch, false)?
+            .remove(0)
         else {
             panic!("expected indexed batch")
         };
@@ -3135,6 +3183,66 @@ mod tests {
         assert_eq!(indices, expected);
         assert_eq!(indices.as_ptr(), pointer);
         assert_eq!(indices.capacity(), capacity);
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_partitioner_uses_contiguous_slices_when_enabled() -> Result<()> {
+        let schema = test_schema(false);
+        let Partitioning::Range(range) =
+            u32_range_partitioning(&schema, SortOptions::default(), vec![10, 20])?
+        else {
+            unreachable!()
+        };
+        let make_batch = |values| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(UInt32Array::from(values))],
+            )
+        };
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &range,
+            &schema,
+            metrics::Time::default(),
+        )?;
+
+        let sorted_values = [5, 15, 25]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, 64))
+            .collect::<Vec<_>>();
+        let output = partitioner
+            .partition_iter_with_indices(make_batch(sorted_values.clone())?, true)?;
+        assert_eq!(output.len(), 3);
+        for (_, batch) in output {
+            assert!(matches!(batch, PartitionedBatch::Batch(_)));
+        }
+
+        let mut unsorted_values = sorted_values.clone();
+        unsorted_values.swap(0, 191);
+        let output = partitioner
+            .partition_iter_with_indices(make_batch(unsorted_values)?, true)?;
+        assert_eq!(output.len(), 3);
+        for (_, batch) in output {
+            assert!(matches!(batch, PartitionedBatch::Indexed { .. }));
+        }
+
+        let small_sorted_values = [5, 15, 25]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, 63))
+            .collect::<Vec<_>>();
+        let output = partitioner
+            .partition_iter_with_indices(make_batch(small_sorted_values)?, true)?;
+        for (_, batch) in output {
+            assert!(matches!(batch, PartitionedBatch::Indexed { .. }));
+        }
+
+        let output =
+            partitioner.partition_iter_with_indices(make_batch(sorted_values)?, false)?;
+        assert_eq!(output.len(), 3);
+        for (_, batch) in output {
+            assert!(matches!(batch, PartitionedBatch::Indexed { .. }));
+        }
 
         Ok(())
     }
