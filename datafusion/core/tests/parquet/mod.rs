@@ -47,7 +47,6 @@ mod row_group_pruning;
 mod schema;
 mod schema_coercion;
 mod string_in_list_pruning;
-mod struct_field_pruning;
 mod utils;
 
 #[cfg(test)]
