@@ -35,6 +35,7 @@ const QUERY: &str =
 // must update both the fixture and its asserted eligibility evidence.
 const MIN_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST: usize = 4;
 const MIN_AGGREGATE_VALUE_BYTES_FOR_TEST: usize = 8 * 1024 * 1024;
+const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST: usize = 10_000;
 
 fn write_dictionary_file(path: &Path) -> Result<()> {
     let schema = Arc::new(parse_message_type(
@@ -153,6 +154,12 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
                 mask.is_only(Encoding::PLAIN_DICTIONARY)
                     || mask.is_only(Encoding::RLE_DICTIONARY)
             }));
+            assert_eq!(
+                column
+                    .statistics()
+                    .and_then(|statistics| statistics.distinct_count_opt()),
+                Some(1)
+            );
             let decoded_value_bytes = value.len() * (ROWS_PER_ROW_GROUP - 1);
             assert_eq!(
                 column.unencoded_byte_array_data_bytes(),
@@ -189,6 +196,11 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         FILE_COUNT * (VALUE.len() + OTHER_VALUE.len()) * (ROWS_PER_ROW_GROUP - 1)
             >= MIN_AGGREGATE_VALUE_BYTES_FOR_TEST,
         "test input must satisfy the aggregate workload threshold"
+    );
+    assert!(
+        FILE_COUNT * ROWS_PER_ROW_GROUP * 2
+            >= FILE_COUNT * 2 * MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST,
+        "test input must satisfy the aggregate rows-per-distinct-value threshold"
     );
 
     let mut baseline_config = SessionConfig::new();

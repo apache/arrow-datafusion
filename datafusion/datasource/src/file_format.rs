@@ -186,9 +186,8 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
     /// statistics used by scan-aware optimizers.
     ///
     /// The default implementation delegates to
-    /// [`Self::infer_stats_and_ordering`] and returns unknown physical
-    /// statistics. File formats that can provide physical statistics should
-    /// override this method.
+    /// [`Self::infer_stats_and_ordering`]. File formats that can provide
+    /// physical statistics should override this method.
     async fn infer_stats_and_ordering_with_physical_statistics(
         &self,
         state: &dyn Session,
@@ -196,14 +195,8 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<FileMeta> {
-        let column_count = table_schema.fields().len();
-        let file_meta = self
-            .infer_stats_and_ordering(state, store, table_schema, object)
-            .await?;
-        Ok(file_meta.with_physical_statistics(PhysicalFileStatistics {
-            num_rows: None,
-            column_statistics: vec![Default::default(); column_count],
-        }))
+        self.infer_stats_and_ordering(state, store, table_schema, object)
+            .await
     }
 
     /// Take a list of files and convert it to the appropriate executor

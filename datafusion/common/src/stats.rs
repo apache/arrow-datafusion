@@ -401,11 +401,12 @@ pub struct PhysicalFileStatistics {
 #[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhysicalColumnStatistics {
-    /// Whether every data page containing this column is dictionary encoded.
+    /// Conservative upper bound on the number of distinct dictionary values
+    /// across the file.
     ///
-    /// `false` also covers formats or writers that do not provide enough
-    /// metadata to prove this property.
-    pub all_dictionary_encoded: bool,
+    /// `None` means at least one data page is not dictionary encoded, or the
+    /// format does not provide enough metadata to prove an upper bound.
+    pub dictionary_distinct_count_upper_bound: Option<usize>,
     /// Native value type used by dictionary pages for this column.
     ///
     /// `None` means the type cannot be preserved by the dictionary reader.

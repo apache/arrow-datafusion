@@ -53,13 +53,11 @@ const MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE: usize = 8;
 // Avoid changing representation when too little string data reaches the
 // aggregate for cheaper key hashing to repay the scan and output conversions.
 const MIN_AGGREGATE_VALUE_BYTES: usize = 8 * 1024 * 1024;
-// A predicate on another column makes the aggregate row estimate inexact.
-// Require substantially more estimated post-filter work for this less certain
-// path than for an aggregate with an exact input size.
-const MIN_SOURCE_FILTERED_AGGREGATE_VALUE_BYTES: usize = 64 * 1024 * 1024;
-// Footer rows are only a reliable scale proxy when the post-filter estimate
-// says nearly all rows still reach the aggregate. Q1 is estimated at 96.4%.
-const MIN_SOURCE_FILTERED_INPUT_PERCENT: usize = 90;
+// The canonical dictionary aggregation benchmark wins at 10M rows / 1K
+// distinct values for strings at least 16 bytes wide, but loses by 10K
+// distinct values. Keep the NDV signal independent from the byte/work gate so
+// this conservative boundary can be calibrated by end-to-end benchmarks.
+const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize = 10_000;
 // A filter-only rewrite only saves the difference between a 16-byte Utf8View
 // slot and a 4-byte dictionary key. Require enough rows for those savings to
 // matter before paying for a different scan representation.
@@ -68,16 +66,13 @@ const MIN_FILTER_SAVED_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 enum DictionaryUse {
     Aggregate,
-    SourceFilteredAggregate,
     Filter,
 }
 
 impl DictionaryUse {
     fn min_value_bytes_per_parquet_byte(self) -> usize {
         match self {
-            Self::Aggregate | Self::SourceFilteredAggregate => {
-                MIN_VALUE_BYTES_PER_PARQUET_BYTE
-            }
+            Self::Aggregate => MIN_VALUE_BYTES_PER_PARQUET_BYTE,
             Self::Filter => MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
         }
     }
@@ -85,16 +80,13 @@ impl DictionaryUse {
     fn min_work_bytes(self) -> usize {
         match self {
             Self::Aggregate => MIN_AGGREGATE_VALUE_BYTES,
-            Self::SourceFilteredAggregate => MIN_SOURCE_FILTERED_AGGREGATE_VALUE_BYTES,
             Self::Filter => MIN_FILTER_SAVED_BYTES,
         }
     }
 
     fn work_bytes_per_row(self, value_bytes_per_row: usize) -> usize {
         match self {
-            Self::Aggregate | Self::SourceFilteredAggregate => {
-                value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES)
-            }
+            Self::Aggregate => value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES),
             Self::Filter => UTF8_VIEW_SLOT_BYTES - size_of::<i32>(),
         }
     }
@@ -123,8 +115,6 @@ struct GroupColumn {
     scan_path: Vec<usize>,
     /// Whether the scan-to-aggregate path contains a `FilterExec`.
     has_filter_exec: bool,
-    /// Whether this path contains only a scan, projections, and filters.
-    simple_filter_path: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,8 +124,6 @@ struct ScanTarget {
     scan_path: Vec<usize>,
     /// Whether the traced path contains a `FilterExec`.
     has_filter_exec: bool,
-    /// Whether this path contains only a scan, projections, and filters.
-    simple_filter_path: bool,
 }
 
 impl ScanTarget {
@@ -366,7 +354,7 @@ impl DictionaryPreservation {
         // aggregate. Cost the representation change where it is consumed.
         let statistics =
             context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?;
-        if statistics.num_rows == Precision::Absent {
+        if !matches!(statistics.num_rows, Precision::Exact(_)) {
             return Ok(None);
         }
 
@@ -390,29 +378,41 @@ impl DictionaryPreservation {
                         !references_candidate
                     });
                 let has_source_filter = config.file_source.filter().is_some();
-                let (input_rows, dictionary_use) = match statistics.num_rows {
+                let input_rows = match statistics.num_rows {
                     Precision::Exact(rows)
                         if !has_source_filter || column.has_filter_exec =>
                     {
-                        (Some(rows), DictionaryUse::Aggregate)
-                    }
-                    Precision::Inexact(rows)
-                        if column.has_filter_exec && column.simple_filter_path =>
-                    {
-                        (Some(rows), DictionaryUse::SourceFilteredAggregate)
+                        rows
                     }
                     Precision::Exact(_) | Precision::Inexact(_) | Precision::Absent => {
                         return false;
                     }
                 };
+                let distinct_count = Self::dictionary_distinct_count_upper_bound(
+                    config,
+                    column.table_index,
+                );
+                let may_have_null = statistics
+                    .column_statistics
+                    .get(column.aggregate_input_index)
+                    .is_none_or(|column| {
+                        !matches!(column.null_count, Precision::Exact(0))
+                    });
                 config.limit.is_none()
                     && config.file_source.exact_filter().is_none()
                     && source_filter_supported
+                    && distinct_count.is_some_and(|distinct_count| {
+                        Self::has_sufficient_aggregation_heaviness(
+                            input_rows,
+                            distinct_count,
+                            may_have_null,
+                        )
+                    })
                     && Self::is_profitable(
                         config,
                         column.table_index,
-                        input_rows,
-                        dictionary_use,
+                        Some(input_rows),
+                        DictionaryUse::Aggregate,
                     )
             })
             .collect();
@@ -515,7 +515,6 @@ impl DictionaryPreservation {
                     table_index: target.table_index,
                     scan_path: target.scan_path,
                     has_filter_exec: target.has_filter_exec,
-                    simple_filter_path: target.simple_filter_path,
                 });
             }
         }
@@ -565,7 +564,6 @@ impl DictionaryPreservation {
                 table_index,
                 scan_path: vec![],
                 has_filter_exec: false,
-                simple_filter_path: true,
             }));
         }
 
@@ -680,10 +678,7 @@ impl DictionaryPreservation {
                 return Ok(None);
             }
             let target = Self::trace_group_column(input, column_index.index)?;
-            return Ok(target.map(|mut target| {
-                target.simple_filter_path = false;
-                target.prepend_child(child_index)
-            }));
+            return Ok(target.map(|target| target.prepend_child(child_index)));
         }
 
         // Repartitions and every other unrecognized node are rejected until
@@ -945,41 +940,81 @@ impl DictionaryPreservation {
             })
     }
 
+    fn unique_physical_file_statistics(
+        config: &FileScanConfig,
+    ) -> Option<Vec<PhysicalFileStatistics>> {
+        if config.expr_adapter_factory.is_some() || !Self::ranges_cover_full_files(config)
+        {
+            return None;
+        }
+        let mut files_by_path = HashMap::new();
+        for file in config.file_groups.iter().flat_map(|group| group.iter()) {
+            if file.arrow_schema.is_some() || file.extensions.len() != 1 {
+                return None;
+            }
+            let physical = file.extension::<PhysicalFileStatistics>()?.clone();
+            match files_by_path.entry(file.object_meta.location.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(physical);
+                }
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if entry.get() != &physical =>
+                {
+                    return None;
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+            }
+        }
+        (!files_by_path.is_empty()).then(|| files_by_path.into_values().collect())
+    }
+
+    fn dictionary_distinct_count_upper_bound(
+        config: &FileScanConfig,
+        table_index: usize,
+    ) -> Option<usize> {
+        Self::unique_physical_file_statistics(config)?
+            .iter()
+            .try_fold(0usize, |total, physical| {
+                total.checked_add(
+                    physical
+                        .column_statistics
+                        .get(table_index)?
+                        .dictionary_distinct_count_upper_bound?,
+                )
+            })
+    }
+
+    fn has_sufficient_aggregation_heaviness(
+        rows: usize,
+        distinct_count: usize,
+        may_have_null: bool,
+    ) -> bool {
+        if rows == 0 {
+            return false;
+        }
+        // Distinct-count statistics exclude nulls. Account for a possible null
+        // group unless statistics prove there are none.
+        let groups = distinct_count
+            .saturating_add(usize::from(may_have_null))
+            .min(rows);
+        groups > 0
+            && groups
+                .checked_mul(MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE)
+                .is_some_and(|minimum_rows| rows >= minimum_rows)
+    }
+
     fn is_profitable(
         config: &FileScanConfig,
         table_index: usize,
         input_rows: Option<usize>,
         dictionary_use: DictionaryUse,
     ) -> bool {
-        // Custom expression adapters can change values relative to the file
-        // statistics used by this cost gate.
-        if config.expr_adapter_factory.is_some() || !Self::ranges_cover_full_files(config)
-        {
+        let Some(physical_files) = Self::unique_physical_file_statistics(config) else {
             return false;
-        }
-        let mut files_by_path = HashMap::new();
-        for file in config.file_groups.iter().flat_map(|group| group.iter()) {
-            if file.arrow_schema.is_some() || file.extensions.len() != 1 {
-                return false;
-            }
-            let Some(physical) = file.extension::<PhysicalFileStatistics>() else {
-                return false;
-            };
-            match files_by_path.entry(file.object_meta.location.clone()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(physical.clone());
-                }
-                std::collections::hash_map::Entry::Occupied(entry)
-                    if entry.get() != physical =>
-                {
-                    return false;
-                }
-                std::collections::hash_map::Entry::Occupied(_) => {}
-            }
-        }
+        };
 
         let footer_rows = || {
-            files_by_path.values().try_fold(0usize, |total, physical| {
+            physical_files.iter().try_fold(0usize, |total, physical| {
                 total.checked_add(physical.num_rows?)
             })
         };
@@ -988,24 +1023,6 @@ impl DictionaryPreservation {
                 let Some(input_rows) = input_rows else {
                     return false;
                 };
-                input_rows
-            }
-            DictionaryUse::SourceFilteredAggregate => {
-                let (Some(input_rows), Some(footer_rows)) = (input_rows, footer_rows())
-                else {
-                    return false;
-                };
-                let Some(estimated_percent) = input_rows.checked_mul(100) else {
-                    return false;
-                };
-                let Some(minimum_percent) =
-                    footer_rows.checked_mul(MIN_SOURCE_FILTERED_INPUT_PERCENT)
-                else {
-                    return false;
-                };
-                if input_rows > footer_rows || estimated_percent < minimum_percent {
-                    return false;
-                }
                 input_rows
             }
             DictionaryUse::Filter => {
@@ -1023,12 +1040,12 @@ impl DictionaryPreservation {
 
         let mut saw_file = false;
         let mut min_value_bytes_per_row = usize::MAX;
-        for physical in files_by_path.values() {
+        for physical in &physical_files {
             saw_file = true;
             let Some(column) = physical.column_statistics.get(table_index) else {
                 return false;
             };
-            if !column.all_dictionary_encoded {
+            if column.dictionary_distinct_count_upper_bound.is_none() {
                 return false;
             }
             let Some(value_bytes_per_row) = column.min_row_group_value_bytes_per_row
@@ -1167,7 +1184,7 @@ mod tests {
     fn aggregate_plan(
         value_bytes: &[usize],
         parquet_uncompressed_bytes: &[Option<usize>],
-        all_dictionary_encoded: bool,
+        dictionary_distinct_count_upper_bound: Option<usize>,
         include_physical_statistics: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         assert_eq!(value_bytes.len(), parquet_uncompressed_bytes.len());
@@ -1186,7 +1203,7 @@ mod tests {
                 .zip(parquet_uncompressed_bytes)
                 .map(
                     |(bytes, parquet_uncompressed_bytes)| PhysicalColumnStatistics {
-                        all_dictionary_encoded,
+                        dictionary_distinct_count_upper_bound,
                         native_dictionary_value_type: Some(DataType::Utf8),
                         min_row_group_value_bytes_per_row: Some(*bytes / 10_000_000),
                         min_row_group_value_bytes_per_encoded_byte:
@@ -1286,13 +1303,31 @@ mod tests {
         value_bytes_per_row: usize,
         value_bytes_per_parquet_byte: usize,
     ) -> PhysicalFileStatistics {
+        candidate_physical_statistics_with_distinct_count(
+            column_count,
+            candidate_index,
+            native_value_type,
+            value_bytes_per_row,
+            value_bytes_per_parquet_byte,
+            Some(100),
+        )
+    }
+
+    fn candidate_physical_statistics_with_distinct_count(
+        column_count: usize,
+        candidate_index: usize,
+        native_value_type: DataType,
+        value_bytes_per_row: usize,
+        value_bytes_per_parquet_byte: usize,
+        dictionary_distinct_count_upper_bound: Option<usize>,
+    ) -> PhysicalFileStatistics {
         PhysicalFileStatistics {
             num_rows: Some(10_000_000),
             column_statistics: (0..column_count)
                 .map(|index| {
                     if index == candidate_index {
                         PhysicalColumnStatistics {
-                            all_dictionary_encoded: true,
+                            dictionary_distinct_count_upper_bound,
                             native_dictionary_value_type: Some(native_value_type.clone()),
                             min_row_group_value_bytes_per_row: Some(value_bytes_per_row),
                             min_row_group_value_bytes_per_encoded_byte: Some(
@@ -1322,6 +1357,27 @@ mod tests {
             value_bytes_per_row,
             value_bytes_per_parquet_byte,
         ))
+    }
+
+    fn candidate_file_with_distinct_count(
+        path: &str,
+        column_count: usize,
+        candidate_index: usize,
+        native_value_type: DataType,
+        value_bytes_per_row: usize,
+        value_bytes_per_parquet_byte: usize,
+        dictionary_distinct_count_upper_bound: Option<usize>,
+    ) -> PartitionedFile {
+        PartitionedFile::new(path, 1024).with_extension(
+            candidate_physical_statistics_with_distinct_count(
+                column_count,
+                candidate_index,
+                native_value_type,
+                value_bytes_per_row,
+                value_bytes_per_parquet_byte,
+                dictionary_distinct_count_upper_bound,
+            ),
+        )
     }
 
     fn scan_plan(
@@ -1485,7 +1541,7 @@ mod tests {
                 .map(|(index, _)| {
                     if index == 1 {
                         PhysicalColumnStatistics {
-                            all_dictionary_encoded: true,
+                            dictionary_distinct_count_upper_bound: Some(100),
                             native_dictionary_value_type: Some(DataType::Utf8),
                             min_row_group_value_bytes_per_row: Some(24),
                             min_row_group_value_bytes_per_encoded_byte: Some(6),
@@ -1674,7 +1730,7 @@ mod tests {
 
     #[test]
     fn rewrites_profitable_group_key_and_preserves_output_schema() -> Result<()> {
-        let plan = aggregate_plan(&[240_000_000], &[Some(12_000_000)], true, true)?;
+        let plan = aggregate_plan(&[240_000_000], &[Some(12_000_000)], Some(100), true)?;
         let original_schema = plan.schema();
         let optimized = optimize(plan)?;
 
@@ -1697,7 +1753,7 @@ mod tests {
         let plan = aggregate_plan(
             &[240_000_000, 80_000_000],
             &[Some(12_000_000), Some(40_000_000)],
-            true,
+            Some(100),
             true,
         )?;
         let original_schema = plan.schema();
@@ -1718,7 +1774,7 @@ mod tests {
         let plan = aggregate_plan(
             &[10_000_000, 10_000_000],
             &[Some(2_000_000), Some(2_000_000)],
-            true,
+            Some(100),
             true,
         )?;
         let optimized = optimize(plan)?;
@@ -1786,17 +1842,21 @@ mod tests {
     fn skips_when_cost_or_storage_evidence_is_incomplete() -> Result<()> {
         let cases = [
             // The dictionary representation does not avoid enough value bytes.
-            (240_000_000, Some(80_000_000), true, true),
+            (240_000_000, Some(80_000_000), Some(100), true),
             // The writer did not report decoded byte-array sizes.
-            (240_000_000, None, true, true),
+            (240_000_000, None, Some(100), true),
             // At least one data page is not dictionary encoded.
-            (240_000_000, Some(12_000_000), false, true),
+            (240_000_000, Some(12_000_000), None, true),
             // The file format supplied no physical encoding metadata.
-            (240_000_000, Some(12_000_000), true, false),
+            (240_000_000, Some(12_000_000), Some(100), false),
         ];
-        for (bytes, parquet_bytes, encoded, include_physical) in cases {
-            let plan =
-                aggregate_plan(&[bytes], &[parquet_bytes], encoded, include_physical)?;
+        for (bytes, parquet_bytes, distinct_count, include_physical) in cases {
+            let plan = aggregate_plan(
+                &[bytes],
+                &[parquet_bytes],
+                distinct_count,
+                include_physical,
+            )?;
             let optimized = optimize(Arc::clone(&plan))?;
             assert!(
                 Arc::ptr_eq(&optimized, &plan),
@@ -1808,7 +1868,7 @@ mod tests {
 
     #[test]
     fn disabled_rule_returns_plan_unchanged() -> Result<()> {
-        let plan = aggregate_plan(&[240_000_000], &[Some(12_000_000)], true, true)?;
+        let plan = aggregate_plan(&[240_000_000], &[Some(12_000_000)], Some(100), true)?;
         let config = ConfigOptions::new();
         let optimized =
             DictionaryPreservation::new().optimize(Arc::clone(&plan), &config)?;
@@ -1873,51 +1933,6 @@ mod tests {
     }
 
     #[test]
-    fn source_filtered_aggregate_cost_gate_boundaries() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "group_key",
-            DataType::Utf8View,
-            false,
-        )]));
-        let rows_at_threshold =
-            MIN_SOURCE_FILTERED_AGGREGATE_VALUE_BYTES.div_ceil(UTF8_VIEW_SLOT_BYTES);
-        for (footer_rows, input_rows, expected) in [
-            (rows_at_threshold, Some(rows_at_threshold - 1), false),
-            (rows_at_threshold, Some(rows_at_threshold), true),
-            (rows_at_threshold, None, false),
-            (10_000_000, Some(8_999_999), false),
-            (10_000_000, Some(9_000_000), true),
-            (10_000_000, Some(10_000_001), false),
-        ] {
-            let physical_statistics = PhysicalFileStatistics {
-                num_rows: Some(footer_rows),
-                column_statistics: vec![PhysicalColumnStatistics {
-                    all_dictionary_encoded: true,
-                    native_dictionary_value_type: Some(DataType::Utf8),
-                    min_row_group_value_bytes_per_row: Some(16),
-                    min_row_group_value_bytes_per_encoded_byte: Some(
-                        MIN_VALUE_BYTES_PER_PARQUET_BYTE,
-                    ),
-                }],
-            };
-            let file = PartitionedFile::new("data.parquet", 1024)
-                .with_extension(physical_statistics);
-            let scan = scan_plan(Arc::clone(&schema), vec![file], None, None, None)?;
-            let config = find_scan(&scan).expect("test scan should use FileScanConfig");
-            assert_eq!(
-                DictionaryPreservation::is_profitable(
-                    config,
-                    0,
-                    input_rows,
-                    DictionaryUse::SourceFilteredAggregate,
-                ),
-                expected
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn filter_workload_cost_gate_boundaries() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "filter_key",
@@ -1934,7 +1949,7 @@ mod tests {
             let physical_statistics = PhysicalFileStatistics {
                 num_rows: rows,
                 column_statistics: vec![PhysicalColumnStatistics {
-                    all_dictionary_encoded: true,
+                    dictionary_distinct_count_upper_bound: Some(100),
                     native_dictionary_value_type: Some(DataType::Utf8),
                     min_row_group_value_bytes_per_row: Some(16),
                     min_row_group_value_bytes_per_encoded_byte: Some(
@@ -1978,6 +1993,78 @@ mod tests {
 
         let optimized = optimize(Arc::clone(&plan))?;
         assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn aggregation_heaviness_requires_nonzero_bounded_ndv() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group_key",
+            DataType::Utf8View,
+            false,
+        )]));
+        for (distinct_count, expected_rewrite) in [
+            (Some(1_000), true),
+            (Some(1_001), false),
+            (Some(0), false),
+            (None, false),
+        ] {
+            let file = candidate_file_with_distinct_count(
+                "data.parquet",
+                1,
+                0,
+                DataType::Utf8,
+                24,
+                6,
+                distinct_count,
+            );
+            let scan = scan_plan(Arc::clone(&schema), vec![file], None, None, None)?;
+            let plan = single_group_aggregate(scan, 0)?;
+            let optimized = optimize(Arc::clone(&plan))?;
+            assert_eq!(
+                !Arc::ptr_eq(&optimized, &plan),
+                expected_rewrite,
+                "unexpected rewrite for physical NDV bound {distinct_count:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregation_heaviness_sums_ndv_across_files() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group_key",
+            DataType::Utf8View,
+            false,
+        )]));
+        for (second_file_distinct_count, expected_rewrite) in [(500, true), (501, false)]
+        {
+            let files = [
+                ("first.parquet", 500),
+                ("second.parquet", second_file_distinct_count),
+            ]
+            .into_iter()
+            .map(|(path, distinct_count)| {
+                candidate_file_with_distinct_count(
+                    path,
+                    1,
+                    0,
+                    DataType::Utf8,
+                    24,
+                    6,
+                    Some(distinct_count),
+                )
+            })
+            .collect();
+            let scan = scan_plan(Arc::clone(&schema), files, None, None, None)?;
+            let plan = single_group_aggregate(scan, 0)?;
+            let optimized = optimize(Arc::clone(&plan))?;
+            assert_eq!(
+                !Arc::ptr_eq(&optimized, &plan),
+                expected_rewrite,
+                "dictionary NDV bounds must be summed across files"
+            );
+        }
         Ok(())
     }
 
@@ -2196,12 +2283,10 @@ mod tests {
     }
 
     #[test]
-    fn source_filtered_aggregate_requires_near_passthrough_estimate() -> Result<()> {
-        for (upper_bound, pushdown_filters, expected_rewrite) in [
-            (94_i64, false, true),
-            (19_i64, false, false),
-            (94_i64, true, false),
-        ] {
+    fn skips_source_filtered_aggregate_with_inexact_rows() -> Result<()> {
+        for (upper_bound, pushdown_filters) in
+            [(94_i64, false), (19_i64, false), (94_i64, true)]
+        {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("filter_key", DataType::Int64, false),
                 Field::new("group_key", DataType::Utf8View, false),
@@ -2250,7 +2335,7 @@ mod tests {
 
             let plan = single_group_aggregate(filter, 1)?;
             let optimized = optimize(Arc::clone(&plan))?;
-            assert_eq!(!Arc::ptr_eq(&optimized, &plan), expected_rewrite);
+            assert!(Arc::ptr_eq(&optimized, &plan));
         }
         Ok(())
     }
@@ -2354,7 +2439,7 @@ mod tests {
         let source = ParquetSource::new(Arc::clone(&table_schema))
             .with_predicate(source_predicate);
         let candidate = || PhysicalColumnStatistics {
-            all_dictionary_encoded: true,
+            dictionary_distinct_count_upper_bound: Some(100),
             native_dictionary_value_type: Some(DataType::Utf8),
             min_row_group_value_bytes_per_row: Some(12),
             min_row_group_value_bytes_per_encoded_byte: Some(

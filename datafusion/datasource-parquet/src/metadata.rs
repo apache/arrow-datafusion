@@ -48,11 +48,64 @@ use std::sync::Arc;
 /// would be too unreliable otherwise.
 const PARTIAL_NDV_THRESHOLD: f64 = 0.75;
 
+/// Return a conservative, row-group-summed NDV upper bound for top-level
+/// columns whose nonempty row groups prove that every data page is dictionary
+/// encoded. Missing NDV uses the non-null row count when available and the row
+/// count otherwise, matching schema-promotion behavior.
+fn strict_dictionary_ndv_upper_bounds(
+    metadata: &ParquetMetaData,
+    schema_descr: &SchemaDescriptor,
+) -> HashMap<String, usize> {
+    (0..schema_descr.num_columns())
+        .filter_map(|col_idx| {
+            let column = schema_descr.column(col_idx);
+            let parts = column.path().parts();
+            if parts.len() != 1 {
+                return None;
+            }
+            let upper_bound = metadata.row_groups().iter().try_fold(
+                0usize,
+                |upper_bound, row_group| {
+                    let row_count = usize::try_from(row_group.num_rows()).ok()?;
+                    let column = row_group.column(col_idx);
+                    let all_dictionary_pages = column.dictionary_page_offset().is_some()
+                        && column.page_encoding_stats_mask().is_some_and(|mask| {
+                            mask.is_only(Encoding::RLE_DICTIONARY)
+                                || mask.is_only(Encoding::PLAIN_DICTIONARY)
+                        });
+                    if row_count > 0 && !all_dictionary_pages {
+                        return None;
+                    }
+                    let estimate = column
+                        .statistics()
+                        .and_then(|stats| {
+                            stats
+                                .distinct_count_opt()
+                                .and_then(|count| usize::try_from(count).ok())
+                                .or_else(|| {
+                                    stats
+                                        .null_count_opt()
+                                        .and_then(|nulls| usize::try_from(nulls).ok())
+                                        .and_then(|nulls| row_count.checked_sub(nulls))
+                                })
+                        })
+                        .unwrap_or(row_count);
+                    upper_bound.checked_add(estimate)
+                },
+            )?;
+            Some((parts[0].clone(), upper_bound))
+        })
+        .collect()
+}
+
 fn dictionary_promotion_candidates(
     metadata: &ParquetMetaData,
     schema_descr: &SchemaDescriptor,
     max_distinct_values: Option<usize>,
 ) -> HashSet<String> {
+    let strict_upper_bounds = max_distinct_values
+        .is_some()
+        .then(|| strict_dictionary_ndv_upper_bounds(metadata, schema_descr));
     (0..schema_descr.num_columns())
         .filter_map(|col_idx| {
             let column = schema_descr.column(col_idx);
@@ -66,42 +119,10 @@ fn dictionary_promotion_candidates(
                 None => row_groups
                     .iter()
                     .any(|rg| rg.column(col_idx).dictionary_page_offset().is_some()),
-                Some(max) => row_groups
-                    .iter()
-                    .try_fold(0_u128, |upper_bound, row_group| {
-                        let row_count = u64::try_from(row_group.num_rows()).ok()?;
-                        let column = row_group.column(col_idx);
-                        // A chunk whose dictionary outgrew the writer's page limit
-                        // continues in PLAIN pages, and reads slower as a dictionary
-                        // than as plain values.
-                        let all_dictionary_pages = column
-                            .dictionary_page_offset()
-                            .is_some()
-                            && column.page_encoding_stats_mask().is_some_and(|mask| {
-                                mask.is_only(parquet::basic::Encoding::RLE_DICTIONARY)
-                                    || mask.is_only(
-                                        parquet::basic::Encoding::PLAIN_DICTIONARY,
-                                    )
-                            });
-                        if row_count > 0 && !all_dictionary_pages {
-                            return None;
-                        }
-                        // Non-null row counts bound missing NDVs when available,
-                        // and summing deliberately counts values repeated across
-                        // row groups more than once.
-                        let estimate = column
-                            .statistics()
-                            .and_then(|stats| {
-                                stats.distinct_count_opt().or_else(|| {
-                                    stats
-                                        .null_count_opt()
-                                        .and_then(|nulls| row_count.checked_sub(nulls))
-                                })
-                            })
-                            .unwrap_or(row_count);
-                        Some(upper_bound.saturating_add(estimate as u128))
-                    })
-                    .is_some_and(|upper_bound| upper_bound <= max as u128),
+                Some(max) => strict_upper_bounds
+                    .as_ref()
+                    .and_then(|bounds| bounds.get(parts[0].as_str()))
+                    .is_some_and(|upper_bound| *upper_bound <= max),
             };
             eligible.then(|| parts[0].clone())
         })
@@ -110,10 +131,10 @@ fn dictionary_promotion_candidates(
 
 /// Extract physical column statistics used by scan-aware optimizations.
 ///
-/// The dictionary flag is deliberately fail-closed: it is true only when every
-/// row group has a dictionary page and page-level encoding statistics prove
-/// that every data page uses a dictionary encoding. Older writers commonly omit
-/// one or both fields and therefore remain false.
+/// Dictionary statistics are deliberately fail-closed. The NDV bound is
+/// present only when every nonempty row group has a dictionary page and
+/// page-level encoding statistics prove that every data page uses a dictionary
+/// encoding. Older writers commonly omit one or both fields.
 pub(crate) fn physical_file_statistics(
     metadata: &ParquetMetaData,
     logical_file_schema: &Schema,
@@ -131,6 +152,8 @@ pub(crate) fn physical_file_statistics(
             (parts.len() == 1).then_some((parts[0].as_str(), index))
         })
         .collect();
+    let strict_ndv_upper_bounds =
+        strict_dictionary_ndv_upper_bounds(metadata, schema_descr);
 
     let column_statistics = logical_file_schema
         .fields()
@@ -162,7 +185,6 @@ pub(crate) fn physical_file_statistics(
                 .cloned();
 
             let mut saw_nonempty_row_group = false;
-            let mut all_dictionary_encoded = true;
             let mut min_value_bytes_per_row = Some(usize::MAX);
             let mut min_value_bytes_per_encoded_byte = Some(usize::MAX);
             for row_group in metadata.row_groups() {
@@ -178,11 +200,6 @@ pub(crate) fn physical_file_statistics(
                 let Some(column) = row_group.columns().get(column_index) else {
                     return PhysicalColumnStatistics::default();
                 };
-                all_dictionary_encoded &= column.dictionary_page_offset().is_some()
-                    && column.page_encoding_stats_mask().is_some_and(|mask| {
-                        mask.is_only(Encoding::PLAIN_DICTIONARY)
-                            || mask.is_only(Encoding::RLE_DICTIONARY)
-                    });
                 let value_bytes = column
                     .unencoded_byte_array_data_bytes()
                     .and_then(|bytes| usize::try_from(bytes).ok());
@@ -200,7 +217,9 @@ pub(crate) fn physical_file_statistics(
             }
 
             PhysicalColumnStatistics {
-                all_dictionary_encoded: saw_nonempty_row_group && all_dictionary_encoded,
+                dictionary_distinct_count_upper_bound: saw_nonempty_row_group
+                    .then(|| strict_ndv_upper_bounds.get(field.name()).copied())
+                    .flatten(),
                 native_dictionary_value_type,
                 min_row_group_value_bytes_per_row: saw_nonempty_row_group
                     .then_some(min_value_bytes_per_row)
@@ -1502,6 +1521,7 @@ mod tests {
     mod physical_statistics_tests {
         use super::*;
         use parquet::basic::{EncodingMask, LogicalType, Type as PhysicalType};
+        use parquet::data_type::ByteArray;
         use parquet::file::metadata::{
             ColumnChunkMetaData, FileMetaData, RowGroupMetaData,
         };
@@ -1573,6 +1593,37 @@ mod tests {
                 .unwrap()
         }
 
+        fn dictionary_row_group_with_ndv(
+            schema: &Arc<SchemaDescriptor>,
+            row_count: i64,
+            distinct_count: u64,
+        ) -> RowGroupMetaData {
+            let statistics = ParquetStatistics::byte_array(
+                Some(ByteArray::from("a")),
+                Some(ByteArray::from("z")),
+                Some(distinct_count),
+                Some(0),
+                false,
+            );
+            let column = ColumnChunkMetaData::builder(schema.column(0))
+                .set_num_values(row_count)
+                .set_total_uncompressed_size(20)
+                .set_dictionary_page_offset(Some(1))
+                .set_page_encoding_stats_mask(EncodingMask::new_from_encodings(
+                    [Encoding::RLE_DICTIONARY].iter(),
+                ))
+                .set_statistics(statistics)
+                .set_unencoded_byte_array_data_bytes(Some(row_count * 16))
+                .build()
+                .unwrap();
+            RowGroupMetaData::builder(Arc::clone(schema))
+                .set_num_rows(row_count)
+                .set_total_byte_size(100)
+                .set_column_metadata(vec![column])
+                .build()
+                .unwrap()
+        }
+
         fn make_metadata(row_groups: Vec<RowGroupMetaData>) -> ParquetMetaData {
             let schema = schema_descriptor();
             let file_metadata = FileMetaData::new(
@@ -1601,7 +1652,7 @@ mod tests {
                 PhysicalFileStatistics {
                     num_rows: Some(20),
                     column_statistics: vec![PhysicalColumnStatistics {
-                        all_dictionary_encoded: true,
+                        dictionary_distinct_count_upper_bound: Some(20),
                         native_dictionary_value_type: Some(DataType::Utf8),
                         min_row_group_value_bytes_per_row: Some(16),
                         min_row_group_value_bytes_per_encoded_byte: Some(8),
@@ -1614,9 +1665,9 @@ mod tests {
                 row_group(&schema, Some(Encoding::PLAIN), Some(240)),
             ]);
             assert!(
-                !physical_file_statistics(&metadata, &logical_schema).column_statistics
-                    [0]
-                .all_dictionary_encoded
+                physical_file_statistics(&metadata, &logical_schema).column_statistics[0]
+                    .dictionary_distinct_count_upper_bound
+                    .is_none()
             );
 
             let metadata = make_metadata(vec![row_group_with_encodings(
@@ -1626,9 +1677,26 @@ mod tests {
                 Some(160),
             )]);
             assert!(
-                !physical_file_statistics(&metadata, &logical_schema).column_statistics
-                    [0]
-                .all_dictionary_encoded
+                physical_file_statistics(&metadata, &logical_schema).column_statistics[0]
+                    .dictionary_distinct_count_upper_bound
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn sums_disjoint_row_group_dictionary_ndv() {
+            let schema = schema_descriptor();
+            let logical_schema =
+                Schema::new(vec![Field::new("value", DataType::Utf8View, true)]);
+            let metadata = make_metadata(vec![
+                dictionary_row_group_with_ndv(&schema, 100, 10),
+                dictionary_row_group_with_ndv(&schema, 100, 20),
+            ]);
+
+            assert_eq!(
+                physical_file_statistics(&metadata, &logical_schema).column_statistics[0]
+                    .dictionary_distinct_count_upper_bound,
+                Some(30)
             );
         }
 
@@ -1659,7 +1727,7 @@ mod tests {
             assert_eq!(
                 statistics.column_statistics,
                 vec![PhysicalColumnStatistics {
-                    all_dictionary_encoded: false,
+                    dictionary_distinct_count_upper_bound: None,
                     native_dictionary_value_type: Some(DataType::Utf8),
                     min_row_group_value_bytes_per_row: None,
                     min_row_group_value_bytes_per_encoded_byte: None,
@@ -1677,9 +1745,10 @@ mod tests {
             ] {
                 let metadata = make_metadata(vec![row_group]);
                 assert!(
-                    !physical_file_statistics(&metadata, &logical_schema)
+                    physical_file_statistics(&metadata, &logical_schema)
                         .column_statistics[0]
-                        .all_dictionary_encoded
+                        .dictionary_distinct_count_upper_bound
+                        .is_none()
                 );
             }
         }
@@ -1870,7 +1939,7 @@ mod tests {
                     if dictionary_page_offset.is_some() {
                         builder = builder.set_page_encoding_stats_mask(
                             parquet::basic::EncodingMask::new_from_encodings(
-                                [parquet::basic::Encoding::RLE_DICTIONARY].iter(),
+                                [Encoding::RLE_DICTIONARY].iter(),
                             ),
                         );
                     }
