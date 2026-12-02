@@ -25,6 +25,9 @@ rows it has one million groups, each with four copies of the same value. Each
 native input row probes both the group table and the per-group distinct set;
 the rewrite's outer aggregate only sees the deduplicated pairs.
 
+Q11 uses the same group count with at most two distinct values per group. Q12
+has 95% of groups containing only NULL arguments.
+
 Every query checks its result against an explicit distinct-pairs-then-count
 query before timing. Keep the memory pool and limit the same on both sides.
 The combined correctness query needs more memory than the measured aggregate.
