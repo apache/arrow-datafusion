@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::borrow::Cow;
 use arrow::array::{
     Array, ArrowPrimitiveType, AsArray, Float32Array, Float64Array, PrimitiveArray,
     RecordBatch, StringArray,
@@ -210,6 +211,10 @@ impl DFExtensionType for TemperatureExtensionType {
         Some(self.temperature_unit.serialize())
     }
 
+    fn display_name(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed("TEMPERATURE"))
+    }
+
     fn create_array_formatter<'fmt>(
         &self,
         array: &'fmt dyn Array,
@@ -295,6 +300,27 @@ mod tests {
         | New York | 18.98 °C | 66.16 °F   | 292.13 K |
         | Sydney   | 25.00 °C | 77.00 °F   | 298.15 K |
         +----------+----------+------------+----------+
+        "
+        );
+
+        Ok(())
+    }
+    #[tokio::test]
+    async fn test_print_describe() -> Result<()> {
+        let ctx = create_session_context()?;
+        register_temperature_table(&ctx).await?;
+
+        assert_snapshot!(
+            ctx.sql("DESCRIBE example").await?.to_string().await?,
+            @"
+        +-------------+-------------+-------------+
+        | column_name | data_type   | is_nullable |
+        +-------------+-------------+-------------+
+        | city        | Utf8        | NO          |
+        | celsius     | TEMPERATURE | NO          |
+        | fahrenheit  | TEMPERATURE | NO          |
+        | kelvin      | TEMPERATURE | NO          |
+        +-------------+-------------+-------------+
         "
         );
 
