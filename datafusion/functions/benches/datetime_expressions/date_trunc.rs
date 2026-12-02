@@ -22,6 +22,8 @@ const NUM_ROWS: usize = 1000;
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 /// Roughly 30 years, so that values span many months, quarters and years.
 const RANGE_SECONDS: i64 = 30 * 365 * 24 * 60 * 60;
+/// 400 years, a whole number of days and weeks, in microseconds.
+const MICROS_400_YEARS: i64 = 146_097 * 24 * 60 * 60 * 1_000_000;
 
 fn seedable_rng() -> StdRng {
     StdRng::seed_from_u64(42)
@@ -133,6 +135,24 @@ fn criterion_benchmark(c: &mut Criterion) {
                     Arc::clone(&array),
                 );
             }
+        }
+
+        // Before the range of a nanosecond timestamp: around 1570
+        let before_1677: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from_iter_values(
+                timestamps(1_000_000)
+                    .into_iter()
+                    .map(|value| value - MICROS_400_YEARS),
+            )
+            .with_timezone_opt(tz),
+        );
+        for granularity in ["day", "month", "year"] {
+            run_benchmark(
+                c,
+                &format!("date_trunc_{granularity}_micros_before_1677{suffix}_1000"),
+                granularity,
+                Arc::clone(&before_1677),
+            );
         }
     }
 }
