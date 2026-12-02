@@ -878,6 +878,76 @@ failed. That was indistinguishable from “no schemas”, “schema not found”
 <p>The FFI wrappers (<code class="docutils literal notranslate"><span class="pre">FFI_CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">FFI_SchemaProvider</span></code>) carry these
 errors across the FFI boundary instead of dropping them.</p>
 </section>
+<section id="datasource-filesource-and-datasink-serialize-only-their-own-state">
+<h3><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state<a class="headerlink" href="#datasource-filesource-and-datasink-serialize-only-their-own-state" title="Link to this heading">#</a></h3>
+<p>This change affects you if you serialize physical plans with <code class="docutils literal notranslate"><span class="pre">datafusion-proto</span></code>
+and you have your own <code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> or <code class="docutils literal notranslate"><span class="pre">DataSink</span></code>. See
+<a class="reference external" href="https://github.com/apache/datafusion/issues/27941">issue #27941</a> for the use
+case and the design.</p>
+<p><strong>Migration guide:</strong> replace each whole-plan hook with the hook for its level,
+and return only your own state. DataFusion writes the wrappers
+(<code class="docutils literal notranslate"><span class="pre">DataSourceExec</span></code>, <code class="docutils literal notranslate"><span class="pre">FileScanConfig</span></code>, <code class="docutils literal notranslate"><span class="pre">DataSinkExec</span></code>). A type that DataFusion
+does not define uses the <code class="docutils literal notranslate"><span class="pre">extension</span></code> arm, which carries a name and an opaque
+payload.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Removed</p></th>
+<th class="head"><p>Replacement</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">DataSource::try_to_proto</span></code> → <code class="docutils literal notranslate"><span class="pre">PhysicalPlanNode</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">DataSource::try_to_proto_source</span></code> → <code class="docutils literal notranslate"><span class="pre">DataSourceNode</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">FileSource::try_to_proto(base,</span> <span class="pre">ctx)</span></code> → <code class="docutils literal notranslate"><span class="pre">PhysicalPlanNode</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">FileSource::try_to_proto_file_source(ctx)</span></code> → <code class="docutils literal notranslate"><span class="pre">FileSourceNode</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">DataSink::try_to_proto(exec,</span> <span class="pre">ctx)</span></code> → <code class="docutils literal notranslate"><span class="pre">PhysicalPlanNode</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">DataSink::try_to_proto_sink(ctx)</span></code> → <code class="docutils literal notranslate"><span class="pre">DataSinkNode</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Before:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">impl</span><span class="w"> </span><span class="n">FileSource</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="n">MySource</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">fn</span><span class="w"> </span><span class="nf">try_to_proto</span><span class="p">(</span>
+<span class="w">        </span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span>
+<span class="w">        </span><span class="n">base</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">FileScanConfig</span><span class="p">,</span>
+<span class="w">        </span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">ExecutionPlanEncodeCtx</span><span class="o">&lt;&#39;</span><span class="nb">_</span><span class="o">&gt;</span><span class="p">,</span>
+<span class="w">    </span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">PhysicalPlanNode</span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">let</span><span class="w"> </span><span class="n">my_msg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">MyScan</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">base_conf</span><span class="p">:</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">base</span><span class="p">.</span><span class="n">try_to_proto</span><span class="p">(</span><span class="n">ctx</span><span class="p">)</span><span class="o">?</span><span class="p">),</span>
+<span class="w">            </span><span class="n">predicate</span><span class="p">:</span><span class="w"> </span><span class="nc">self</span><span class="p">.</span><span class="n">encode_predicate</span><span class="p">(</span><span class="n">ctx</span><span class="p">)</span><span class="o">?</span><span class="p">,</span>
+<span class="w">        </span><span class="p">};</span>
+<span class="w">        </span><span class="nb">Ok</span><span class="p">(</span><span class="nb">Some</span><span class="p">(</span><span class="n">PhysicalPlanNode</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* a plan-level extension node */</span><span class="w"> </span><span class="p">}))</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>After:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">impl</span><span class="w"> </span><span class="n">FileSource</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="n">MySource</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">fn</span><span class="w"> </span><span class="nf">try_to_proto_file_source</span><span class="p">(</span>
+<span class="w">        </span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span>
+<span class="w">        </span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">ExecutionPlanEncodeCtx</span><span class="o">&lt;&#39;</span><span class="nb">_</span><span class="o">&gt;</span><span class="p">,</span>
+<span class="w">    </span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">FileSourceNode</span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nb">Ok</span><span class="p">(</span><span class="nb">Some</span><span class="p">(</span><span class="n">FileSourceNode</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">file_source_type</span><span class="p">:</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">FileSourceType</span><span class="p">::</span><span class="n">Extension</span><span class="p">(</span>
+<span class="w">                </span><span class="n">ExtensionFileSourceNode</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                    </span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;my_source&quot;</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">                    </span><span class="n">payload</span><span class="p">:</span><span class="w"> </span><span class="nc">self</span><span class="p">.</span><span class="n">encode_predicate</span><span class="p">(</span><span class="n">ctx</span><span class="p">)</span><span class="o">?</span><span class="p">,</span>
+<span class="w">                </span><span class="p">},</span>
+<span class="w">            </span><span class="p">)),</span>
+<span class="w">        </span><span class="p">}))</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>DataFusion does not decode the <code class="docutils literal notranslate"><span class="pre">extension</span></code> arms yet. Until it does, leave the
+new hook at its default (<code class="docutils literal notranslate"><span class="pre">Ok(None)</span></code>) and keep encoding and decoding the whole
+<code class="docutils literal notranslate"><span class="pre">DataSourceExec</span></code> or <code class="docutils literal notranslate"><span class="pre">DataSinkExec</span></code> in your <code class="docutils literal notranslate"><span class="pre">PhysicalExtensionCodec</span></code>.
+<a class="reference external" href="https://github.com/apache/datafusion/issues/27941">Issue #27941</a> tracks the
+decoder work.</p>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -968,6 +1038,7 @@ errors across the FFI boundary instead of dropping them.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#new-match-columns-by-header-field-on-csv-options">New <code class="docutils literal notranslate"><span class="pre">match_columns_by_header</span></code> field on CSV options</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dataframes-built-from-arrays-derive-field-nullability-from-the-data"><code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>s built from arrays derive field nullability from the data</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result"><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datasource-filesource-and-datasink-serialize-only-their-own-state"><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
