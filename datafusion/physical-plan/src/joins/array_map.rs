@@ -9,7 +9,7 @@ use std::mem::size_of;
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, UInt32Array};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::ArrowNumericType;
 use datafusion_common::{Result, ScalarValue, internal_err};
@@ -224,12 +224,11 @@ impl ArrayMap {
     }
 
     /// The index of one build row for each distinct key.
-    pub(crate) fn distinct_rows(&self) -> UInt32Array {
+    pub(crate) fn distinct_rows(&self) -> impl Iterator<Item = u32> + '_ {
         self.data
             .iter()
             .filter(|&&row| row != 0)
             .map(|&row| row - 1)
-            .collect()
     }
 
     pub fn num_of_distinct_key(&self) -> usize {
@@ -441,7 +440,7 @@ mod tests {
         ]));
         let map = ArrayMap::try_new(&build, 1, 3)?;
         // Each key keeps its first row, in key order.
-        assert_eq!(map.distinct_rows().values(), &[1, 0]);
+        assert_eq!(map.distinct_rows().collect::<Vec<_>>(), [1, 0]);
         Ok(())
     }
 

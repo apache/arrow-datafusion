@@ -146,8 +146,7 @@ impl HashJoinBuild {
                 .iter()
                 .any(|array| array.logical_null_count() > 0);
             let build_keys = BuildKeys {
-                keys: data.values.to_vec(),
-                bloom_filter: data.bloom_filter.clone(),
+                filter: data.report_partition_filter(),
                 num_distinct: data.map.num_of_distinct_key(),
             };
             let report = match self.mode {

@@ -21,7 +21,9 @@ use crate::joins::array_map::ArrayMap;
 use crate::joins::hash_join::batched_join_processor::{
     BatchedJoinProcessorConfig, RegularJoinKind,
 };
-use crate::joins::hash_join::bloom_filter;
+use crate::joins::hash_join::bloom_filter::{
+    BloomFilterOptions, HASH_BATCH_SIZE, PartitionFilter,
+};
 use crate::joins::hash_join::build::{HashJoinBuild, RegularJoinLeftData};
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
@@ -64,9 +66,8 @@ use crate::{
     },
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
-use parquet::bloom_filter::Sbbf;
 
-use arrow::array::{Array, ArrayData, ArrayRef, BooleanBufferBuilder};
+use arrow::array::{Array, ArrayData, ArrayRef, BooleanBufferBuilder, UInt32Array};
 use arrow::compute::{concat_batches, take};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -242,6 +243,35 @@ fn array_map_key_range(
     Ok(Some((min_val, max_val)))
 }
 
+/// The [`PartitionFilter`] of a build, or `None` when the build has none.
+enum BuildFilter {
+    /// Only one execution uses the build. The first report takes the filter, so
+    /// the probe phase does not hold its memory.
+    Once(Mutex<Option<Arc<PartitionFilter>>>),
+    /// A prepared build serves several executions, which all need the filter.
+    Shared(Option<Arc<PartitionFilter>>),
+}
+
+impl JoinBuildData {
+    /// The filter to report to the dynamic filter, see [`BuildFilter`].
+    pub(super) fn report_partition_filter(&self) -> Option<Arc<PartitionFilter>> {
+        match &self.partition_filter {
+            BuildFilter::Once(filter) => filter.lock().take(),
+            BuildFilter::Shared(filter) => filter.clone(),
+        }
+    }
+
+    fn partition_filter_bytes(&self) -> usize {
+        let bytes = |f: &Option<Arc<PartitionFilter>>| {
+            f.as_ref().map_or(0, |f| f.reserved_bytes())
+        };
+        match &self.partition_filter {
+            BuildFilter::Once(filter) => bytes(&filter.lock()),
+            BuildFilter::Shared(filter) => bytes(filter),
+        }
+    }
+}
+
 /// Immutable build buffers and their durable reservation.
 pub(super) struct JoinBuildData {
     /// Hash table with row indices into `batch`, charged to its own
@@ -266,9 +296,8 @@ pub(super) struct JoinBuildData {
     /// Used for pre-filter probing, similar to [`Self::bounds`], but in different
     /// representations: IN-list values or a hash-table reference.
     pub(super) membership: PushdownStrategy,
-    /// Bloom filter of the build keys, for the global dynamic filter. `None`
-    /// when no bloom filter is possible for this build.
-    pub(super) bloom_filter: Option<Arc<Sbbf>>,
+    /// The build keys, for the bloom filter of the global dynamic filter.
+    partition_filter: BuildFilter,
     // Keep the reservation after the allocations it accounts for.
     reservation: MemoryReservation,
 }
@@ -370,9 +399,9 @@ impl JoinLeftData {
         &self.build.membership
     }
 
-    /// Bloom filter of the build keys, for the dynamic filter.
-    pub(super) fn bloom_filter(&self) -> Option<&Arc<Sbbf>> {
-        self.build.bloom_filter.as_ref()
+    /// The filter to report to the dynamic filter, see [`BuildFilter`].
+    pub(super) fn report_partition_filter(&self) -> Option<Arc<PartitionFilter>> {
+        self.build.report_partition_filter()
     }
 
     /// Borrow bounds without sharing a consuming join's dynamic-filter state.
@@ -3531,49 +3560,28 @@ fn build_in_memory(
         bounds = None;
     }
 
-    // Fill the bloom filter of this partition's keys here, in its build task,
-    // so the finalizing task only ORs the partition filters. Partitions hold
-    // disjoint keys of similar counts, so the filter is sized for the keys of
-    // all partitions estimated from this one.
-    let bloom_filter = if !should_compute_dynamic_filters
-        || matches!(membership, PushdownStrategy::Empty)
-        || left_values.is_empty()
-    {
+    // Collect this partition's key hashes here, in its build task, so the
+    // finalizing task only merges them. Partitions hold disjoint keys.
+    // A prepared build needs them even when it computes no bounds.
+    let filter = if matches!(membership, PushdownStrategy::Empty) {
         None
     } else {
-        let num_distinct = map
-            .num_of_distinct_key()
-            .saturating_mul(num_build_partitions);
-        let options = GlobalFilterOptions::new(config).bloom_filter;
-        // Insert one hash per distinct key, not one per build row.
-        let filter = match &**map {
-            // The map hashes the keys with `random_state`, which is
-            // `HASH_JOIN_SEED`, the seed the filter is probed with. Keys whose
-            // hashes collide share an entry, and also share their filter bits.
-            Map::HashMap(hash_map) => bloom_filter::partition_filter_from_hashes(
-                |f| hash_map.for_each_entry_hash(f),
-                num_distinct,
-                options,
-                &reservation,
-            ),
-            Map::ArrayMap(array_map) => {
-                let rows = array_map.distinct_rows();
-                let keys = left_values
-                    .iter()
-                    .map(|values| take(values.as_ref(), &rows, None))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                bloom_filter::partition_filter(
-                    &keys,
-                    num_distinct,
-                    options,
-                    &reservation,
-                )?
-            }
-        };
-        if let Some(filter) = &filter {
-            metrics.build_mem_used.add(filter.num_blocks() * 32);
-        }
-        filter.map(Arc::new)
+        build_partition_filter(
+            &map,
+            &left_values,
+            num_build_partitions,
+            GlobalFilterOptions::new(config).bloom_filter,
+            // A separate reservation, released when the filter is merged
+            reservation.new_empty(),
+        )?
+    };
+    if let Some(filter) = &filter {
+        metrics.build_mem_used.add(filter.reserved_bytes());
+    }
+    let partition_filter = if prepared {
+        BuildFilter::Shared(filter.map(Arc::new))
+    } else {
+        BuildFilter::Once(Mutex::new(filter.map(Arc::new)))
     };
 
     if prepared {
@@ -3596,13 +3604,54 @@ fn build_in_memory(
             values: normalized_values,
             bounds,
             membership,
-            bloom_filter,
+            partition_filter,
             reservation,
         }),
         not_in,
         visited,
         probe_partitions: probe_threads_count,
     })
+}
+
+/// The [`PartitionFilter`] of the distinct keys of `map`. `None` when the filter
+/// is too large or `reservation` cannot grow.
+fn build_partition_filter(
+    map: &Map,
+    keys: &[ArrayRef],
+    num_build_partitions: usize,
+    options: BloomFilterOptions,
+    reservation: MemoryReservation,
+) -> Result<Option<PartitionFilter>> {
+    let Some(mut filter) = PartitionFilter::try_new(
+        map.num_of_distinct_key(),
+        num_build_partitions,
+        options,
+        reservation,
+    ) else {
+        return Ok(None);
+    };
+    match map {
+        // The map hashes the keys with `random_state`, which is
+        // `HASH_JOIN_SEED`, the seed the filter is probed with. Keys whose
+        // hashes collide share an entry, and also share their filter bits.
+        Map::HashMap(map) => map.for_each_entry_hash(&mut |h| filter.insert_hash(h)),
+        Map::ArrayMap(map) => {
+            let mut rows = map.distinct_rows();
+            loop {
+                // In chunks, because the copied keys are not reserved
+                let chunk: UInt32Array = rows.by_ref().take(HASH_BATCH_SIZE).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                let chunk = keys
+                    .iter()
+                    .map(|key| take(key.as_ref(), &chunk, None))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                filter.insert_keys(&chunk)?;
+            }
+        }
+    }
+    Ok(Some(filter))
 }
 
 #[cfg(test)]
@@ -3832,7 +3881,9 @@ mod tests {
     fn bloom_filter_bytes(expr: &Arc<dyn PhysicalExpr>) -> Result<usize> {
         let mut bytes = 0;
         expr.apply(|e| {
-            if let Some(bloom) = e.downcast_ref::<bloom_filter::BloomFilterExpr>() {
+            if let Some(bloom) =
+                e.downcast_ref::<crate::joins::hash_join::bloom_filter::BloomFilterExpr>()
+            {
                 bytes += bloom.filter_bytes();
             }
             Ok(TreeNodeRecursion::Continue)

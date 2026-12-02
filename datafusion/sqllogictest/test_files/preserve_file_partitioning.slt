@@ -1048,6 +1048,33 @@ A 10
 C 30
 D 40
 
+# The dynamic filter prunes files of the probe side by their partition value.
+statement ok
+set datafusion.explain.analyze_categories = 'rows';
+
+query TT
+EXPLAIN ANALYZE SELECT f.f_dkey, f.value
+FROM pruning_fact f
+INNER JOIN pruning_dim d ON f.f_dkey = d.d_dkey
+WHERE f.value = 10;
+----
+Plan with Metrics
+01)HashJoinExec: mode=Partitioned, join_type=Inner, on=[(f_dkey@1, d_dkey@0)], projection=[f_dkey@1, value@0], metrics=[output_rows=1, output_batches=1, array_map_created_count=0, build_input_batches=1, build_input_rows=1, input_batches=1, input_rows=1, avg_fanout=100% (1/1), probe_hit_rate=100% (1/1)]
+02)--FilterExec: value@0 = 10, metrics=[output_rows=1, output_batches=1, selectivity=100% (1/1)]
+03)----DataSourceExec: file_groups={3 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/preserve_file_partitioning/pruning_fact/f_dkey=A/data.parquet], [], []]}, projection=[value, f_dkey], output_partitioning=Range([f_dkey@1 ASC], [(B), (C)], 3), file_type=parquet, predicate=value@0 = 10, pruning_predicate=value_null_count@2 != row_count@3 AND value_min@0 <= 10 AND 10 <= value_max@1, required_guarantees=[value in (10)], metrics=[output_rows=1, output_batches=1, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=1 total → 1 matched, page_index_pages_pruned=0 total → 0 matched, page_index_rows_pruned=0 total → 0 matched, limit_pruned_row_groups=0 total → 0 matched, batches_split=0, file_open_errors=0, file_scan_errors=0, files_opened=1, files_processed=1, num_predicate_creation_errors=0, predicate_evaluation_errors=0, pushdown_rows_matched=0, pushdown_rows_pruned=0, predicate_cache_inner_records=0, predicate_cache_records=0, scan_efficiency_ratio=0% (0/478)]
+04)--DataSourceExec: file_groups={3 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/preserve_file_partitioning/pruning_dim/d_dkey=A/data.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/preserve_file_partitioning/pruning_dim/d_dkey=B/data.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/preserve_file_partitioning/pruning_dim/d_dkey=C/data.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/preserve_file_partitioning/pruning_dim/d_dkey=D/data.parquet]]}, projection=[d_dkey], output_partitioning=Range([d_dkey@0 ASC], [(B), (C)], 3), file_type=parquet, predicate=DynamicFilter [ d_dkey@1 >= A AND d_dkey@1 <= A AND bloom_filter ], dynamic_rg_pruning=eligible, pruning_predicate=d_dkey_null_count@1 != row_count@2 AND d_dkey_max@0 >= A AND d_dkey_null_count@1 != row_count@2 AND d_dkey_min@3 <= A, required_guarantees=[], metrics=[output_rows=1, output_batches=1, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=1 total → 1 matched, page_index_pages_pruned=0 total → 0 matched, page_index_rows_pruned=0 total → 0 matched, limit_pruned_row_groups=0 total → 0 matched, batches_split=0, file_open_errors=0, file_scan_errors=0, files_opened=1, files_processed=1, num_predicate_creation_errors=0, predicate_evaluation_errors=0, pushdown_rows_matched=0, pushdown_rows_pruned=0, predicate_cache_inner_records=0, predicate_cache_records=0, scan_efficiency_ratio=0% (0/438)]
+
+query TI
+SELECT f.f_dkey, f.value
+FROM pruning_fact f
+INNER JOIN pruning_dim d ON f.f_dkey = d.d_dkey
+WHERE f.value = 10;
+----
+A 10
+
+statement ok
+reset datafusion.explain.analyze_categories;
+
 # Pruning B from the fact side keeps [A], [], [C, D].
 query TT
 EXPLAIN SELECT f.f_dkey, f.value

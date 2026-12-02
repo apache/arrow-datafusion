@@ -953,6 +953,8 @@ async fn prepared_byte_keys_use_hash_membership() -> Result<()> {
         assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let filter = &task.dynamic_filter.as_ref().unwrap().filter;
         assert!(futures::poll!(Box::pin(filter.wait_complete())).is_ready());
+        let current = filter.current()?.to_string();
+        assert_eq!(current, "bloom_filter");
         drop(task);
         assert_eq!(pool.reserved(), 0);
     }

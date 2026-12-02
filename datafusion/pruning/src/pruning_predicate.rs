@@ -2869,6 +2869,77 @@ mod tests {
 
     /// Row count should only be referenced once in the pruning expression, even if we need the row count
     /// for multiple columns.
+    /// A narrowing cast does not keep the order of the file's statistics, so the
+    /// bitmap must not prune through it.
+    #[test]
+    fn key_range_bitmap_prunes_only_through_widening_casts() {
+        let keys: ArrayRef = Arc::new(Int64Array::from(vec![10, 20, 30, 100_000]));
+        let bitmap = Arc::new(
+            KeyRangeBitmap::try_new(
+                &keys,
+                &ScalarValue::Int64(Some(10)),
+                &ScalarValue::Int64(Some(100_000)),
+                4,
+            )
+            .unwrap(),
+        );
+        for (file_type, cast_type, pruned) in [
+            (DataType::Int32, DataType::Int64, true),
+            (DataType::UInt32, DataType::Int64, true),
+            (DataType::UInt16, DataType::Int64, true),
+            (DataType::Int64, DataType::Int64, true),
+            (DataType::Int64, DataType::Int32, false),
+            (DataType::UInt32, DataType::Int16, false),
+        ] {
+            let schema = Schema::new(vec![Field::new("b", file_type.clone(), true)]);
+            let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("b", 0));
+            let cast: Arc<dyn PhysicalExpr> =
+                Arc::new(phys_expr::CastExpr::new(column, cast_type.clone(), None));
+            let mut required = RequiredColumns::new();
+            let expr = build_key_range_bitmap_pruning_expr(
+                &bitmap,
+                &[&cast],
+                &schema,
+                &mut required,
+            );
+            assert_eq!(expr.is_some(), pruned, "{file_type} to {cast_type}");
+            let Some(expr) = expr else {
+                assert!(required.columns.is_empty());
+                continue;
+            };
+
+            // Containers [5000, 8000] and [50000, 60000] are in the gap between
+            // 30 and 100000. Container [15, 25] holds 20.
+            let columns: Vec<ArrayRef> = required
+                .columns
+                .iter()
+                .map(|(_, statistics, _)| {
+                    let values = match statistics {
+                        StatisticsType::Min => vec![5000, 15, 50000],
+                        StatisticsType::Max => vec![8000, 25, 60000],
+                        StatisticsType::NullCount => vec![0, 0, 0],
+                        StatisticsType::RowCount => vec![10, 10, 10],
+                    };
+                    let values: ArrayRef = Arc::new(Int64Array::from(values));
+                    match statistics {
+                        StatisticsType::Min | StatisticsType::Max => {
+                            arrow::compute::cast(&values, &file_type).unwrap()
+                        }
+                        _ => arrow::compute::cast(&values, &DataType::UInt64).unwrap(),
+                    }
+                })
+                .collect();
+            let batch =
+                RecordBatch::try_new(Arc::new(required.schema()), columns).unwrap();
+            let result = expr.evaluate(&batch).unwrap().into_array(3).unwrap();
+            assert_eq!(
+                result.as_boolean(),
+                &BooleanArray::from(vec![false, true, false]),
+                "{file_type} to {cast_type}"
+            );
+        }
+    }
+
     #[test]
     fn test_unique_row_count_field_and_column() {
         // c1 = 100 AND c2 = 200

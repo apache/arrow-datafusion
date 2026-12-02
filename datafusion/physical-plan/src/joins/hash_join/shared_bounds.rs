@@ -12,28 +12,28 @@ use std::sync::Arc;
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::bloom_filter::{self, BloomFilterExpr, BloomFilterOptions};
+use crate::joins::hash_join::bloom_filter::{
+    BloomFilterExpr, BloomFilterOptions, PartitionFilter,
+};
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
-use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
+use arrow::array::{Array, ArrayRef, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema};
+use arrow::error::ArrowError;
 use arrow::row::{RowConverter, SortField};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     DataFusionError, NullEquality, Result, ScalarValue, SharedResult,
     assert_or_internal_err,
 };
-use datafusion_execution::memory_pool::{
-    MemoryConsumer, MemoryPool, UnboundedMemoryPool,
-};
+use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
 };
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr};
-use parquet::bloom_filter::Sbbf;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -53,6 +53,17 @@ fn distinct_values(values: &ArrayRef) -> Result<ArrayRef> {
         return Ok(Arc::clone(values));
     }
     Ok(arrow::compute::take(values.as_ref(), &indices, None)?)
+}
+
+/// The IN lists of all partitions in one array, or `None` when their dictionaries
+/// together have more values than the key type of the result can index.
+fn concat_in_lists(in_lists: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+    let arrays: Vec<&dyn Array> = in_lists.iter().map(|a| a.as_ref()).collect();
+    match arrow::compute::concat(&arrays) {
+        Ok(values) => Ok(Some(values)),
+        Err(ArrowError::DictionaryKeyOverflowError) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Represents the minimum and maximum values for a specific column.
@@ -125,14 +136,12 @@ impl PartitionBounds {
     }
 }
 
-/// The build side key columns of one partition, for the global dynamic filter.
+/// The build side keys of one partition, for the global dynamic filter.
 #[derive(Clone, Default)]
 pub(crate) struct BuildKeys {
-    /// One array per join key
-    pub(crate) keys: Vec<ArrayRef>,
-    /// Bloom filter of the keys. `None` when this partition has no filter,
-    /// then the global filter has no bloom filter.
-    pub(crate) bloom_filter: Option<Arc<Sbbf>>,
+    /// `None` when this partition has no filter, then the global filter has no
+    /// bloom filter.
+    pub(crate) filter: Option<Arc<PartitionFilter>>,
     /// Number of distinct key tuples
     pub(crate) num_distinct: usize,
 }
@@ -345,7 +354,7 @@ pub(crate) enum PushdownStrategy {
     /// Use InList for small build sides (< 128MB)
     InList(ArrayRef),
     /// The build side has too many keys for an InList. The global filter
-    /// uses the bloom filter of [`BuildKeys`]. `Some` holds a bucket bitmap of
+    /// uses the filter of [`BuildKeys`]. `Some` holds a bucket bitmap of
     /// the keys, for pruning.
     Large(Option<Arc<KeyRangeBitmap>>),
     /// There was no data in this partition, do not build a dynamic filter for it
@@ -563,6 +572,10 @@ impl SharedBuildAccumulator {
         guard: &mut AccumulatorState,
         data: PartitionBuildData,
     ) -> Result<()> {
+        // The filter is already built. Keep no build data for it.
+        if !matches!(guard.completion, CompletionState::Pending) {
+            return Ok(());
+        }
         match (data, &mut guard.data) {
             (
                 PartitionBuildData::Partitioned {
@@ -600,7 +613,13 @@ impl SharedBuildAccumulator {
                     ..
                 },
             ) => {
-                if matches!(data, PartitionStatus::Pending) {
+                // Only one of the streams that share the build gets its filter,
+                // and it may not be the first to report.
+                if let PartitionStatus::Reported(data) = data {
+                    if let Some(filter) = build_keys.filter {
+                        data.build_keys.filter = Some(filter);
+                    }
+                } else {
                     *data = PartitionStatus::Reported(PartitionData {
                         bounds,
                         pushdown,
@@ -624,10 +643,11 @@ impl SharedBuildAccumulator {
         guard: &mut AccumulatorState,
         partition_id: usize,
     ) {
-        if let AccumulatedBuildData::Partitioned {
-            partitions,
-            completed_partitions,
-        } = &mut guard.data
+        if matches!(guard.completion, CompletionState::Pending)
+            && let AccumulatedBuildData::Partitioned {
+                partitions,
+                completed_partitions,
+            } = &mut guard.data
             && matches!(partitions[partition_id], PartitionStatus::Pending)
         {
             partitions[partition_id] = PartitionStatus::CanceledUnknown;
@@ -643,19 +663,23 @@ impl SharedBuildAccumulator {
             return None;
         }
 
-        let finalize_input = match &guard.data {
+        // Move the build data out, so it does not outlive the filter it becomes.
+        let finalize_input = match &mut guard.data {
             AccumulatedBuildData::Partitioned {
                 partitions,
                 completed_partitions,
             } if *completed_partitions == partitions.len() => {
-                Some(FinalizeInput::Partitioned(partitions.clone()))
+                Some(FinalizeInput::Partitioned(std::mem::take(partitions)))
             }
             AccumulatedBuildData::CollectLeft {
                 data,
                 reported_count,
                 expected_reports,
             } if *reported_count == *expected_reports => {
-                Some(FinalizeInput::CollectLeft(data.clone()))
+                Some(FinalizeInput::CollectLeft(std::mem::replace(
+                    data,
+                    PartitionStatus::Pending,
+                )))
             }
             _ => None,
         }?;
@@ -698,7 +722,7 @@ impl SharedBuildAccumulator {
                 self.build_collect_left_filter(partition)
             }
             FinalizeInput::Partitioned(partitions) => {
-                self.build_partitioned_filter(&partitions)
+                self.build_partitioned_filter(partitions)
             }
         }
     }
@@ -713,7 +737,7 @@ impl SharedBuildAccumulator {
             }) => Ok(()),
             PartitionStatus::Reported(data) => self
                 .dynamic_filter
-                .update(self.build_global_filter(&[&data])?),
+                .update(self.build_global_filter(vec![data])?),
             PartitionStatus::Pending => datafusion_common::internal_err!(
                 "attempted to finalize collect-left dynamic filter without reported build data"
             ),
@@ -726,7 +750,7 @@ impl SharedBuildAccumulator {
     /// Builds the global filter from finalized partitioned build data.
     ///
     /// Empty and canceled partitions contribute no key.
-    fn build_partitioned_filter(&self, partitions: &[PartitionStatus]) -> Result<()> {
+    fn build_partitioned_filter(&self, partitions: Vec<PartitionStatus>) -> Result<()> {
         let mut reported = Vec::with_capacity(partitions.len());
         for partition in partitions {
             match partition {
@@ -742,7 +766,7 @@ impl SharedBuildAccumulator {
             }
         }
         self.dynamic_filter
-            .update(self.build_global_filter(&reported)?)
+            .update(self.build_global_filter(reported)?)
     }
 
     /// Builds one filter for all probe rows from the build data of every partition,
@@ -760,11 +784,10 @@ impl SharedBuildAccumulator {
     /// correct for hash, range and collect-left joins.
     fn build_global_filter(
         &self,
-        partitions: &[&PartitionData],
+        partitions: Vec<PartitionData>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let non_empty: Vec<&PartitionData> = partitions
-            .iter()
-            .copied()
+        let non_empty: Vec<PartitionData> = partitions
+            .into_iter()
             .filter(|p| !matches!(p.pushdown, PushdownStrategy::Empty))
             .collect();
         if non_empty.is_empty() {
@@ -783,65 +806,49 @@ impl SharedBuildAccumulator {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
-        let membership_expr = match &in_lists {
-            // The partitions hold disjoint keys, so the sum of their distinct
-            // counts is the number of distinct keys of the build side.
+        // The partitions hold disjoint keys, so the sum of their distinct counts
+        // is the number of distinct keys of the build side.
+        let in_list_values = match &in_lists {
             Some(in_lists)
                 if num_distinct
                     <= self.global_filter_options.inlist_max_distinct_values =>
             {
-                let arrays: Vec<&dyn Array> =
-                    in_lists.iter().map(|a| a.as_ref()).collect();
-                let values = distinct_values(&arrow::compute::concat(&arrays)?)?;
-                Some(create_in_list_predicate(
-                    &self.on_right,
-                    values,
-                    self.probe_schema.as_ref(),
-                )?)
+                concat_in_lists(in_lists)?
             }
-            _ => {
-                let pruning_bitmap =
-                    self.merge_pruning_bitmaps(&non_empty, bounds.as_ref());
-                // Every partition must have its filter. A partition has none
-                // when the build side is too big for a bloom filter, or its
-                // memory reservation failed.
-                let pool = self
-                    .global_filter_options
-                    .memory_pool
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(UnboundedMemoryPool::default()));
-                // Each partition sizes its filter for the keys of all partitions,
-                // estimated from its own count. With few keys per partition the
-                // counts vary a lot, and the merge folds into the smallest
-                // filter, which then cannot hold every key. Partitions with an
-                // IN list hold their keys, so build one filter of all of them,
-                // sized for the real count.
-                let from_in_lists = in_lists
-                    .as_deref()
-                    .map(|in_lists| {
-                        self.filter_from_in_lists(in_lists, num_distinct, &pool)
-                    })
-                    .transpose()?
-                    .flatten();
-                let filters = match &from_in_lists {
-                    Some(filter) => Some(vec![filter]),
-                    None => non_empty
-                        .iter()
-                        .map(|p| p.build_keys.bloom_filter.as_deref())
-                        .collect::<Option<Vec<_>>>(),
-                };
-                let bloom = BloomFilterExpr::try_new(
-                    self.on_right.clone(),
-                    filters.as_deref(),
-                    self.global_filter_options.bloom_filter,
-                    &pool,
-                    pruning_bitmap,
-                )?;
-                // Without a bloom filter, keep the expression only for its
-                // pruning bitmap
-                (bloom.has_filter() || bloom.pruning_bitmap().is_some())
-                    .then(|| Arc::new(bloom) as Arc<dyn PhysicalExpr>)
-            }
+            _ => None,
+        };
+        let membership_expr = if let Some(values) = in_list_values {
+            Some(create_in_list_predicate(
+                &self.on_right,
+                distinct_values(&values)?,
+                self.probe_schema.as_ref(),
+            )?)
+        } else {
+            let pruning_bitmap = self.merge_pruning_bitmaps(&non_empty, bounds.as_ref());
+            let pool = self
+                .global_filter_options
+                .memory_pool
+                .clone()
+                .unwrap_or_else(|| Arc::new(UnboundedMemoryPool::default()));
+            // Every partition must have its filter. A partition has none when
+            // the build side is too big for a bloom filter, or its memory
+            // reservation failed.
+            let filters = non_empty
+                .into_iter()
+                .map(|p| p.build_keys.filter)
+                .collect::<Option<Vec<_>>>();
+            let bloom = BloomFilterExpr::try_new(
+                self.on_right.clone(),
+                filters,
+                num_distinct,
+                self.global_filter_options.bloom_filter,
+                &pool,
+                pruning_bitmap,
+            )?;
+            // Without a bloom filter, keep the expression only for its
+            // pruning bitmap
+            (bloom.has_filter() || bloom.pruning_bitmap().is_some())
+                .then(|| Arc::new(bloom) as Arc<dyn PhysicalExpr>)
         };
         let bounds_expr = bounds
             .as_ref()
@@ -851,40 +858,12 @@ impl SharedBuildAccumulator {
         self.preserve_probe_nulls(filter_expr, keys_have_null)
     }
 
-    /// A bloom filter of the IN list values of all partitions, sized for
-    /// `num_distinct` keys. `None` when that filter is too large or `pool`
-    /// cannot hold it.
-    fn filter_from_in_lists(
-        &self,
-        in_lists: &[ArrayRef],
-        num_distinct: usize,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> Result<Option<Sbbf>> {
-        let arrays: Vec<&dyn Array> = in_lists.iter().map(|a| a.as_ref()).collect();
-        let values = arrow::compute::concat(&arrays)?;
-        // Multi-column keys are a struct of the key columns.
-        let keys = if self.on_right.len() == 1 {
-            vec![values]
-        } else {
-            values.as_struct().columns().to_vec()
-        };
-        // Only for the build: the merge copies the filter into its own
-        // reservation.
-        let reservation = MemoryConsumer::new("HashJoinBloomFilterBuild").register(pool);
-        bloom_filter::partition_filter(
-            &keys,
-            num_distinct,
-            self.global_filter_options.bloom_filter,
-            &reservation,
-        )
-    }
-
     /// One [`KeyRangeBitmap`] for the keys of all partitions, so that scans can
     /// prune containers (for example parquet row groups and pages) with the
     /// global filter. Only for a single integer key.
     fn merge_pruning_bitmaps(
         &self,
-        partitions: &[&PartitionData],
+        partitions: &[PartitionData],
         bounds: Option<&PartitionBounds>,
     ) -> Option<Arc<KeyRangeBitmap>> {
         if self.on_right.len() != 1 {
@@ -897,11 +876,14 @@ impl SharedBuildAccumulator {
                 PushdownStrategy::Large(Some(bitmap)) => {
                     Some(KeyRangePart::Bitmap(bitmap.as_ref()))
                 }
+                PushdownStrategy::InList(keys) => Some(KeyRangePart::Keys(keys.as_ref())),
                 _ => p
-                    .build_keys
-                    .keys
-                    .first()
-                    .map(|keys| KeyRangePart::Keys(keys.as_ref())),
+                    .bounds
+                    .get_column_bounds(0)
+                    .map(|bounds| KeyRangePart::Range {
+                        min: &bounds.min,
+                        max: &bounds.max,
+                    }),
             })
             .collect::<Option<Vec<_>>>()?;
         KeyRangeBitmap::union(&column_bounds.min, &column_bounds.max, &parts)
@@ -1024,24 +1006,27 @@ mod tests {
     use super::*;
     use crate::joins::hash_join::not_in::{NotInOutput, NotInScope};
 
-    /// Adds the bloom filter of `build_keys.keys`, sized for 4 times its
-    /// keys (the keys of a few partitions).
-    fn test_build_keys(mut build_keys: BuildKeys) -> BuildKeys {
+    /// The build keys of one of 4 partitions, with `num_distinct` distinct keys.
+    fn test_build_keys(num_distinct: usize, keys: ArrayRef) -> BuildKeys {
         let reservation = MemoryConsumer::new("test")
             .register(&(Arc::new(UnboundedMemoryPool::default()) as Arc<dyn MemoryPool>));
-        build_keys.bloom_filter = bloom_filter::partition_filter(
-            &build_keys.keys,
-            build_keys.num_distinct * 4,
+        let mut filter = PartitionFilter::try_new(
+            num_distinct,
+            4,
             GlobalFilterOptions::default().bloom_filter,
-            &reservation,
+            reservation,
         )
-        .unwrap()
-        .map(Arc::new);
-        build_keys
+        .unwrap();
+        filter.insert_keys(&[keys]).unwrap();
+        BuildKeys {
+            filter: Some(Arc::new(filter)),
+            num_distinct,
+        }
     }
 
     use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array};
     use arrow::record_batch::RecordBatch;
+    use datafusion_execution::memory_pool::MemoryConsumer;
     use datafusion_physical_expr::expressions::{Column, Literal};
 
     fn test_on_right() -> Vec<PhysicalExprRef> {
@@ -1206,11 +1191,7 @@ mod tests {
             pushdown: PushdownStrategy::Large(None),
             bounds: bounds(min, max),
             keys_have_null: false,
-            build_keys: test_build_keys(BuildKeys {
-                bloom_filter: None,
-                keys: vec![Arc::new(Int32Array::from(keys))],
-                num_distinct,
-            }),
+            build_keys: test_build_keys(num_distinct, Arc::new(Int32Array::from(keys))),
         })
     }
 
@@ -1260,7 +1241,9 @@ mod tests {
         }
         // Bounds remove everything outside [0, 12997]; the bloom filter removes
         // most other keys
-        assert!(false_positives < 300, "{false_positives} false positives");
+        if !cfg!(feature = "force_hash_collisions") {
+            assert!(false_positives < 300, "{false_positives} false positives");
+        }
     }
 
     /// Many partitions with few keys each have uneven key counts, so the
@@ -1277,28 +1260,11 @@ mod tests {
             .map(|p| {
                 let keys = partition_keys(p);
                 let values: ArrayRef = Arc::new(Int32Array::from(keys.clone()));
-                // Sized as the build sizes it: for this partition's keys times
-                // the number of partitions.
-                let reservation = MemoryConsumer::new("test").register(
-                    &(Arc::new(UnboundedMemoryPool::default()) as Arc<dyn MemoryPool>),
-                );
-                let bloom_filter = bloom_filter::partition_filter(
-                    std::slice::from_ref(&values),
-                    keys.len() * PARTITIONS,
-                    GlobalFilterOptions::default().bloom_filter,
-                    &reservation,
-                )
-                .unwrap()
-                .map(Arc::new);
                 PartitionStatus::Reported(PartitionData {
                     pushdown: PushdownStrategy::InList(Arc::clone(&values)),
                     bounds: bounds(keys[0], *keys.last().unwrap()),
                     keys_have_null: false,
-                    build_keys: BuildKeys {
-                        bloom_filter,
-                        num_distinct: keys.len(),
-                        keys: vec![values],
-                    },
+                    build_keys: test_build_keys(keys.len(), values),
                 })
             })
             .collect();
@@ -1319,10 +1285,115 @@ mod tests {
             .into_iter()
             .filter(|&kept| kept)
             .count();
-        assert!(
-            false_positives < num_keys / 10,
-            "{false_positives} false positives"
+        if !cfg!(feature = "force_hash_collisions") {
+            assert!(
+                false_positives < num_keys / 10,
+                "{false_positives} false positives"
+            );
+        }
+    }
+
+    /// Two partitions whose dictionaries do not fit one `Int8` dictionary.
+    fn int8_dictionary_partitions() -> Vec<PartitionStatus> {
+        use arrow::array::{DictionaryArray, Int8Array, StringArray};
+        (0..2)
+            .map(|p| {
+                let values =
+                    StringArray::from_iter_values((0..80).map(|i| format!("{p}-{i}")));
+                let keys: ArrayRef = Arc::new(DictionaryArray::new(
+                    Int8Array::from_iter_values(0..80),
+                    Arc::new(values) as ArrayRef,
+                ));
+                PartitionStatus::Reported(PartitionData {
+                    pushdown: PushdownStrategy::InList(Arc::clone(&keys)),
+                    bounds: no_bounds(),
+                    keys_have_null: false,
+                    build_keys: test_build_keys(80, keys),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dictionaries_that_overflow_together_use_the_bloom_filter() {
+        // Above the limit of the global InList, and below it
+        for limit in [20, 1000] {
+            let mut acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.global_filter_options.inlist_max_distinct_values = limit;
+            acc.build_filter(FinalizeInput::Partitioned(int8_dictionary_partitions()))
+                .unwrap();
+            assert_eq!(current_expr(&acc).to_string(), "bloom_filter");
+        }
+    }
+
+    /// One tiny partition next to large ones does not remove the bloom filter.
+    #[test]
+    fn skewed_partitions_keep_bloom_filter() {
+        let acc = make_partitioned_expr_accumulator_for_test(4);
+        let mut partitions = vec![reported_map(vec![1, 2, 3])];
+        partitions
+            .extend((1..4).map(|p| reported_map((p * 100_000..).take(20_000).collect())));
+        acc.build_filter(FinalizeInput::Partitioned(partitions))
+            .unwrap();
+        let expr = current_expr(&acc).to_string();
+        assert!(expr.contains("AND bloom_filter"), "{expr}");
+    }
+
+    /// The accumulator keeps no build data after it builds the filter.
+    #[tokio::test]
+    async fn finalized_accumulator_releases_build_data() {
+        let acc = make_partitioned_expr_accumulator_for_test(1);
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..2000));
+        let build_keys = test_build_keys(2000, Arc::clone(&values));
+        let filter = Arc::downgrade(build_keys.filter.as_ref().unwrap());
+        let report = |build_keys| PartitionBuildData::Partitioned {
+            partition_id: 0,
+            pushdown: PushdownStrategy::InList(Arc::clone(&values)),
+            bounds: bounds(0, 1999),
+            keys_have_null: false,
+            build_keys,
+        };
+        acc.report_build_data(report(build_keys)).await.unwrap();
+        assert_eq!(filter.strong_count(), 0);
+        assert_eq!(Arc::strong_count(&values), 1);
+        // A late report or cancellation changes nothing
+        acc.report_build_data(report(BuildKeys::default()))
+            .await
+            .unwrap();
+        acc.report_canceled_partition(0);
+        assert_eq!(Arc::strong_count(&values), 1);
+    }
+
+    /// The stream that takes the filter of a shared build may report last.
+    #[tokio::test]
+    async fn collect_left_uses_filter_of_later_report() {
+        let mut acc = make_collect_left_accumulator_for_test();
+        let AccumulatedBuildData::CollectLeft {
+            expected_reports, ..
+        } = &mut acc.inner.get_mut().data
+        else {
+            panic!("expected collect-left");
+        };
+        *expected_reports = 2;
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..2000));
+        let report = |build_keys| PartitionBuildData::CollectLeft {
+            pushdown: PushdownStrategy::Large(None),
+            bounds: bounds(0, 1999),
+            keys_have_null: false,
+            build_keys,
+        };
+        let without_filter = BuildKeys {
+            filter: None,
+            num_distinct: 2000,
+        };
+        let (a, b) = futures::join!(
+            acc.report_build_data(report(without_filter)),
+            acc.report_build_data(report(test_build_keys(2000, values))),
         );
+        a.unwrap();
+        b.unwrap();
+        let expr = current_expr(&acc).to_string();
+        assert!(expr.ends_with("AND bloom_filter"), "{expr}");
     }
 
     /// Partitions that each fit an InList but together exceed the InList limit get
@@ -1336,11 +1407,7 @@ mod tests {
                 pushdown: in_list(&keys),
                 bounds: bounds(*keys.iter().min().unwrap(), *keys.iter().max().unwrap()),
                 keys_have_null: false,
-                build_keys: test_build_keys(BuildKeys {
-                    bloom_filter: None,
-                    num_distinct: keys.len(),
-                    keys: vec![Arc::new(Int32Array::from(keys))],
-                }),
+                build_keys: test_build_keys(keys.len(), Arc::new(Int32Array::from(keys))),
             })
         };
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1379,11 +1446,10 @@ mod tests {
                 pushdown: in_list(&rows),
                 bounds: bounds(*rows.iter().min().unwrap(), *rows.iter().max().unwrap()),
                 keys_have_null: false,
-                build_keys: test_build_keys(BuildKeys {
-                    bloom_filter: None,
+                build_keys: test_build_keys(
                     num_distinct,
-                    keys: vec![Arc::new(Int32Array::from(rows))],
-                }),
+                    Arc::new(Int32Array::from(rows)),
+                ),
             })
         };
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1480,11 +1546,10 @@ mod tests {
                 pushdown: PushdownStrategy::Large(None),
                 bounds: no_bounds(),
                 keys_have_null: false,
-                build_keys: test_build_keys(BuildKeys {
-                    bloom_filter: None,
-                    num_distinct: keys.len(),
-                    keys: vec![Arc::new(Float64Array::from(keys))],
-                }),
+                build_keys: test_build_keys(
+                    keys.len(),
+                    Arc::new(Float64Array::from(keys)),
+                ),
             })
         };
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1527,7 +1592,7 @@ mod tests {
         let acc = make_partitioned_expr_accumulator_for_test(2);
         let mut no_hashes = reported_map((1_000_000..1_000_100).collect());
         if let PartitionStatus::Reported(data) = &mut no_hashes {
-            data.build_keys.bloom_filter = None;
+            data.build_keys.filter = None;
         }
         acc.build_filter(FinalizeInput::Partitioned(vec![
             reported_map((0..100).collect()),
