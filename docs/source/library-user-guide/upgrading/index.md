@@ -596,14 +596,14 @@ exhaustively constructible structs:
 
 - `OptimizerOptions::enable_dictionary_preservation: bool` (default `true`)
 - `CachedFileMetadata::physical_statistics: Option<Arc<PhysicalFileStatistics>>`
-- `PhysicalFileStatistics::num_rows: Option<usize>`
+- `CachedFileMetadata::physical_statistics_coverage: Vec<usize>`
 
 Downstream crates that construct these structs with exhaustive literals must
 add the corresponding fields. Set `enable_dictionary_preservation` to `false`
-to retain the previous behavior, and use `None` when physical statistics or an
-exact physical row count are unavailable. Code that uses
-`ConfigOptions::default()` or `CachedFileMetadata::new(...)` requires no change.
-`FileMeta` also gains physical statistics, but it is
+to retain the previous behavior. Use `None` and an empty vector when physical
+statistics and their column coverage are unavailable. Code that uses
+`ConfigOptions::default()` or `CachedFileMetadata::new(...)` requires no
+change. `FileMeta` also gains physical statistics, but it is
 `#[non_exhaustive]`; `FileMeta::new(...)` initializes the new field to `None`.
 
 ## Past Upgrade Guides
