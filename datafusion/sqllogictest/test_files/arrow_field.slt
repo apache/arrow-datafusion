@@ -137,3 +137,53 @@ query I
 SELECT count(*) FROM table_with_metadata WHERE arrow_field(id)['nullable']
 ----
 3
+
+# CSE must not expose its temporary column names to a parent function.
+statement ok
+CREATE TABLE arrow_field_cse(x TEXT, y TEXT) AS VALUES ('ab', 'pq'), ('Cd', 'Rs'), (NULL, 'Tu');
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query T rowsort
+SELECT arrow_field(upper(x))['name'] FROM arrow_field_cse;
+----
+upper
+upper
+upper
+
+query TTTT rowsort
+SELECT arrow_field(upper(x))['name'], upper(x), arrow_field(upper(y))['name'], upper(y) FROM arrow_field_cse;
+----
+upper AB upper PQ
+upper CD upper RS
+upper NULL upper TU
+
+# Extracting the repeated predicate must not change the CASE field observed by a UDF.
+query B rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'] FROM arrow_field_cse;
+----
+false
+false
+false
+
+query BB rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'], x IS NOT NULL FROM arrow_field_cse;
+----
+false false
+false true
+false true
+
+statement ok
+DROP TABLE arrow_field_cse;
+
+# Commutative values can have different fields. Only the addition may be shared.
+query TTI rowsort
+SELECT arrow_field(x + y)['name'], arrow_field(y + x)['name'], x + y
+FROM (VALUES (1, 3), (2, 5)) AS t(x, y);
+----
+x@0 + y@1 y@1 + x@0 4
+x@0 + y@1 y@1 + x@0 7
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = true;

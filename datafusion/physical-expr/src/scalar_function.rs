@@ -66,11 +66,17 @@ impl ScalarFunctionExpr {
         return_field: FieldRef,
         config_options: Arc<ConfigOptions>,
     ) -> Self {
+        let arg_fields = fun.argument_fields().cloned();
+        let fun = if arg_fields.is_some() {
+            Arc::new(fun.as_ref().clone().with_argument_fields(None))
+        } else {
+            fun
+        };
         Self {
             fun,
             name: name.to_owned(),
             args,
-            arg_fields: None,
+            arg_fields,
             return_field,
             config_options,
         }
@@ -84,10 +90,19 @@ impl ScalarFunctionExpr {
         config_options: Arc<ConfigOptions>,
     ) -> Result<Self> {
         let name = fun.name().to_string();
-        let arg_fields = args
-            .iter()
-            .map(|e| e.return_field(schema))
-            .collect::<Result<Vec<_>>>()?;
+        let arg_fields: Arc<[FieldRef]> = match fun.argument_fields() {
+            Some(fields) => Arc::clone(fields),
+            None => args
+                .iter()
+                .map(|e| e.return_field(schema))
+                .collect::<Result<Vec<_>>>()?
+                .into(),
+        };
+        if arg_fields.len() != args.len() {
+            return internal_err!(
+                "Scalar function argument field count does not match its arguments"
+            );
+        }
 
         // verify that input data types is consistent with function's `TypeSignature`
         fields_with_udf(&arg_fields, fun.as_ref())?;
@@ -101,11 +116,16 @@ impl ScalarFunctionExpr {
             scalar_arguments: &arguments,
         };
         let return_field = fun.return_field_from_args(ret_args)?;
+        let fun = if fun.argument_fields().is_some() {
+            Arc::new(fun.as_ref().clone().with_argument_fields(None))
+        } else {
+            fun
+        };
         Ok(Self {
             fun,
             name,
             args,
-            arg_fields: Some(arg_fields.into()),
+            arg_fields: Some(arg_fields),
             return_field,
             config_options,
         })

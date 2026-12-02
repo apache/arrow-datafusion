@@ -255,6 +255,12 @@ pub fn serialize_expr(
                     fun_name: func.name().to_string(),
                     fun_definition: (!buf.is_empty()).then_some(buf),
                     args: serialize_exprs(args, codec)?,
+                    argument_fields: func
+                        .argument_fields()
+                        .map(|fields| {
+                            (&arrow::datatypes::Schema::new(fields.to_vec())).try_into()
+                        })
+                        .transpose()?,
                 })),
             }
         }

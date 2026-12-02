@@ -2569,12 +2569,9 @@ impl NormalizeEq for Expr {
                     args: other_args,
                 }),
             ) => {
-                self_func == other_func
-                    && self_args.len() == other_args.len()
-                    && self_args
-                        .iter()
-                        .zip(other_args.iter())
-                        .all(|(a, b)| a.normalize_eq(b))
+                // Equal argument values do not imply equal argument fields.
+                // A UDF can distinguish, for example, `a + b` from `b + a` by name.
+                self_func == other_func && self_args == other_args
             }
             (
                 Expr::AggregateFunction(AggregateFunction {

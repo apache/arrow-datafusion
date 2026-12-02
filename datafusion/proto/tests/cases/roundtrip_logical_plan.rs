@@ -3155,6 +3155,47 @@ fn roundtrip_scalar_udf() {
     roundtrip_expr_test_with_codec(test_expr, ctx, &DummyUDFExtensionCodec)
 }
 
+#[tokio::test]
+async fn roundtrip_cse_argument_fields() -> Result<()> {
+    let ctx = SessionContext::new();
+    let plan = ctx
+        .sql(
+            "SELECT arrow_field(upper(x))['name'] AS nx, upper(x) AS vx, \
+         arrow_field(upper(y))['name'] AS ny, upper(y) AS vy \
+         FROM (VALUES ('ab', 'pq'), ('Cd', 'Rs')) AS t(x, y)",
+        )
+        .await?
+        .into_optimized_plan()?;
+    assert_eq!(
+        plan.display_indent().to_string(),
+        concat!(
+            "Projection: get_field(arrow_field(__common_expr_1), Utf8(\"name\")) AS nx, __common_expr_1 AS vx, get_field(arrow_field(__common_expr_2), Utf8(\"name\")) AS ny, __common_expr_2 AS vy\n",
+            "  Projection: upper(t.x) AS __common_expr_1, upper(t.y) AS __common_expr_2\n",
+            "    SubqueryAlias: t\n",
+            "      Projection: column1 AS x, column2 AS y\n",
+            "        Values: (Utf8(\"ab\"), Utf8(\"pq\")), (Utf8(\"Cd\"), Utf8(\"Rs\"))",
+        )
+    );
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(plan, decoded);
+    for plan in [plan, decoded] {
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        datafusion_common::assert_batches_eq!(
+            [
+                "+-------+----+-------+----+",
+                "| nx    | vx | ny    | vy |",
+                "+-------+----+-------+----+",
+                "| upper | AB | upper | PQ |",
+                "| upper | CD | upper | RS |",
+                "+-------+----+-------+----+",
+            ],
+            &batches
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn roundtrip_scalar_udf_extension_codec() {
     let udf = ScalarUDF::from(MyRegexUdf::new(".*".to_owned()));

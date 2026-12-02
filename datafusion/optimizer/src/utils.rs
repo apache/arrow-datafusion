@@ -16,7 +16,9 @@ use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::replace_col;
-use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::physical_planning_context::{
+    PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
+};
 use datafusion_expr::{
     ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
     logical_plan::LogicalPlan,
@@ -28,6 +30,59 @@ use std::sync::Arc;
 /// Re-export of `NamesPreserver` for backwards compatibility,
 /// as it was initially placed here and then moved elsewhere.
 pub use datafusion_expr::expr_rewriter::NamePreserver;
+
+/// Bind the argument fields before a value-preserving rewrite changes the
+/// expressions used to compute them. Physical planning supplies the same fields
+/// that execution would observe.
+pub(crate) fn bind_scalar_function_fields(
+    expr: Expr,
+    schema: &DFSchema,
+    execution_props: Option<&ExecutionProps>,
+) -> Result<Expr> {
+    let Expr::ScalarFunction(function) = &expr else {
+        return Ok(expr);
+    };
+    if function.func.argument_fields().is_some() {
+        return Ok(expr);
+    }
+    let mut indexes = datafusion_common::HashMap::new();
+    expr.apply(|node| {
+        if let Expr::ScalarSubquery(subquery) = node {
+            let index = SubqueryIndex::new(indexes.len());
+            indexes.entry(subquery.clone()).or_insert(index);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let results = ScalarSubqueryResults::new(indexes.len());
+    let planning_ctx = PhysicalPlanningContext::new(indexes, results);
+    let default_props;
+    let execution_props = match execution_props {
+        Some(props) => props,
+        None => {
+            default_props = ExecutionProps::new();
+            &default_props
+        }
+    };
+    let fields = function
+        .args
+        .iter()
+        .map(|arg| {
+            create_physical_expr(arg, schema, execution_props, &planning_ctx)?
+                .return_field(schema.as_arrow())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let Expr::ScalarFunction(mut function) = expr else {
+        unreachable!()
+    };
+    function.func = Arc::new(
+        function
+            .func
+            .as_ref()
+            .clone()
+            .with_argument_fields(Some(fields.into())),
+    );
+    Ok(Expr::ScalarFunction(function))
+}
 
 /// Whether an expression is free of volatile functions and subqueries.
 /// Subqueries are conservative barriers because their plans may contain
