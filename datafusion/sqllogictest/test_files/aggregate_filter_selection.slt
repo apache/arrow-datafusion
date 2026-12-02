@@ -17,9 +17,6 @@ INSERT INTO aggregate_filter_selection VALUES
 statement ok
 SET datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 100000;
 
-statement ok
-SET datafusion.execution.enable_migration_aggregate = true;
-
 query II
 SELECT g, SUM(10 / v) FILTER (WHERE v <> 0)
 FROM aggregate_filter_selection
@@ -153,9 +150,6 @@ INSERT INTO aggregate_filter_selection_skip VALUES
   (3, 5),
   (2, 0);
 
-statement ok
-SET datafusion.execution.enable_migration_aggregate = true;
-
 query II
 SELECT g, SUM(10 / v) FILTER (WHERE v <> 0)
 FROM aggregate_filter_selection_skip
@@ -165,9 +159,6 @@ ORDER BY g;
 1 5
 2 NULL
 3 2
-
-statement ok
-RESET datafusion.execution.enable_migration_aggregate;
 
 statement ok
 RESET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
@@ -186,3 +177,104 @@ DROP TABLE aggregate_filter_selection_skip;
 
 statement ok
 DROP TABLE aggregate_filter_selection;
+
+# Literal and constant-folded predicates, and prepared statement parameters,
+# are evaluated as scalars that select or reject every row of a batch. Rejected
+# rows must not evaluate arguments, and aggregates that keep NULL inputs, such
+# as array_agg, must not see them.
+#
+# The input is a table rather than `range(16)`, which the unparser round-trip
+# mode cannot plan again. It holds 16 rows in batches of 2.
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+statement ok
+CREATE TABLE aggregate_filter_scalar_input AS SELECT value FROM range(16);
+
+query IIIII?
+SELECT
+  count(*) FILTER (WHERE true),
+  sum(value) FILTER (WHERE true),
+  count(*) FILTER (WHERE 1 = 2),
+  sum(10 / (value - value)) FILTER (WHERE false),
+  count(value) FILTER (WHERE NULL),
+  array_agg(value) FILTER (WHERE CAST(NULL AS BOOLEAN))
+FROM aggregate_filter_scalar_input;
+----
+16 120 0 NULL 0 NULL
+
+statement ok
+PREPARE aggregate_filter_scalar(BOOLEAN) AS
+SELECT count(*) FILTER (WHERE $1), sum(10 / (value - value)) FILTER (WHERE NOT $1)
+FROM aggregate_filter_scalar_input;
+
+query II
+EXECUTE aggregate_filter_scalar(true);
+----
+16 NULL
+
+statement ok
+DEALLOCATE aggregate_filter_scalar;
+
+# Groups without selected rows must remain.
+query IIIIII?
+SELECT
+  value % 4 AS k,
+  count(*) FILTER (WHERE true),
+  sum(value) FILTER (WHERE true),
+  count(*) FILTER (WHERE 1 = 2),
+  sum(10 / (value - value)) FILTER (WHERE false),
+  count(value) FILTER (WHERE NULL),
+  array_agg(value) FILTER (WHERE CAST(NULL AS BOOLEAN))
+FROM aggregate_filter_scalar_input
+GROUP BY k
+ORDER BY k;
+----
+0 4 24 0 NULL 0 NULL
+1 4 28 0 NULL 0 NULL
+2 4 32 0 NULL 0 NULL
+3 4 36 0 NULL 0 NULL
+
+statement ok
+SET datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 0;
+
+statement ok
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 0.0;
+
+# The same query with skip-partial conversion: every partition reads several
+# batches, and all but the first are converted directly to partial states.
+query IIIIII?
+SELECT
+  value % 4 AS k,
+  count(*) FILTER (WHERE true),
+  sum(value) FILTER (WHERE true),
+  count(*) FILTER (WHERE 1 = 2),
+  sum(10 / (value - value)) FILTER (WHERE false),
+  count(value) FILTER (WHERE NULL),
+  array_agg(value) FILTER (WHERE CAST(NULL AS BOOLEAN))
+FROM aggregate_filter_scalar_input
+GROUP BY k
+ORDER BY k;
+----
+0 4 24 0 NULL 0 NULL
+1 4 28 0 NULL 0 NULL
+2 4 32 0 NULL 0 NULL
+3 4 36 0 NULL 0 NULL
+
+statement ok
+DROP TABLE aggregate_filter_scalar_input;
+
+statement ok
+RESET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
+
+statement ok
+RESET datafusion.execution.skip_partial_aggregation_probe_rows_threshold;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;

@@ -22,8 +22,11 @@ use std::mem::size_of_val;
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit,
 };
+use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, DFSchemaRef, Spans, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchema, DFSchemaRef, DataFusionError, Spans, not_impl_err, plan_err,
+};
 use datafusion::error::Result;
 use datafusion::execution::registry::SerializerRegistry;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -40,7 +43,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 use substrait::proto::extensions::simple_extension_declaration::MappingType;
 use substrait::proto::rel::RelType;
-use substrait::proto::{Plan, Rel, plan_rel};
+use substrait::proto::sort_field::{SortDirection, SortKind};
+use substrait::proto::{AggregateRel, Plan, Rel, plan_rel};
 
 #[derive(Debug)]
 struct MockSerializerRegistry;
@@ -258,6 +262,47 @@ async fn select_with_filter_sort_limit_offset() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unsupported_sort_kinds_return_errors() -> Result<()> {
+    let ctx = create_context().await?;
+    let df = ctx.sql("SELECT * FROM data ORDER BY a").await?;
+    let mut proto = to_substrait_plan(&df.into_unoptimized_plan(), &ctx.state())?;
+
+    for (kind, message) in [
+        (
+            SortKind::Direction(SortDirection::Clustered as i32),
+            "Sort with direction clustered is not yet supported",
+        ),
+        (
+            SortKind::ComparisonFunctionReference(0),
+            "Sort using comparison function reference is not supported",
+        ),
+    ] {
+        {
+            let Some(plan_rel::RelType::Root(root)) =
+                proto.relations[0].rel_type.as_mut()
+            else {
+                panic!("expected root relation");
+            };
+            let Some(input) = root.input.as_mut() else {
+                panic!("expected root input");
+            };
+            let Some(RelType::Sort(sort)) = input.rel_type.as_mut() else {
+                panic!("expected root input sort relation");
+            };
+            sort.sorts[0].sort_kind = Some(kind);
+        }
+        let err = from_substrait_plan(&ctx.state(), &proto).await.unwrap_err();
+        assert!(matches!(err, DataFusionError::NotImplemented(_)));
+        assert_eq!(
+            err.strip_backtrace(),
+            format!("This feature is not implemented: {message}")
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn select_with_reused_functions() -> Result<()> {
     let ctx = create_context().await?;
     let sql = "SELECT * FROM data WHERE a > 1 AND a < 10 AND b > 0";
@@ -430,6 +475,97 @@ async fn select_with_limit_offset() -> Result<()> {
 #[tokio::test]
 async fn simple_aggregate() -> Result<()> {
     roundtrip("SELECT a, sum(b) FROM data GROUP BY a").await
+}
+
+#[tokio::test]
+async fn aggregate_duplicate_group_by_key_roundtrip() -> Result<()> {
+    // https://github.com/apache/datafusion/issues/27058
+    // Repeated GROUP BY keys are legal SQL and do not change the result. The
+    // eliminate_duplicated_expr optimizer removes them, so use the unoptimized
+    // plan to exercise the producer path that used to emit duplicate grouping
+    // expression references and shift projection column indices on round trip.
+    let ctx = create_context().await?;
+    let sql = "SELECT a, sum(b) AS s FROM data GROUP BY a, a ORDER BY a";
+    let plan = ctx.sql(sql).await?.into_unoptimized_plan();
+
+    let LogicalPlan::Sort(sort) = &plan else {
+        panic!("expected Sort, got {plan}");
+    };
+    let LogicalPlan::Projection(projection) = sort.input.as_ref() else {
+        panic!("expected Projection under Sort, got {}", sort.input);
+    };
+    let LogicalPlan::Aggregate(agg) = projection.input.as_ref() else {
+        panic!(
+            "expected Aggregate under Projection, got {}",
+            projection.input
+        );
+    };
+    assert_eq!(
+        agg.group_expr.len(),
+        2,
+        "fixture must keep duplicate group keys"
+    );
+    assert_eq!(
+        agg.schema.fields().len(),
+        2,
+        "Aggregate schema still has one column per unique group key plus measures"
+    );
+
+    let proto = to_substrait_plan(&plan, &ctx.state())?;
+    let aggregate = find_aggregate_rel(&proto).expect("plan should contain AggregateRel");
+    assert_eq!(
+        aggregate.grouping_expressions.len(),
+        1,
+        "producer should declare the repeated key once"
+    );
+    assert_eq!(
+        aggregate.groupings[0].expression_references,
+        vec![0],
+        "producer should not repeat the grouping expression reference"
+    );
+    #[expect(deprecated)]
+    {
+        assert_eq!(aggregate.groupings[0].grouping_expressions.len(), 1);
+    }
+
+    let plan2 = from_substrait_plan(&ctx.state(), &proto).await?;
+    let expected = DataFrame::new(ctx.state(), plan.clone()).collect().await?;
+    let actual = DataFrame::new(ctx.state(), plan2).collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+------+",
+            "| a | s    |",
+            "+---+------+",
+            "| 1 | 2.00 |",
+            "| 3 | 4.50 |",
+            "+---+------+",
+        ],
+        &actual
+    );
+    assert_eq!(expected[0].schema(), actual[0].schema());
+
+    // Optimized plans already drop the duplicate key via eliminate_duplicated_expr.
+    roundtrip("SELECT a, sum(b) AS s FROM data GROUP BY a, a").await?;
+    Ok(())
+}
+
+fn find_aggregate_rel(plan: &Plan) -> Option<&AggregateRel> {
+    fn walk(rel: &Rel) -> Option<&AggregateRel> {
+        match rel.rel_type.as_ref()? {
+            RelType::Aggregate(a) => Some(a.as_ref()),
+            RelType::Project(p) => walk(p.input.as_ref()?),
+            RelType::Sort(s) => walk(s.input.as_ref()?),
+            RelType::Filter(f) => walk(f.input.as_ref()?),
+            RelType::Fetch(f) => walk(f.input.as_ref()?),
+            _ => None,
+        }
+    }
+    plan.relations
+        .iter()
+        .find_map(|pr| match pr.rel_type.as_ref()? {
+            plan_rel::RelType::Root(r) => walk(r.input.as_ref()?),
+            _ => None,
+        })
 }
 
 #[tokio::test]
@@ -1295,6 +1431,44 @@ async fn inner_join() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_left_join() -> Result<()> {
     roundtrip("SELECT data.a FROM data LEFT JOIN data2 ON data.a = data2.a").await
+}
+
+#[tokio::test]
+async fn roundtrip_left_join_with_same_side_equality() -> Result<()> {
+    let ctx = SessionContext::new();
+    let sql = "SELECT l.a, l.b, r.a AS ra \
+               FROM (VALUES (1, 1), (2, 3), (3, 3)) l(a, b) \
+               LEFT JOIN (VALUES (1), (2), (3)) r(a) \
+                 ON r.a = l.a AND l.a = l.b \
+               ORDER BY l.a";
+
+    let plans = [
+        ("unoptimized", ctx.sql(sql).await?.into_unoptimized_plan()),
+        ("optimized", ctx.sql(sql).await?.into_optimized_plan()?),
+    ];
+    for (label, plan) in plans {
+        let roundtripped = substrait_roundtrip(&plan, &ctx)
+            .await
+            .map_err(|e| e.context(format!("Round-tripping the {label} plan")))?;
+        let results = DataFrame::new(ctx.state(), roundtripped)
+            .collect()
+            .await
+            .map_err(|e| e.context(format!("Collecting results for the {label} plan")))?;
+
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+----+",
+                "| a | b | ra |",
+                "+---+---+----+",
+                "| 1 | 1 | 1  |",
+                "| 2 | 3 |    |",
+                "| 3 | 3 | 3  |",
+                "+---+---+----+",
+            ],
+            &results
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2753,6 +2927,187 @@ async fn roundtrip_lambda_parameter_struct_field_names() -> Result<()> {
     .await?;
 
     Ok(())
+}
+
+/// Round trips `sql` and checks that the output type and rows don't change. Substrait
+/// literals carry no struct field names, so a struct literal combined with a struct
+/// column must take the column's names for the two to have the same type.
+///
+/// `sql` can read two tables: `struct_rows`, whose column `st` is a `Struct{a, b}`, and
+/// `zones`, whose column `z` is a `List<Struct{subnet: Struct{id}, zone_name}>`. Plans
+/// are not compared as text: for a set operation, the consumer puts the output alias
+/// above the union rather than in each input.
+async fn assert_struct_literal_roundtrips(sql: &str) -> Result<()> {
+    let ctx = higher_order_function_ctx().await?;
+    for table in [
+        "CREATE TABLE struct_rows AS SELECT named_struct('a', 1, 'b', 'x') AS st \
+         UNION ALL SELECT NULL AS st",
+        "CREATE TABLE zones AS SELECT [named_struct('subnet', named_struct('id', 'subnet-1'), \
+         'zone_name', 'zone-a')] AS z UNION ALL SELECT NULL AS z",
+    ] {
+        ctx.sql(table).await?.collect().await?;
+    }
+
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let expected = DataFrame::new(ctx.state(), plan.clone()).collect().await?;
+    let plan2 = substrait_roundtrip(&plan, &ctx).await?;
+    assert_eq!(
+        plan.schema().field(0).data_type(),
+        plan2.schema().field(0).data_type()
+    );
+    let actual = DataFrame::new(ctx.state(), plan2).collect().await?;
+    assert_eq!(
+        batches_to_sort_string(&expected),
+        batches_to_sort_string(&actual)
+    );
+    Ok(())
+}
+
+// coalesce is simplified to a CASE, whose ELSE branch is the literal
+#[tokio::test]
+async fn roundtrip_struct_literal_in_coalesce() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT coalesce(st, named_struct('a', 0, 'b', 'z')) FROM struct_rows",
+    )
+    .await
+}
+
+// the lambda reads `subnet.id`, which it only finds if `[]` took the column's names
+#[tokio::test]
+async fn roundtrip_struct_literal_next_to_nested_struct_column() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT array_transform(coalesce(z, []), p0 -> get_field(get_field(p0, 'subnet'), 'id')) \
+         FROM zones",
+    )
+    .await
+}
+
+// a NULL struct in the ELSE branch, from https://github.com/apache/datafusion/issues/14632
+#[tokio::test]
+async fn roundtrip_struct_literal_in_case_else() -> Result<()> {
+    roundtrip(
+        "SELECT (CASE WHEN column1 IS NOT NULL THEN named_struct('f1', column1) ELSE NULL END) AS res \
+         FROM (VALUES ('a'), (NULL))",
+    )
+    .await
+}
+
+// the inner CASE has only literal results, so it takes the names of the outer CASE's column
+#[tokio::test]
+async fn roundtrip_struct_literal_in_nested_case_after_column() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT CASE WHEN st IS NOT NULL THEN st \
+         ELSE CASE WHEN random() > 2 THEN named_struct('a', 0, 'b', 'z') \
+         ELSE named_struct('a', 9, 'b', 'w') END END FROM struct_rows",
+    )
+    .await
+}
+
+// same as above, with the inner CASE first: it must not give its generated names to `st`
+#[tokio::test]
+async fn roundtrip_struct_literal_in_nested_case_before_column() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT CASE WHEN st IS NULL \
+         THEN CASE WHEN random() > 2 THEN named_struct('a', 0, 'b', 'z') \
+         ELSE named_struct('a', 9, 'b', 'w') END ELSE st END FROM struct_rows",
+    )
+    .await
+}
+
+// up to 3 items, so the optimizer rewrites the IN list into `st = ... OR st = ...`
+#[tokio::test]
+async fn roundtrip_struct_literal_in_list() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT st IN (named_struct('a', 1, 'b', 'x'), named_struct('a', 2, 'b', 'y')) \
+         FROM struct_rows",
+    )
+    .await
+}
+
+// the default value of `lag` must have the type of `st`
+#[tokio::test]
+async fn roundtrip_struct_literal_window_function_argument() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT lag(st, 1, named_struct('a', 0, 'b', 'z')) OVER () FROM struct_rows",
+    )
+    .await
+}
+
+// the input padded with a NULL comes first, so it must not give its generated names
+#[tokio::test]
+async fn roundtrip_struct_literal_union_with_null_first_input() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT NULL AS r FROM struct_rows UNION ALL SELECT st AS r FROM struct_rows",
+    )
+    .await
+}
+
+// the input padded with a NULL comes second
+#[tokio::test]
+async fn roundtrip_struct_literal_union_with_null_second_input() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT st AS r FROM struct_rows UNION ALL SELECT NULL AS r FROM struct_rows",
+    )
+    .await
+}
+
+// the LIMIT hides the projection with the literal from the union
+#[tokio::test]
+async fn roundtrip_struct_literal_union_with_limit() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT * FROM (SELECT NULL AS r FROM struct_rows LIMIT 1) \
+         UNION ALL SELECT st AS r FROM struct_rows",
+    )
+    .await
+}
+
+// the input with the literals is itself a UNION, without ALL
+#[tokio::test]
+async fn roundtrip_struct_literal_union_with_nested_union_input() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT * FROM (SELECT named_struct('a', 0, 'b', 'z') AS r FROM struct_rows \
+         UNION SELECT named_struct('a', 9, 'b', 'w') AS r FROM struct_rows) \
+         UNION ALL SELECT st AS r FROM struct_rows",
+    )
+    .await
+}
+
+// make_array survives optimization, so it reaches the consumer as a function call
+#[tokio::test]
+async fn roundtrip_struct_literal_in_function_call() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT make_array(st, named_struct('a', 0, 'b', 'z')) FROM struct_rows",
+    )
+    .await
+}
+
+// `r` has the shape of `st` but is independent of it, so it keeps its own names
+#[tokio::test]
+async fn roundtrip_struct_literal_independent_function_argument() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT named_struct('l', st, 'r', named_struct('c0', 42, 'c1', 'q')) FROM struct_rows",
+    )
+    .await
+}
+
+// more than 3 items, so the optimizer doesn't rewrite the IN list into `=`/`OR`
+#[tokio::test]
+async fn roundtrip_struct_literal_in_long_in_list() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT st IN (named_struct('a', 1, 'b', 'x'), named_struct('a', 2, 'b', 'y'), \
+         named_struct('a', 3, 'b', 'z'), named_struct('a', 4, 'b', 'w')) FROM struct_rows",
+    )
+    .await
+}
+
+// the literal is a map's values, renamed through the map type
+#[tokio::test]
+async fn roundtrip_struct_literal_in_map_values() -> Result<()> {
+    assert_struct_literal_roundtrips(
+        "SELECT CASE WHEN st IS NULL THEN map(['k'], [named_struct('a', 0, 'b', 'z')]) \
+         ELSE map(['k'], [st]) END FROM struct_rows",
+    )
+    .await
 }
 
 // Sibling lambda parameter names may repeat, but nested captures must still

@@ -98,6 +98,106 @@ fn roundtrip_scalar_udf() -> Result<()> {
     roundtrip_test_with_context(Arc::new(project), &ctx)
 }
 
+#[test]
+fn roundtrip_scalar_udf_return_field_metadata() -> Result<()> {
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalExtensionCodec, from_proto::parse_physical_expr,
+        to_proto::serialize_physical_expr,
+    };
+    use datafusion_proto::protobuf;
+    use std::collections::HashMap;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "a",
+        DataType::FixedSizeBinary(16),
+        false,
+    )]));
+    let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+
+    let scalar_fn = Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone()));
+    let udf = create_udf(
+        "dummy_ext",
+        vec![DataType::FixedSizeBinary(16)],
+        DataType::FixedSizeBinary(16),
+        Volatility::Immutable,
+        scalar_fn,
+    );
+
+    let metadata = HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ("description".to_string(), "identifier".to_string()),
+    ]);
+    let return_field = Arc::new(
+        Field::new("uuid_out", DataType::FixedSizeBinary(16), false)
+            .with_metadata(metadata),
+    );
+
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "dummy_ext",
+        Arc::new(udf.clone()),
+        vec![col("a", &schema)?],
+        Arc::clone(&return_field),
+        Arc::new(ConfigOptions::default()),
+    ));
+
+    let ctx = SessionContext::new();
+    ctx.register_udf(udf);
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DefaultPhysicalProtoConverter {};
+
+    // Binary protobuf round-trip of the expression itself.
+    let proto = serialize_physical_expr(&expr, &codec)?;
+    let bytes = proto.encode_to_vec();
+    let decoded_proto = protobuf::PhysicalExprNode::decode(bytes.as_slice()).unwrap();
+    let decoded_expr =
+        parse_physical_expr(&decoded_proto, ctx.task_ctx().as_ref(), &schema, &codec)?;
+    assert_eq!(decoded_expr.return_field(&schema)?, return_field);
+
+    // JSON round-trip of the expression itself.
+    #[cfg(feature = "json")]
+    {
+        let json = serde_json::to_string(&proto).unwrap();
+        let decoded_json: protobuf::PhysicalExprNode =
+            serde_json::from_str(&json).unwrap();
+        let decoded_expr =
+            parse_physical_expr(&decoded_json, ctx.task_ctx().as_ref(), &schema, &codec)?;
+        assert_eq!(decoded_expr.return_field(&schema)?, return_field);
+    }
+
+    // Legacy payload without return_field_metadata decodes cleanly with empty metadata.
+    let mut legacy_proto = proto;
+    let Some(protobuf::physical_expr_node::ExprType::ScalarUdf(ref mut udf_node)) =
+        legacy_proto.expr_type
+    else {
+        unreachable!("expected ScalarUdf");
+    };
+    udf_node.return_field_metadata.clear();
+    let legacy_decoded =
+        parse_physical_expr(&legacy_proto, ctx.task_ctx().as_ref(), &schema, &codec)?;
+    assert_eq!(
+        legacy_decoded.return_field(&schema)?,
+        Arc::new(Field::new("uuid_out", DataType::FixedSizeBinary(16), false))
+    );
+
+    // Full plan round-trip: verify both projection schema and inner expression return_field.
+    let plan = Arc::new(ProjectionExec::try_new(
+        vec![ProjectionExpr {
+            expr: Arc::clone(&expr),
+            alias: "out".to_string(),
+        }],
+        input,
+    )?);
+    let decoded_plan = roundtrip_test_and_return(plan, &ctx, &codec, &converter)?;
+    let projection = decoded_plan.downcast_ref::<ProjectionExec>().unwrap();
+    assert_eq!(
+        projection.expr()[0].expr.return_field(&schema)?,
+        return_field
+    );
+
+    Ok(())
+}
+
 #[derive(Debug)]
 struct UDFExtensionCodec;
 

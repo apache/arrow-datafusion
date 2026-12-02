@@ -20,8 +20,6 @@ use datafusion_datasource::display::FileGroupDisplay;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::{FileSink, FileSinkConfig};
 use datafusion_datasource::sink::DataSink;
-#[cfg(feature = "proto")]
-use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::write::demux::{DemuxedStreamReceiver, FileMetadata};
 use datafusion_datasource::write::{
     ObjectWriterBuilder, SharedBuffer, get_writer_schema,
@@ -29,8 +27,6 @@ use datafusion_datasource::write::{
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-#[cfg(feature = "proto")]
-use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::metrics::{
     ElapsedComputeFutureExt, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     MetricsSet, Time,
@@ -61,15 +57,19 @@ const INITIAL_BUFFER_BYTES: usize = 1048576;
 /// this size, it is flushed to object store
 const BUFFER_FLUSH_BYTES: usize = 1024000;
 
+/// Metadata of the files a [`ParquetSink`] has written, keyed by path. Shared
+/// with the writer tasks, which insert into it as they close their files.
+type WrittenFiles = Arc<parking_lot::Mutex<HashMap<Path, ParquetMetaData>>>;
+
 /// Implements [`DataSink`] for writing to a parquet file.
 pub struct ParquetSink {
     /// Config options for writing data
     config: FileSinkConfig,
     /// Underlying parquet options
     parquet_options: TableParquetOptions,
-    /// File metadata from successfully produced parquet files. The Mutex is only used
-    /// to allow inserting to HashMap from behind borrowed reference in DataSink::write_all.
-    written: Arc<parking_lot::Mutex<HashMap<Path, ParquetMetaData>>>,
+    /// Metadata of every file written so far, for [`Self::written`]. `None`
+    /// once retention was turned off with [`Self::with_retain_written_metadata`].
+    written: Option<WrittenFiles>,
     /// Optional sorting columns to write to Parquet metadata
     sorting_columns: Option<Vec<SortingColumn>>,
     /// Metrics for tracking write operations
@@ -104,7 +104,7 @@ impl ParquetSink {
         Self {
             config,
             parquet_options,
-            written: Default::default(),
+            written: Some(Default::default()),
             sorting_columns: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -119,10 +119,33 @@ impl ParquetSink {
         self
     }
 
+    /// Whether to keep the [`ParquetMetaData`] of every written file so that it
+    /// can be read back with [`Self::written`]. Defaults to `true`.
+    ///
+    /// The metadata carries every column chunk's statistics and page indexes
+    /// and is held until the sink is dropped, so a write that produces many
+    /// files pays for it in memory. Turn it off when nothing reads
+    /// [`Self::written`], as the sinks `ParquetFormat` creates for `COPY` and
+    /// `INSERT` do.
+    ///
+    /// This setting is not part of the protobuf encoding of the sink: a sink
+    /// decoded with `datafusion-proto`, for example on a remote executor,
+    /// retains metadata even if the encoded sink did not.
+    pub fn with_retain_written_metadata(mut self, retain: bool) -> Self {
+        self.written = retain.then(Default::default);
+        self
+    }
+
     /// Retrieve the file metadata for the written files, keyed to the path
     /// which may be partitioned (in the case of hive style partitioning).
+    ///
+    /// Empty if retention was turned off with
+    /// [`Self::with_retain_written_metadata`].
     pub fn written(&self) -> HashMap<Path, ParquetMetaData> {
-        self.written.lock().clone()
+        self.written
+            .as_ref()
+            .map(|written| written.lock().clone())
+            .unwrap_or_default()
     }
 
     /// Create writer properties based upon configuration settings,
@@ -270,9 +293,10 @@ impl FileSink for ParquetSink {
 
         let parquet_opts = &self.parquet_options;
 
-        let mut file_write_tasks: JoinSet<
-            std::result::Result<(Path, ParquetMetaData), DataFusionError>,
-        > = JoinSet::new();
+        // Writer tasks hand back only their file's row and byte counts. The
+        // file's metadata is stored or dropped by `record_written_file` inside
+        // the task rather than buffered here until every file has been written.
+        let mut file_write_tasks: JoinSet<Result<(usize, usize)>> = JoinSet::new();
 
         let runtime = context.runtime_env();
         let parallel_options = ParallelParquetWriterOptions {
@@ -288,6 +312,7 @@ impl FileSink for ParquetSink {
             let parquet_props = self
                 .create_writer_props(&runtime, &file_metadata.path)
                 .await?;
+            let written = self.written.clone();
             // CDC requires the sequential writer: the chunker state lives in ArrowWriter
             // and persists across row groups. The parallel path bypasses ArrowWriter entirely.
             if !parquet_opts.global.allow_single_file_parallelism
@@ -312,7 +337,11 @@ impl FileSink for ParquetSink {
                             .close()
                             .await
                             .map_err(|e| DataFusionError::ParquetError(Box::new(e)))?;
-                        Ok((file_metadata.path, parquet_meta_data))
+                        record_written_file(
+                            written,
+                            file_metadata.path,
+                            parquet_meta_data,
+                        )
                     }
                     .with_elapsed_compute(elapsed_compute.clone()),
                 );
@@ -349,7 +378,7 @@ impl FileSink for ParquetSink {
                         encoding_time,
                     )
                     .await?;
-                    Ok((file_metadata.path, parquet_meta_data))
+                    record_written_file(written, file_metadata.path, parquet_meta_data)
                 });
             }
         }
@@ -357,20 +386,9 @@ impl FileSink for ParquetSink {
         while let Some(result) = file_write_tasks.join_next().await {
             match result {
                 Ok(r) => {
-                    let (path, parquet_meta_data) = r?;
-                    let file_rows = parquet_meta_data.file_metadata().num_rows() as usize;
-                    let file_bytes: usize = parquet_meta_data
-                        .row_groups()
-                        .iter()
-                        .map(|rg| rg.compressed_size() as usize)
-                        .sum();
+                    let (file_rows, file_bytes) = r?;
                     rows_written_counter.add(file_rows);
                     bytes_written_counter.add(file_bytes);
-                    let mut written_files = self.written.lock();
-                    written_files
-                        .try_insert(path.clone(), parquet_meta_data)
-                        .map_err(|e| internal_datafusion_err!("duplicate entry detected for partitioned file {path}: {e}"))?;
-                    drop(written_files);
                 }
                 Err(e) => {
                     if e.is_panic() {
@@ -389,6 +407,37 @@ impl FileSink for ParquetSink {
 
         Ok(rows_written_counter.value() as u64)
     }
+}
+
+/// Accounts for a file the sink has finished writing: returns its row count
+/// and the sum of its compressed row group sizes for the `rows_written` and
+/// `bytes_written` metrics, and stores its [`ParquetMetaData`] in `written`
+/// when the sink retains metadata.
+///
+/// Runs inside the writer task so that, with retention off, the metadata is
+/// dropped when the file is closed rather than held until every file has been
+/// written.
+fn record_written_file(
+    written: Option<WrittenFiles>,
+    path: Path,
+    parquet_meta_data: ParquetMetaData,
+) -> Result<(usize, usize)> {
+    let rows = parquet_meta_data.file_metadata().num_rows() as usize;
+    let bytes = parquet_meta_data
+        .row_groups()
+        .iter()
+        .map(|rg| rg.compressed_size() as usize)
+        .sum();
+    if let Some(written) = written {
+        let mut written = written.lock();
+        written.try_insert(path, parquet_meta_data).map_err(|e| {
+            internal_datafusion_err!(
+                "duplicate entry detected for partitioned file {}: {e}",
+                e.entry.key()
+            )
+        })?;
+    }
+    Ok((rows, bytes))
 }
 
 #[async_trait]
@@ -410,37 +459,30 @@ impl DataSink for ParquetSink {
     }
 
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_sink(
         &self,
-        exec: &DataSinkExec,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSinkNode>> {
         use datafusion_proto_models::protobuf;
-        use protobuf::physical_plan_node::PhysicalPlanType;
 
         // Keep the active hook exhaustive while centralizing field mapping in
         // the exhaustive `TryFrom<&ParquetSink>` below.
         let Self {
             config: _,
             parquet_options: _,
-            // Runtime output state, not part of the plan.
+            // Written-file metadata is runtime state, not part of the plan.
+            // The retention switch is not encoded either: a decoded sink
+            // retains metadata (see `with_retain_written_metadata`).
             written: _,
             sorting_columns: _,
             // Runtime metrics are recreated on decode.
             metrics: _,
         } = self;
 
-        let input = ctx.encode_child(exec.input())?;
-        let sort_order = exec.encode_sort_order(ctx)?;
-        let sink = protobuf::ParquetSink::try_from(self)?;
-        let node = protobuf::ParquetSinkExecNode {
-            input: Some(Box::new(input)),
-            sink: Some(sink),
-            sink_schema: Some(exec.schema().as_ref().try_into()?),
-            sort_order,
-        };
-        Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(PhysicalPlanType::ParquetSink(Box::new(node))),
+        Ok(Some(protobuf::DataSinkNode {
+            sink_type: Some(protobuf::data_sink_node::SinkType::Parquet(
+                protobuf::ParquetSink::try_from(self)?,
+            )),
         }))
     }
 }
@@ -455,7 +497,9 @@ impl TryFrom<&ParquetSink> for datafusion_proto_models::protobuf::ParquetSink {
         let ParquetSink {
             config,
             parquet_options,
-            // Runtime output state, not part of the plan.
+            // Written-file metadata is runtime state, not part of the plan.
+            // The retention switch is not encoded either: a decoded sink
+            // retains metadata (see `with_retain_written_metadata`).
             written: _,
             sorting_columns,
             // Runtime metrics are recreated on decode.
@@ -540,47 +584,7 @@ impl TryFrom<&datafusion_proto_models::protobuf::ParquetSink> for ParquetSink {
 }
 
 #[cfg(feature = "proto")]
-impl ParquetSink {
-    /// Reconstructs a [`DataSinkExec`] containing a `ParquetSink` from protobuf.
-    pub fn try_from_proto(
-        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion_proto_models::protobuf;
-
-        let sink_node = datafusion_physical_plan::expect_plan_variant!(
-            node,
-            protobuf::physical_plan_node::PhysicalPlanType::ParquetSink,
-            "ParquetSink",
-        );
-        let protobuf::ParquetSinkExecNode {
-            input,
-            sink,
-            // Recomputed by `DataSinkExec::new`.
-            sink_schema: _,
-            sort_order,
-        } = sink_node.as_ref();
-        let input =
-            ctx.decode_required_child(input.as_deref(), "ParquetSinkExecNode", "input")?;
-        let proto_sink = sink.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
-                "ParquetSinkExecNode is missing required field 'sink'"
-            )
-        })?;
-        let data_sink = ParquetSink::try_from(proto_sink)?;
-        let sort_order = DataSinkExec::decode_sort_order(
-            sort_order.as_ref(),
-            ctx,
-            input.schema().as_ref(),
-        )?;
-
-        Ok(Arc::new(DataSinkExec::new(
-            input,
-            Arc::new(data_sink),
-            sort_order,
-        )))
-    }
-}
+impl ParquetSink {}
 
 /// Consumes a stream of [ArrowLeafColumn] via a channel and serializes them using an [ArrowColumnWriter]
 /// Once the channel is exhausted, returns the ArrowColumnWriter.

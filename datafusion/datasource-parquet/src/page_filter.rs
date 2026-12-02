@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
 use crate::metadata::has_untrusted_min_max_order;
-use crate::pruning::build_inverted_predicate;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 use arrow::array::BooleanArray;
@@ -19,6 +18,7 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
 use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder};
 
@@ -170,7 +170,7 @@ impl PagePruningAccessPlanFilter {
                 continue;
             }
 
-            if pp.required_columns().single_column().is_none() {
+            if single_column(&pp).is_none() {
                 debug!("Ignoring multi-column page pruning predicate: {predicate}");
                 all_predicates_supported = false;
                 continue;
@@ -253,12 +253,13 @@ impl PagePruningAccessPlanFilter {
                 self.predicates
                     .iter()
                     .map(|predicate| {
-                        let inverted = build_inverted_predicate(predicate, arrow_schema)?;
-                        inverted
-                            .required_columns()
-                            .single_column()
-                            .is_some()
-                            .then_some(inverted)
+                        let inverted = PruningPredicateBuilder::new()
+                            .with_file_schema(Arc::clone(predicate.schema()))
+                            .with_max_in_list_size(predicate.max_in_list_size())
+                            .try_build_inverse(Arc::clone(predicate.orig_expr()))
+                            .ok()
+                            .flatten()?;
+                        single_column(&inverted).is_some().then_some(inverted)
                     })
                     .collect()
             } else {
@@ -477,9 +478,20 @@ impl PagePruningAccessPlanFilter {
     pub(crate) fn predicate_column_names(&self) -> impl Iterator<Item = &str> {
         self.predicates
             .iter()
-            .filter_map(|p| p.required_columns().single_column())
+            .filter_map(single_column)
             .map(|c| c.name())
     }
+}
+
+/// Returns the column if every statistic that `predicate` requires is of that
+/// column. Returns `None` if the predicate reads several columns or none.
+///
+/// The pages of each column have their own row boundaries. So page pruning can
+/// evaluate a predicate only on the pages of one column.
+fn single_column(predicate: &PruningPredicate) -> Option<&Column> {
+    let mut columns = predicate.required_columns().columns();
+    let first = columns.next()?;
+    columns.all(|c| c == first).then_some(first)
 }
 
 fn update_selection(
@@ -605,7 +617,7 @@ fn prune_pages_for_predicate(
     #[cfg(test)]
     tests::PAGE_PREDICATE_CALLS.set(tests::PAGE_PREDICATE_CALLS.get() + 1);
 
-    let column = predicate.required_columns().single_column()?;
+    let column = single_column(predicate)?;
     let converter =
         match StatisticsConverter::try_new(column.name(), arrow_schema, parquet_schema) {
             Ok(converter) => converter,
@@ -862,7 +874,7 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use bytes::Bytes;
     use datafusion_expr::Operator;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion_physical_expr::expressions::{BinaryExpr, lit};
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
@@ -875,6 +887,42 @@ mod tests {
 
     thread_local! {
         pub(super) static PAGE_PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn single_column_requires_one_column() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let cmp = |name: &str, idx, op| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new(name, idx)),
+                op,
+                lit(1),
+            ))
+        };
+        let one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cmp("a", 0, Operator::Gt),
+            Operator::And,
+            cmp("a", 0, Operator::Lt),
+        ));
+        let pp = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(one)
+            .unwrap();
+        assert_eq!(single_column(&pp), Some(&Column::new("a", 0)));
+
+        let two: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cmp("a", 0, Operator::Gt),
+            Operator::And,
+            cmp("b", 1, Operator::Lt),
+        ));
+        let pp = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(two)
+            .unwrap();
+        assert_eq!(single_column(&pp), None);
     }
 
     #[test]

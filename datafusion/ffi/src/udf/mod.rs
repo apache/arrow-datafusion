@@ -13,7 +13,7 @@ use arrow::ffi::{FFI_ArrowSchema, from_ffi, to_ffi};
 use arrow_schema::FieldRef;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_expr::sort_properties::ExprProperties;
+use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
     ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
@@ -29,7 +29,7 @@ use stabby::vec::Vec as SVec;
 use crate::arrow_wrappers::{WrappedArray, WrappedSchema};
 use crate::config::FFI_ConfigOptions;
 use crate::expr::columnar_value::FFI_ColumnarValue;
-use crate::expr::expr_properties::FFI_ExprProperties;
+use crate::expr::expr_properties::{FFI_ExprProperties, FFI_SortProperties};
 use crate::placement::FFI_ExpressionPlacement;
 use crate::util::{
     FFI_Option, FFI_Result, rvec_wrapped_to_vec_datatype, vec_datatype_to_rvec_wrapped,
@@ -117,6 +117,12 @@ pub struct FFI_ScalarUDF {
             udf: &Self,
             config: FFI_ConfigOptions,
         ) -> FFI_Result<FFI_Option<FFI_ScalarUDF>>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::output_ordering`].
+    pub output_ordering: unsafe extern "C" fn(
+        udf: &Self,
+        inputs: SVec<FFI_ExprProperties>,
+    ) -> FFI_Result<FFI_SortProperties>,
 }
 
 unsafe impl Send for FFI_ScalarUDF {}
@@ -189,6 +195,20 @@ unsafe extern "C" fn preserves_lex_ordering_fn_wrapper(
         .map(ExprProperties::try_from)
         .collect::<Result<Vec<_>>>()
         .and_then(|inputs| udf.inner().preserves_lex_ordering(&inputs));
+
+    sresult!(result)
+}
+
+unsafe extern "C" fn output_ordering_fn_wrapper(
+    udf: &FFI_ScalarUDF,
+    inputs: SVec<FFI_ExprProperties>,
+) -> FFI_Result<FFI_SortProperties> {
+    let result = inputs
+        .into_iter()
+        .map(ExprProperties::try_from)
+        .collect::<Result<Vec<_>>>()
+        .and_then(|inputs| udf.inner().output_ordering(&inputs))
+        .map(|ordering| FFI_SortProperties::from(&ordering));
 
     sresult!(result)
 }
@@ -308,6 +328,7 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
             library_marker_id: crate::get_library_marker_id,
             preserves_lex_ordering: preserves_lex_ordering_fn_wrapper,
             with_updated_config: with_updated_config_fn_wrapper,
+            output_ordering: output_ordering_fn_wrapper,
         }
     }
 }
@@ -535,6 +556,17 @@ impl ScalarUDFImpl for ForeignScalarUDF {
 
         Some(ScalarUDF::new_from_shared_impl(updated.into()))
     }
+
+    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
+        let inputs = inputs
+            .iter()
+            .map(FFI_ExprProperties::try_from)
+            .collect::<Result<SVec<_>>>()?;
+
+        let result = unsafe { (self.udf.output_ordering)(&self.udf, inputs) };
+
+        df_result!(result).map(|ordering| SortProperties::from(&ordering))
+    }
 }
 
 #[cfg(test)]
@@ -582,6 +614,15 @@ mod tests {
             }
 
             Ok(inputs.iter().all(|input| input.preserves_lex_ordering))
+        }
+
+        fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
+            // Reverse the input ordering, which the default derived from
+            // `preserves_lex_ordering` would keep unchanged.
+            match inputs {
+                [input] => Ok(-input.sort_properties),
+                _ => internal_err!("output_ordering requires exactly one input"),
+            }
         }
 
         fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
@@ -689,6 +730,65 @@ mod tests {
                 .placement(&[ExpressionPlacement::Column, ExpressionPlacement::Literal]),
             ExpressionPlacement::MoveTowardsLeafNodes
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_udf_output_ordering_round_trip() -> Result<()> {
+        use arrow_schema::SortOptions;
+        use datafusion_common::assert_contains;
+        use datafusion_expr::Volatility;
+
+        let original_udf = Arc::new(ScalarUDF::from(PlacementUDF {
+            signature: Signature::uniform(
+                1,
+                vec![DataType::Int64],
+                Volatility::Immutable,
+            ),
+        }));
+        let mut ffi_udf = FFI_ScalarUDF::from(original_udf);
+
+        let input = |order| {
+            ExprProperties::new_unknown()
+                .with_order(order)
+                .with_preserves_lex_ordering(true)
+        };
+        let asc_nulls_first = SortOptions {
+            descending: false,
+            nulls_first: true,
+        };
+        let desc_nulls_first = SortOptions {
+            descending: true,
+            nulls_first: true,
+        };
+
+        let local_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(local_udf.is::<PlacementUDF>());
+
+        ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(foreign_udf.is::<ForeignScalarUDF>());
+
+        for udf in [local_udf, foreign_udf] {
+            assert_eq!(
+                udf.output_ordering(&[input(SortProperties::Ordered(asc_nulls_first))])?,
+                SortProperties::Ordered(desc_nulls_first)
+            );
+            assert_eq!(
+                udf.output_ordering(&[input(SortProperties::Singleton)])?,
+                SortProperties::Singleton
+            );
+            assert_eq!(
+                udf.output_ordering(&[input(SortProperties::Unordered)])?,
+                SortProperties::Unordered
+            );
+            let err = udf.output_ordering(&[]).unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                "output_ordering requires exactly one input"
+            );
+        }
 
         Ok(())
     }

@@ -174,6 +174,34 @@ pub fn coerced_fields_metadata<'a>(
     Ok(FieldMetadata::from(merged))
 }
 
+/// Returns `true` if `metadata` has either Arrow extension type key:
+/// [`EXTENSION_TYPE_NAME_KEY`] (`ARROW:extension:name`) or
+/// [`EXTENSION_TYPE_METADATA_KEY`] (`ARROW:extension:metadata`).
+///
+/// A type-only cast removes both keys, so it can be skipped when the input
+/// already has the target type only if this returns `false`. Either key alone
+/// counts: extension parameters left behind without an extension name must
+/// be removed too.
+///
+/// # Example
+///
+/// ```
+/// # use arrow::datatypes::Metadata;
+/// # use datafusion_common::metadata::has_extension_type_metadata;
+/// let plain = Metadata::new().with("key", "value");
+/// assert!(!has_extension_type_metadata(&plain));
+///
+/// let uuid = Metadata::new().with("ARROW:extension:name", "arrow.uuid");
+/// assert!(has_extension_type_metadata(&uuid));
+///
+/// let parameters_only = Metadata::new().with("ARROW:extension:metadata", "{}");
+/// assert!(has_extension_type_metadata(&parameters_only));
+/// ```
+pub fn has_extension_type_metadata(metadata: &Metadata) -> bool {
+    metadata.contains_key(EXTENSION_TYPE_NAME_KEY)
+        || metadata.contains_key(EXTENSION_TYPE_METADATA_KEY)
+}
+
 /// Given a data type represented by storage and optional metadata, generate
 /// a user-facing string
 ///
