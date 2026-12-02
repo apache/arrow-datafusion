@@ -204,6 +204,10 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     );
 
     let mut baseline_config = SessionConfig::new();
+    baseline_config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = false;
     baseline_config.options_mut().execution.target_partitions = FILE_COUNT;
     let runtime = Arc::new(RuntimeEnv::default());
     let baseline_ctx =

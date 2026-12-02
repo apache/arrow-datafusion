@@ -591,16 +591,16 @@ the 56.0.0 behavior.
 
 ### New fields for automatic dictionary preservation
 
-The opt-in automatic dictionary preservation path adds these fields to public,
+The automatic dictionary preservation path adds these fields to public,
 exhaustively constructible structs:
 
-- `OptimizerOptions::enable_dictionary_preservation: bool` (default `false`)
+- `OptimizerOptions::enable_dictionary_preservation: bool` (default `true`)
 - `CachedFileMetadata::physical_statistics: Option<Arc<PhysicalFileStatistics>>`
 - `PhysicalFileStatistics::num_rows: Option<usize>`
 
 Downstream crates that construct these structs with exhaustive literals must
-add the corresponding fields. Use `false` for
-`enable_dictionary_preservation` and `None` when physical statistics or an
+add the corresponding fields. Set `enable_dictionary_preservation` to `false`
+to retain the previous behavior, and use `None` when physical statistics or an
 exact physical row count are unavailable. Code that uses
 `ConfigOptions::default()` or `CachedFileMetadata::new(...)` requires no change.
 `FileMeta` also gains physical statistics, but it is

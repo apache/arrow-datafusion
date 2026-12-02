@@ -1635,12 +1635,13 @@ config_namespace! {
     ///
     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
     pub struct OptimizerOptions {
-        /// When set to true, the physical optimizer may preserve native
-        /// dictionary encoding for eligible string columns through supported
-        /// operators. The optimization only applies when file metadata proves
-        /// that all data pages are dictionary encoded and the decoded value
+        /// When set to true (the default), the physical optimizer may preserve
+        /// native dictionary encoding for eligible string columns through
+        /// supported operators. The optimization only applies when file metadata
+        /// proves that all data pages are dictionary encoded and the decoded value
         /// bytes are large enough relative to the stored Parquet column bytes.
-        pub enable_dictionary_preservation: bool, default = false
+        /// Set to false to disable this optimization.
+        pub enable_dictionary_preservation: bool, default = true
 
         /// When set to true, the optimizer will push a limit operation into
         /// grouped aggregations which have no aggregate expressions, as a soft limit,

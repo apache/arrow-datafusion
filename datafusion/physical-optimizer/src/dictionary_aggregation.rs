@@ -1964,7 +1964,8 @@ mod tests {
     #[test]
     fn disabled_rule_returns_plan_unchanged() -> Result<()> {
         let plan = aggregate_plan(&[240_000_000], &[Some(12_000_000)], Some(100), true)?;
-        let config = ConfigOptions::new();
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = false;
         let optimized =
             DictionaryPreservation::new().optimize(Arc::clone(&plan), &config)?;
         assert!(Arc::ptr_eq(&optimized, &plan));
