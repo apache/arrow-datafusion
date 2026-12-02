@@ -244,19 +244,45 @@ impl OptimizerRule for ExtractLeafExpressions {
         }
         let alias_generator = config.alias_generator();
 
-        // Advance the alias generator past any user-provided __datafusion_extracted_N
-        // aliases to prevent collisions when generating new extraction aliases.
-        advance_generator_past_existing(&plan, alias_generator)?;
+        // Collect all existing `__datafusion_extracted*` names and advance the
+        // generator past canonical IDs to avoid collisions when allocating new
+        // extraction aliases.
+        let mut reserved_names = advance_generator_past_existing(&plan, alias_generator)?;
 
         plan.transform_down_with_subqueries(|plan| {
-            extract_from_plan(plan, alias_generator)
+            extract_from_plan(plan, alias_generator, &mut reserved_names)
         })
     }
 }
 
-/// Scans the plan for pre-existing `__datafusion_extracted_N` aliases and
-/// advances the generator counter past them to avoid collisions with
-/// user-provided aliases.
+/// Collects all `__datafusion_extracted*` field and alias names present in
+/// `plan` and any nested subqueries.
+fn collect_extracted_names(
+    plan: &LogicalPlan,
+) -> Result<std::collections::HashSet<String>> {
+    let mut names = std::collections::HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        for field in node.schema().fields() {
+            if field.name().starts_with(EXTRACTED_EXPR_PREFIX) {
+                names.insert(field.name().clone());
+            }
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Expr::Alias(alias) = e
+                    && alias.name.starts_with(EXTRACTED_EXPR_PREFIX)
+                {
+                    names.insert(alias.name.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(names)
+}
+
+/// Scans the plan for pre-existing `__datafusion_extracted*` names, advances
+/// the generator counter past canonical IDs, and returns the full reserved set.
 ///
 /// Subquery plans nested inside expressions are scanned as well: extraction
 /// rewrites with `transform_down_with_subqueries`, so it can generate aliases
@@ -264,20 +290,30 @@ impl OptimizerRule for ExtractLeafExpressions {
 fn advance_generator_past_existing(
     plan: &LogicalPlan,
     alias_generator: &AliasGenerator,
-) -> Result<()> {
-    plan.apply_with_subqueries(|plan| {
-        plan.apply_expressions(|expr| {
-            expr.apply(|e| {
-                if let Expr::Alias(alias) = e
-                    && let Some(id) = extracted_expr_id(&alias.name)
-                {
-                    alias_generator.update_min_id(id);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
-    })
-    .map(|_| ())
+) -> Result<std::collections::HashSet<String>> {
+    let reserved_names = collect_extracted_names(plan)?;
+    for name in &reserved_names {
+        if let Some(id) = extracted_expr_id(name) {
+            alias_generator.update_min_id(id);
+        }
+    }
+    Ok(reserved_names)
+}
+
+/// Allocates the next extraction alias not present in `reserved_names` and
+/// records it in `reserved_names`. Returns `None` if no free name is found
+/// within a bounded probe so callers can skip extraction instead of colliding.
+fn next_available_alias(
+    alias_generator: &AliasGenerator,
+    reserved_names: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    for _ in 0..=reserved_names.len() {
+        let candidate = alias_generator.next(EXTRACTED_EXPR_PREFIX);
+        if reserved_names.insert(candidate.clone()) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Extracts `MoveTowardsLeafNodes` sub-expressions from a plan node.
@@ -289,6 +325,7 @@ fn advance_generator_past_existing(
 fn extract_from_plan(
     plan: LogicalPlan,
     alias_generator: &Arc<AliasGenerator>,
+    reserved_names: &mut std::collections::HashSet<String>,
 ) -> Result<Transformed<LogicalPlan>> {
     // Only extract from plan types whose output schema is predictable after
     // expression rewriting.  Nodes like Window derive column names from
@@ -350,7 +387,7 @@ fn extract_from_plan(
 
     // Transform expressions via map_expressions with routing
     let transformed = plan.map_expressions(|expr| {
-        routing_extract(expr, &mut extractors, &input_column_sets)
+        routing_extract(expr, &mut extractors, &input_column_sets, reserved_names)
     })?;
 
     // If no expressions were rewritten, nothing was extracted
@@ -421,6 +458,7 @@ fn routing_extract(
     expr: Expr,
     extractors: &mut [LeafExpressionExtractor],
     input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    reserved_names: &mut std::collections::HashSet<String>,
 ) -> Result<Transformed<Expr>> {
     expr.transform_down(|e| {
         // Skip expressions already aliased as extraction expressions.
@@ -442,11 +480,13 @@ fn routing_extract(
 
         match e.placement() {
             ExpressionPlacement::MoveTowardsLeafNodes => {
-                if let Some(idx) = find_owning_input(&e, input_column_sets) {
-                    let col_ref = extractors[idx].add_extracted(e)?;
+                if let Some(idx) = find_owning_input(&e, input_column_sets)
+                    && let Some(col_ref) =
+                        extractors[idx].add_extracted(e.clone(), reserved_names)
+                {
                     Ok(Transformed::yes(col_ref))
                 } else {
-                    // References columns from multiple inputs — cannot extract
+                    // References columns from multiple inputs or no alias available
                     Ok(Transformed::no(e))
                 }
             }
@@ -655,23 +695,30 @@ impl<'a> LeafExpressionExtractor<'a> {
         }
     }
 
-    /// Adds an expression to extracted set, returns column reference.
-    fn add_extracted(&mut self, expr: Expr) -> Result<Expr> {
+    /// Adds an expression to extracted set, returning a column reference or
+    /// `None` if no non-colliding alias is available.
+    fn add_extracted(
+        &mut self,
+        expr: Expr,
+        reserved_names: &mut std::collections::HashSet<String>,
+    ) -> Option<Expr> {
         // Deduplication: reuse existing alias if same expression
         if let Some(alias) = self.extracted.get(&expr) {
-            return Ok(Expr::Column(Column::new_unqualified(alias)));
+            return Some(Expr::Column(Column::new_unqualified(alias)));
         }
+
+        // Generate a unique alias before mutating `columns_needed` so skipped
+        // extractions leave extractor state unchanged.
+        let alias = next_available_alias(self.alias_generator, reserved_names)?;
 
         // Track columns referenced by this expression
         for col in expr.column_refs() {
             self.columns_needed.insert(col.clone());
         }
 
-        // Generate unique alias
-        let alias = self.alias_generator.next(EXTRACTED_EXPR_PREFIX);
         self.extracted.insert(expr, alias.clone());
 
-        Ok(Expr::Column(Column::new_unqualified(&alias)))
+        Some(Expr::Column(Column::new_unqualified(&alias)))
     }
 
     /// Builds an extraction projection above the given input, or merges into
@@ -901,8 +948,12 @@ impl OptimizerRule for PushDownLeafProjections {
         if !config.options().optimizer.enable_leaf_expression_pushdown {
             return Ok(Transformed::no(plan));
         }
+        if !matches!(&plan, LogicalPlan::Projection(_)) {
+            return Ok(Transformed::no(plan));
+        }
         let alias_generator = config.alias_generator();
-        match try_push_input(&plan, alias_generator)? {
+        let mut reserved_names = advance_generator_past_existing(&plan, alias_generator)?;
+        match try_push_input(&plan, alias_generator, &mut reserved_names)? {
             Some(new_plan) => Ok(Transformed::yes(new_plan)),
             None => Ok(Transformed::no(plan)),
         }
@@ -916,11 +967,12 @@ impl OptimizerRule for PushDownLeafProjections {
 fn try_push_input(
     input: &LogicalPlan,
     alias_generator: &Arc<AliasGenerator>,
+    reserved_names: &mut std::collections::HashSet<String>,
 ) -> Result<Option<LogicalPlan>> {
     let LogicalPlan::Projection(proj) = input else {
         return Ok(None);
     };
-    split_and_push_projection(proj, alias_generator)
+    split_and_push_projection(proj, alias_generator, reserved_names)
 }
 
 /// If this is a passthrough column.  I.e,
@@ -1032,6 +1084,7 @@ fn merge_would_duplicate_kept_expr(
 fn split_and_push_projection(
     proj: &Projection,
     alias_generator: &Arc<AliasGenerator>,
+    reserved_names: &mut std::collections::HashSet<String>,
 ) -> Result<Option<LogicalPlan>> {
     // Fast pre-check: skip if there are no pre-existing extracted aliases
     // and no new extractable expressions.
@@ -1045,6 +1098,16 @@ fn split_and_push_projection(
 
     let input = &proj.input;
     let input_schema = input.schema();
+    // Collect `__datafusion_extracted*` names present anywhere in `proj.input`'s
+    // subtree. Carrying an alias down under a name that already exists below
+    // `proj` (e.g. a user column in a table, join side, or UNION branch) can
+    // collide; re-extracting it under a fresh plan-wide reserved name avoids
+    // collisions in one place without blocking ordinary pushdowns.
+    let subtree_extracted_names = if has_existing_extracted {
+        collect_extracted_names(input.as_ref())?
+    } else {
+        std::collections::HashSet::new()
+    };
 
     // ── Phase 1: Split ──────────────────────────────────────────────────
     // For each projection expression, collect extraction pairs and build
@@ -1081,6 +1144,7 @@ fn split_and_push_projection(
             proj_exprs_captured += 1;
         } else if let Expr::Alias(alias) = expr
             && is_extracted_alias(alias)
+            && !subtree_extracted_names.contains(&alias.name)
         {
             // Insert the full Alias expression as the key so that
             // distinct alias names don't collide in the IndexMap.
@@ -1096,9 +1160,20 @@ fn split_and_push_projection(
             recovery_exprs.push(Expr::Column(Column::new_unqualified(&alias_name)));
             proj_exprs_captured += 1;
         } else {
-            // Everything else: run through routing_extract
-            let transformed =
-                routing_extract(expr.clone(), &mut extractors, &input_column_sets)?;
+            // Everything else (including pre-existing extraction aliases whose
+            // name already exists in `proj.input`'s subtree): unwrap colliding
+            // extraction aliases so `routing_extract` allocates a fresh
+            // plan-wide unique name and recovery restores the original name.
+            let target_expr = match expr {
+                Expr::Alias(alias) if is_extracted_alias(alias) => (*alias.expr).clone(),
+                _ => expr.clone(),
+            };
+            let transformed = routing_extract(
+                target_expr,
+                &mut extractors,
+                &input_column_sets,
+                reserved_names,
+            )?;
             if transformed.transformed {
                 has_new_extractions = true;
             }
@@ -1168,6 +1243,7 @@ fn split_and_push_projection(
         proj,
         &proj_input,
         alias_generator,
+        reserved_names,
         proj_exprs_captured,
     )?;
 
@@ -1195,7 +1271,7 @@ fn split_and_push_projection(
                 &input_arc,
                 input_schema.as_ref(),
             )?);
-            match try_push_input(&extraction, alias_generator)? {
+            match try_push_input(&extraction, alias_generator, reserved_names)? {
                 Some(pushed) => pushed,
                 // The extraction projection cannot move below `input`. Leave
                 // the original projection unchanged: the split would put the
@@ -1306,6 +1382,7 @@ fn push_extraction_pairs(
     proj: &Projection,
     proj_input: &Arc<LogicalPlan>,
     alias_generator: &Arc<AliasGenerator>,
+    reserved_names: &mut std::collections::HashSet<String>,
     proj_exprs_captured: usize,
 ) -> Result<Option<LogicalPlan>> {
     match proj_input.as_ref() {
@@ -1335,7 +1412,8 @@ fn push_extraction_pairs(
             // This handles: Extraction → Recovery(cols) → Filter → ... → TableScan
             // by pushing through the recovery projection AND the filter in one pass.
             if merged_is_pure
-                && let Some(pushed) = try_push_input(&merged_plan, alias_generator)?
+                && let Some(pushed) =
+                    try_push_input(&merged_plan, alias_generator, reserved_names)?
             {
                 return Ok(Some(pushed));
             }
@@ -1351,6 +1429,7 @@ fn push_extraction_pairs(
             columns_needed,
             proj_input.as_ref(),
             alias_generator,
+            reserved_names,
         ),
     }
 }
@@ -1445,6 +1524,7 @@ fn try_push_into_inputs(
     columns_needed: &IndexSet<Column>,
     node: &LogicalPlan,
     alias_generator: &Arc<AliasGenerator>,
+    reserved_names: &mut std::collections::HashSet<String>,
 ) -> Result<Option<LogicalPlan>> {
     let inputs = node.inputs();
     if inputs.is_empty() {
@@ -1531,10 +1611,11 @@ fn try_push_into_inputs(
             // this input (e.g., through Filter → existing extraction projection).
             // This ensures the input's output schema is stable and won't change
             // when the TopDown pass later visits children.
-            let pushed = match try_push_input(&proj_plan, alias_generator)? {
-                Some(pushed) => pushed,
-                None => proj_plan,
-            };
+            let pushed =
+                match try_push_input(&proj_plan, alias_generator, reserved_names)? {
+                    Some(pushed) => pushed,
+                    None => proj_plan,
+                };
             if is_union {
                 new_inputs.push(align_union_input(pushed, &per_input[idx])?);
             } else {
@@ -3920,6 +4001,95 @@ mod tests {
             Projection: leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_2, test.id
               TableScan: test projection=[id, user], partial_filters=[test.id > UInt32(0), leaf_udf(test.user, Utf8("status")) = Utf8("active")]
         "#);
+        Ok(())
+    }
+
+    #[test]
+    fn test_existing_max_and_zero_aliases_avoid_schema_ambiguity() -> Result<()> {
+        let table_scan = inexact_table_scan_with_struct()?;
+        let max_minus_one = format!("{EXTRACTED_EXPR_PREFIX}_{}", usize::MAX - 1);
+        let max_alias = format!("{EXTRACTED_EXPR_PREFIX}_{}", usize::MAX);
+        let zero_alias = format!("{EXTRACTED_EXPR_PREFIX}_0");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(leaf_udf(col("user"), "status").eq(lit("active")))?
+            .filter(leaf_udf(col("user"), "role").eq(lit("admin")))?
+            .project(vec![
+                col("id"),
+                leaf_udf(col("user"), "name").alias(&max_minus_one),
+                lit(1u32).alias(&max_alias),
+                lit(2u32).alias(&zero_alias),
+            ])?
+            .build()?;
+
+        let ctx = OptimizerContext::new();
+        let optimizer = Optimizer::with_rules(vec![
+            Arc::new(crate::push_down_filter::PushDownFilter::new()),
+            Arc::new(ExtractLeafExpressions::new()),
+            Arc::new(PushDownLeafProjections::new()),
+            Arc::new(OptimizeProjections::new()),
+        ]);
+        let optimized = optimizer.optimize(plan, &ctx, |_, _| {})?;
+        let formatted = format!("{optimized}");
+        assert!(
+            formatted.contains("__datafusion_extracted_1 = Utf8(\"active\")")
+                && formatted.contains("__datafusion_extracted_2 = Utf8(\"admin\")"),
+            "expected wraparound allocation to skip existing _MAX and _0 aliases:\n{formatted}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_standalone_pushdown_skips_existing_extracted_aliases() -> Result<()> {
+        let table_scan = test_table_scan_with_struct()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(col("id").gt(lit(0u32)))?
+            .project(vec![
+                (leaf_udf(col("user"), "status").eq(lit("active"))).alias("is_active"),
+                lit(1u32).alias("__datafusion_extracted_1"),
+            ])?
+            .build()?;
+
+        let ctx = OptimizerContext::new();
+        let optimizer =
+            Optimizer::with_rules(vec![Arc::new(PushDownLeafProjections::new())]);
+        let optimized = optimizer.optimize(plan, &ctx, |_, _| {})?;
+        let formatted = format!("{optimized}");
+        assert!(
+            formatted.contains("AS __datafusion_extracted_2"),
+            "expected standalone PushDownLeafProjections to skip __datafusion_extracted_1:\n{formatted}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_left_semi_join_leaf_pushdown_preserved() -> Result<()> {
+        let left = test_table_scan_with_struct_named("l")?;
+        let right = test_table_scan_with_struct_named("r")?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                datafusion_expr::JoinType::LeftSemi,
+                (vec!["l.id"], vec!["r.id"]),
+                None,
+            )?
+            .project(vec![
+                leaf_udf(col("l.user"), "name").alias("user_name"),
+                col("l.id"),
+            ])?
+            .build()?;
+
+        let ctx = OptimizerContext::new();
+        let optimizer = Optimizer::with_rules(vec![
+            Arc::new(ExtractLeafExpressions::new()),
+            Arc::new(PushDownLeafProjections::new()),
+            Arc::new(OptimizeProjections::new()),
+        ]);
+        let optimized = optimizer.optimize(plan, &ctx, |_, _| {})?;
+        let formatted = format!("{optimized}");
+        assert!(
+            formatted.contains("Projection: leaf_udf(l.user, Utf8(\"name\")) AS __datafusion_extracted_1, l.id"),
+            "expected leaf expression to push below LeftSemi join:\n{formatted}"
+        );
         Ok(())
     }
 

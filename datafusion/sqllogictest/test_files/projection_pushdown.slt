@@ -2047,6 +2047,73 @@ WHERE id > 0 AND s['a'] = 1;
 statement ok
 DROP TABLE extracted_alias_names_struct;
 
+# The filter reads the input column while the projection gives the extracted
+# struct field the same name.
+statement ok
+CREATE TABLE review_alias_collision AS
+SELECT column1 AS __datafusion_extracted_manual, column2 AS s
+FROM VALUES (0, {a: 1}), (1, {a: 2});
+
+query I
+SELECT s['a'] AS __datafusion_extracted_manual
+FROM review_alias_collision AS t
+WHERE t.__datafusion_extracted_manual > 0;
+----
+2
+
+query I
+SELECT result.__datafusion_extracted_manual
+FROM (
+    SELECT s['a'] AS __datafusion_extracted_manual
+    FROM review_alias_collision AS t
+    WHERE t.__datafusion_extracted_manual > 0
+) AS result;
+----
+2
+
+statement ok
+DROP TABLE review_alias_collision;
+
+# Nested UNION ALL where an extraction alias collides with a column name
+# present only in the second branch.
+statement ok
+CREATE TABLE review_union_left AS
+SELECT column1 AS x, column2 AS __datafusion_extracted_1, column3 AS s
+FROM VALUES (1, 10, {a: 100});
+
+statement ok
+CREATE TABLE review_union_right AS
+SELECT column1 AS __datafusion_extracted_1, column2 AS __datafusion_extracted_2, column3 AS s
+FROM VALUES (2, 20, {a: 200});
+
+query II rowsort
+SELECT s['a'] AS __datafusion_extracted_1, x
+FROM (
+    SELECT x, s FROM review_union_left
+    UNION ALL
+    SELECT __datafusion_extracted_1, s FROM review_union_right
+);
+----
+100 1
+200 2
+
+query II rowsort
+SELECT s['a'] AS __datafusion_extracted_1, __datafusion_extracted_1 AS orig
+FROM (
+    SELECT __datafusion_extracted_1, s FROM review_union_left
+    UNION ALL
+    SELECT __datafusion_extracted_2, s FROM review_union_right
+);
+----
+100 10
+200 20
+
+statement ok
+DROP TABLE review_union_left;
+
+statement ok
+DROP TABLE review_union_right;
+
 statement ok
 COPY ( select {f1: 1, f2: 2} as s
 ) TO 'test_files/scratch/projection_pushdown/test.parquet'
