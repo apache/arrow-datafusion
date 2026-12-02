@@ -19,6 +19,14 @@ use tempfile::NamedTempFile;
 
 /// Writes `s: {a: Int64}` with rows `{a: 1}` and `{a: null}` in one row
 /// group. The footer keeps the min and max of `s.a`, but not its null count.
+///
+/// The null count is optional in the Parquet format, and some writers omit
+/// it. A scan that reads a missing null count as zero prunes this row group
+/// for `s['a'] IS NULL` and loses a row.
+///
+/// The Arrow writer always writes the null count. So this function writes the
+/// file with the Arrow writer, then writes the footer again without the null
+/// count.
 fn struct_file_without_null_count() -> NamedTempFile {
     let a = Field::new("a", DataType::Int64, true);
     let schema = Arc::new(Schema::new(vec![Field::new(
