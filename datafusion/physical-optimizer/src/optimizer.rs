@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use crate::aggregate_statistics::AggregateStatistics;
 use crate::combine_partial_final_agg::CombinePartialFinalAggregate;
-use crate::dictionary_aggregation::DictionaryPreservation;
 use crate::eliminate_constant_join::EliminateConstantJoin;
 use crate::ensure_coop::EnsureCooperative;
 use crate::ensure_requirements::EnsureRequirements;
@@ -185,8 +184,7 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// | `aggregate_statistics`         | [`AggregateStatistics`]          | Answers some aggregates from exact statistics without scanning data.                          |
 /// | `EliminateConstantJoin`        | [`EliminateConstantJoin`]        | Replaces inner joins against a single row of literals with a filter.                          |
 /// | `join_selection`               | [`JoinSelection`]                | Chooses the join implementation, build side, and partition mode.                              |
-/// | `LimitedDistinctAggregation`   | [`LimitedDistinctAggregation`]   | Pushes limit hints into grouped distinct-style aggregations.                                  |
-/// | `DictionaryPreservation(Aggregation)` | [`DictionaryPreservation`] | Preserves profitable file-native dictionaries through supported aggregations.                 |
+/// | `LimitedDistinctAggregation`   | [`LimitedDistinctAggregation`]   | Pushes distinct limit hints and preserves profitable dictionaries through grouped aggregates. |
 /// | `FilterPushdown`               | [`FilterPushdown`]               | Pushes static filters toward data sources (pre-optimization phase).                           |
 /// | `WindowTopN`                   | [`WindowTopN`]                   | Replaces row-number window and filter patterns with per-partition TopK.                       |
 /// | `EnsureRequirements`           | [`EnsureRequirements`]           | Inserts the repartitioning and sorting needed to meet distribution and ordering requirements. |
@@ -199,8 +197,7 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// | `HashJoinBuffering`            | [`HashJoinBuffering`]            | Buffers the probe side of hash joins so it is polled before the build side finishes.          |
 /// | `LimitPushdown`                | [`LimitPushdown`]                | Pushes limits into child operators or fetch-enabled variants.                                 |
 /// | `TopKRepartition`              | [`TopKRepartition`]              | Pushes TopK below hash repartition when the partition key is a prefix of the sort key.        |
-/// | `ProjectionPushdown`           | [`ProjectionPushdown`]           | Pushes projections again after limit and TopK rewrites (late pass).                           |
-/// | `DictionaryPreservation(Filter)` | [`DictionaryPreservation`]     | Preserves profitable file-native dictionaries through supported filters.                      |
+/// | `ProjectionPushdown`           | [`ProjectionPushdown`]           | Pushes projections again and preserves profitable dictionaries through supported filters.    |
 /// | `PushdownSort`                 | [`PushdownSort`]                 | Pushes sort requirements into data sources that can return sorted output.                     |
 /// | `EnsureCooperative`            | [`EnsureCooperative`]            | Wraps non-cooperative operators so long-running tasks yield.                                  |
 /// | `FilterPushdown(Post)`         | [`FilterPushdown`]               | Pushes dynamic filters once plan references stop moving (post-optimization phase).            |
@@ -240,14 +237,10 @@ impl PhysicalOptimizer {
             // local sorting steps to meet distribution and ordering requirements. Therefore, it
             // should run before EnsureRequirements.
             Arc::new(JoinSelection::new()),
-            // The LimitedDistinctAggregation rule should be applied before EnsureRequirements,
-            // as that rule may inject other operations in between the different AggregateExecs.
-            // Applying the rule early means only directly-connected AggregateExecs must be examined.
-            Arc::new(LimitedDistinctAggregation::new()),
-            // Preserve eligible Parquet dictionaries through grouped hash
-            // aggregation before distribution requirements insert exchanges
-            // between partial and final aggregates.
-            Arc::new(DictionaryPreservation::new()),
+            // Aggregate rewrites run before EnsureRequirements, which may inject
+            // exchanges between partial and final aggregates. Keep dictionary
+            // preservation in this existing traversal to avoid another full-plan pass.
+            Arc::new(LimitedDistinctAggregation::new_with_dictionary_preservation()),
             // The FilterPushdown rule tries to push down filters as far as it can.
             // For example, it will push down filtering from a `FilterExec` to `DataSourceExec`.
             // Note that this does not push down dynamic filters (such as those created by a `SortExec` operator in TopK mode),
@@ -318,11 +311,11 @@ impl PhysicalOptimizer {
             // sequential projections can merge into one. Even if these two cases
             // are not present, the load of executors such as join or union will be
             // reduced by narrowing their input tables.
-            Arc::new(ProjectionPushdown::new()),
             // ProjectionPushdown makes it explicit when a predicate column is
-            // discarded by FilterExec. Run after LimitPushdown so a fetch or
-            // scan limit introduced there keeps the rewrite disabled.
-            Arc::new(DictionaryPreservation::new_filter_pass()),
+            // discarded by FilterExec. Preserve eligible dictionaries in this
+            // existing late traversal, after limit pushdown has made fetch and
+            // scan limits visible.
+            Arc::new(ProjectionPushdown::new_with_dictionary_preservation()),
             // PushdownSort: Detect sorts that can be pushed down to data sources.
             Arc::new(PushdownSort::new()),
             Arc::new(EnsureCooperative::new()),

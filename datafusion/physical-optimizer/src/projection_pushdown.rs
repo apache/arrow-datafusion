@@ -8,6 +8,8 @@
 //! projection reaches a source, it can even disappear from the plan entirely.
 
 use crate::PhysicalOptimizerRule;
+use crate::dictionary_aggregation::DictionaryPreservation;
+use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
 use arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion_common::alias::AliasGenerator;
 use std::collections::HashSet;
@@ -42,18 +44,26 @@ use datafusion_physical_plan::{
 #[derive(Default, Debug)]
 pub struct ProjectionPushdown {}
 
+#[derive(Debug)]
+pub(crate) struct ProjectionPushdownWithDictionaryPreservation;
+
 impl ProjectionPushdown {
     #[expect(missing_docs)]
     pub fn new() -> Self {
         Self {}
     }
-}
 
-impl PhysicalOptimizerRule for ProjectionPushdown {
-    fn optimize(
-        &self,
+    /// Create the late projection pass that also preserves profitable
+    /// file-native dictionaries through supported filters.
+    pub(crate) fn new_with_dictionary_preservation()
+    -> ProjectionPushdownWithDictionaryPreservation {
+        ProjectionPushdownWithDictionaryPreservation
+    }
+
+    fn optimize_impl(
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        context: &dyn PhysicalOptimizerContext,
+        preserve_dictionaries: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let alias_generator = AliasGenerator::new();
         let plan = plan
@@ -74,13 +84,72 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // narrows and holds a computed one. `RepartitionExec` declines both, it
         // is not removable because it renames, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
+        let preserve_dictionaries = preserve_dictionaries
+            && context
+                .config_options()
+                .optimizer
+                .enable_dictionary_preservation
+            && context.config_options().execution.collect_statistics;
         plan.transform_down(|plan| {
-            Ok(match try_split_leaf_projection(&plan)? {
-                Some(new_plan) => Transformed::yes(new_plan),
-                None => Transformed::no(plan),
-            })
+            if let Some(new_plan) = try_split_leaf_projection(&plan)? {
+                return Ok(Transformed::yes(new_plan));
+            }
+            Ok(
+                match preserve_dictionaries
+                    .then(|| DictionaryPreservation::try_rewrite_filter(&plan, context))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(rewritten) => Transformed::yes(rewritten),
+                    None => Transformed::no(plan),
+                },
+            )
         })
         .data()
+    }
+}
+
+impl PhysicalOptimizerRule for ProjectionPushdown {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Self::optimize_impl(plan, context, false)
+    }
+
+    fn name(&self) -> &str {
+        "ProjectionPushdown"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        ProjectionPushdown::optimize_impl(plan, context, true)
     }
 
     fn name(&self) -> &str {

@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use datafusion_catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::{Precision, is_known_empty};
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
     Constraints, DFSchema, PhysicalFileStatistics, SchemaExt, SplitPoint, Statistics,
     internal_datafusion_err, plan_err, project_schema,
@@ -61,6 +62,23 @@ pub struct ListFilesResult {
     pub grouped_by_partition: bool,
     /// Boundaries between file groups, empty unless `grouped_by_partition` is true.
     pub partition_split_points: Vec<SplitPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictionaryFilterUse {
+    Unreferenced,
+    Supported,
+    Unsupported,
+}
+
+impl DictionaryFilterUse {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::Supported, _) | (_, Self::Supported) => Self::Supported,
+            (Self::Unreferenced, Self::Unreferenced) => Self::Unreferenced,
+        }
+    }
 }
 
 /// Built in [`TableProvider`] that reads data from one or more files as a single table.
@@ -628,45 +646,52 @@ impl TableProvider for ListingTable {
 }
 
 impl ListingTable {
-    fn filter_supports_dictionary_column(expr: &Expr, column_name: &str) -> bool {
-        if !expr
-            .column_refs()
-            .iter()
-            .any(|column| column.name == column_name)
-        {
-            return true;
-        }
-
+    fn filter_dictionary_use(expr: &Expr, column_name: &str) -> DictionaryFilterUse {
+        let references_column = |expr: &Expr| {
+            expr.exists(|expr| {
+                Ok(matches!(expr, Expr::Column(column) if column.name == column_name))
+            })
+            .expect("logical expression column search is infallible")
+        };
         match expr {
             Expr::BinaryExpr(binary) => match binary.op {
                 Operator::And | Operator::Or => {
-                    Self::filter_supports_dictionary_column(
-                        binary.left.as_ref(),
-                        column_name,
-                    ) && Self::filter_supports_dictionary_column(
-                        binary.right.as_ref(),
-                        column_name,
-                    )
+                    Self::filter_dictionary_use(binary.left.as_ref(), column_name)
+                        .combine(Self::filter_dictionary_use(
+                            binary.right.as_ref(),
+                            column_name,
+                        ))
                 }
                 Operator::Eq => {
                     let is_column = |expr: &Expr| matches!(expr, Expr::Column(column) if column.name == column_name);
-                    (is_column(binary.left.as_ref())
+                    if (is_column(binary.left.as_ref())
                         && matches!(binary.right.as_ref(), Expr::Literal(_, _)))
                         || (is_column(binary.right.as_ref())
                             && matches!(binary.left.as_ref(), Expr::Literal(_, _)))
+                    {
+                        DictionaryFilterUse::Supported
+                    } else if references_column(expr) {
+                        DictionaryFilterUse::Unsupported
+                    } else {
+                        DictionaryFilterUse::Unreferenced
+                    }
                 }
-                _ => false,
+                _ if references_column(expr) => DictionaryFilterUse::Unsupported,
+                _ => DictionaryFilterUse::Unreferenced,
             },
-            Expr::InList(in_list) => {
-                !in_list.negated
+            Expr::InList(in_list)
+                if !in_list.negated
                     && !in_list.list.is_empty()
                     && matches!(in_list.expr.as_ref(), Expr::Column(column) if column.name == column_name)
                     && in_list
                         .list
                         .iter()
-                        .all(|expr| matches!(expr, Expr::Literal(_, _)))
+                        .all(|expr| matches!(expr, Expr::Literal(_, _))) =>
+            {
+                DictionaryFilterUse::Supported
             }
-            _ => false,
+            _ if references_column(expr) => DictionaryFilterUse::Unsupported,
+            _ => DictionaryFilterUse::Unreferenced,
         }
     }
 
@@ -676,10 +701,9 @@ impl ListingTable {
         projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> Vec<usize> {
-        if !state
-            .config_options()
-            .optimizer
-            .enable_dictionary_preservation
+        let options = state.config_options();
+        if !options.execution.collect_statistics
+            || !options.optimizer.enable_dictionary_preservation
         {
             return vec![];
         }
@@ -707,7 +731,8 @@ impl ListingTable {
         columns.retain(|index| {
             file_fields.get(*index).is_some_and(|field| {
                 filters.iter().all(|filter| {
-                    Self::filter_supports_dictionary_column(filter, field.name())
+                    Self::filter_dictionary_use(filter, field.name())
+                        != DictionaryFilterUse::Unsupported
                 })
             })
         });
@@ -1627,26 +1652,36 @@ mod tests {
     fn dictionary_filter_support_matches_tpch_candidates() {
         use datafusion_expr::{col, lit};
 
-        assert!(!ListingTable::filter_supports_dictionary_column(
-            &col("p_type").not_like(lit("MEDIUM POLISHED%")),
-            "p_type"
-        ));
+        assert_eq!(
+            ListingTable::filter_dictionary_use(
+                &col("p_type").not_like(lit("MEDIUM POLISHED%")),
+                "p_type"
+            ),
+            DictionaryFilterUse::Unsupported
+        );
 
         let q19_filter = col("l_shipinstruct")
             .eq(lit("DELIVER IN PERSON"))
             .and(col("l_shipmode").in_list(vec![lit("AIR"), lit("AIR REG")], false));
-        assert!(ListingTable::filter_supports_dictionary_column(
-            &q19_filter,
-            "l_shipinstruct"
-        ));
-        assert!(ListingTable::filter_supports_dictionary_column(
-            &q19_filter,
-            "l_shipmode"
-        ));
-        assert!(!ListingTable::filter_supports_dictionary_column(
-            &col("l_shipmode").in_list(vec![lit("AIR")], true),
-            "l_shipmode"
-        ));
+        assert_eq!(
+            ListingTable::filter_dictionary_use(&q19_filter, "l_shipinstruct"),
+            DictionaryFilterUse::Supported
+        );
+        assert_eq!(
+            ListingTable::filter_dictionary_use(&q19_filter, "l_shipmode"),
+            DictionaryFilterUse::Supported
+        );
+        assert_eq!(
+            ListingTable::filter_dictionary_use(&q19_filter, "unused"),
+            DictionaryFilterUse::Unreferenced
+        );
+        assert_eq!(
+            ListingTable::filter_dictionary_use(
+                &col("l_shipmode").in_list(vec![lit("AIR")], true),
+                "l_shipmode"
+            ),
+            DictionaryFilterUse::Unsupported
+        );
     }
 
     /// Helper to create a PhysicalSortExpr

@@ -11,8 +11,10 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{JoinSide, JoinType, PhysicalFileStatistics, Result, Statistics};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{JoinType, PhysicalFileStatistics, Result, Statistics};
 use datafusion_datasource::file::try_rewrite_dictionary_filter_predicate;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
@@ -22,13 +24,11 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, InListExpr, Literal,
 };
-use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, aggregate_expressions,
 };
 use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion_physical_plan::joins::HashJoinExec;
-use datafusion_physical_plan::joins::utils::build_join_schema;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::statistics::StatisticsArgs;
 use datafusion_physical_plan::{
@@ -68,6 +68,23 @@ const MIN_FILTER_VALUE_WORK_BYTES: usize = 32 * 1024 * 1024;
 enum DictionaryUse {
     Aggregate,
     Filter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterCandidateUse {
+    Unreferenced,
+    Supported,
+    Unsupported,
+}
+
+impl FilterCandidateUse {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::Supported, _) | (_, Self::Supported) => Self::Supported,
+            (Self::Unreferenced, Self::Unreferenced) => Self::Unreferenced,
+        }
+    }
 }
 
 impl DictionaryUse {
@@ -118,6 +135,8 @@ struct GroupColumn {
     scan_path: Vec<usize>,
     /// Whether the scan-to-aggregate path contains a `FilterExec`.
     has_filter_exec: bool,
+    /// Whether the scan-to-aggregate path contains a `HashJoinExec`.
+    has_join_exec: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +146,8 @@ struct ScanTarget {
     scan_path: Vec<usize>,
     /// Whether the traced path contains a `FilterExec`.
     has_filter_exec: bool,
+    /// Whether the traced path contains a `HashJoinExec`.
+    has_join_exec: bool,
 }
 
 impl ScanTarget {
@@ -156,7 +177,18 @@ impl DictionaryPreservation {
         }
     }
 
-    fn try_rewrite_aggregate(
+    fn try_rewrite_plan_node(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        match self.phase {
+            DictionaryPhase::Aggregation => Self::try_rewrite_aggregate(plan, context),
+            DictionaryPhase::Filter => Self::try_rewrite_filter(plan, context),
+        }
+    }
+
+    pub(crate) fn try_rewrite_aggregate(
         plan: &Arc<dyn ExecutionPlan>,
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -182,7 +214,7 @@ impl DictionaryPreservation {
         }
     }
 
-    fn try_rewrite_filter(
+    pub(crate) fn try_rewrite_filter(
         plan: &Arc<dyn ExecutionPlan>,
         _context: &dyn PhysicalOptimizerContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -212,28 +244,34 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
-        let mut input_indices: Vec<_> = collect_columns(filter.predicate())
-            .into_iter()
-            .map(|column| column.index())
-            .collect();
-        input_indices.sort_unstable();
-        input_indices.dedup();
-
         let input_schema = filter.input().schema();
         let source_predicate = config.file_source.filter();
+        let projected_input_indices: HashSet<_> = projection.iter().copied().collect();
+        // ProjectionPushdown leaves a direct scan input containing only output
+        // and predicate columns. Start with its discarded string fields so the
+        // cost gates can reject cheap scans without walking a large predicate.
+        // The use classifier below removes any conservative extras.
+        let candidate_input_indices: Vec<_> = input_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(input_index, field)| {
+                (!projected_input_indices.contains(&input_index)
+                    && field.data_type() == &DataType::Utf8View)
+                    .then_some(input_index)
+            })
+            .collect();
+        if candidate_input_indices.is_empty() {
+            return Ok(None);
+        }
+
+        let scan_table_indices =
+            Self::scan_table_indices(config, &candidate_input_indices);
         let mut candidates = vec![];
-        for input_index in input_indices {
-            // ProjectionPushdown embeds the output projection into FilterExec.
-            // A candidate is safe only when the filter is its last consumer.
-            if projection.contains(&input_index)
-                || input_schema
-                    .fields()
-                    .get(input_index)
-                    .is_none_or(|field| field.data_type() != &DataType::Utf8View)
-            {
-                continue;
-            }
-            let Some(table_index) = Self::scan_table_index(config, input_index) else {
+        for (input_index, table_index) in
+            candidate_input_indices.into_iter().zip(scan_table_indices)
+        {
+            let Some(table_index) = table_index else {
                 continue;
             };
             // Reject obviously ineligible columns before validating the full scan.
@@ -261,16 +299,16 @@ impl DictionaryPreservation {
             )
         });
         // Apply the scan-wide work gate before walking a potentially large
-        // predicate once for each surviving candidate column.
+        // predicate again for each surviving candidate column.
         let table_indices: Vec<_> = candidates
             .into_iter()
             .filter_map(|(input_index, table_index)| {
-                (Self::candidate_has_supported_filter_use(
-                    filter.predicate(),
-                    input_index,
-                ) && source_predicate.as_ref().is_none_or(|predicate| {
-                    Self::candidate_has_supported_filter_use(predicate, table_index)
-                }))
+                (Self::candidate_filter_use(filter.predicate(), input_index)
+                    == FilterCandidateUse::Supported
+                    && source_predicate.as_ref().is_none_or(|predicate| {
+                        Self::candidate_filter_use(predicate, table_index)
+                            != FilterCandidateUse::Unsupported
+                    }))
                 .then_some(table_index)
             })
             .collect();
@@ -291,45 +329,52 @@ impl DictionaryPreservation {
         Ok(Some(rewritten))
     }
 
-    fn scan_table_index(config: &FileScanConfig, output_index: usize) -> Option<usize> {
+    fn scan_table_indices(
+        config: &FileScanConfig,
+        output_indices: &[usize],
+    ) -> Vec<Option<usize>> {
         let Some(projection) = config.file_source.projection() else {
-            return Some(output_index);
+            return output_indices.iter().copied().map(Some).collect();
         };
-        let target = projection.as_ref().get(output_index)?;
-        let column = target.expr.downcast_ref::<Column>()?;
-        let table_index = column.index();
-        (projection
+
+        let table_indices: Vec<_> = output_indices
             .iter()
-            .filter(|expr| {
-                expr.expr
-                    .downcast_ref::<Column>()
-                    .is_some_and(|column| column.index() == table_index)
+            .map(|output_index| {
+                projection
+                    .as_ref()
+                    .get(*output_index)
+                    .and_then(|expr| expr.expr.downcast_ref::<Column>())
+                    .map(Column::index)
             })
-            .count()
-            == 1)
-            .then_some(table_index)
+            .collect();
+        let requested_table_indices: HashSet<_> =
+            table_indices.iter().flatten().copied().collect();
+        let mut counts = HashMap::with_capacity(table_indices.len());
+        for table_index in projection.iter().filter_map(|expr| {
+            expr.expr
+                .downcast_ref::<Column>()
+                .map(Column::index)
+                .filter(|index| requested_table_indices.contains(index))
+        }) {
+            *counts.entry(table_index).or_insert(0usize) += 1;
+        }
+        table_indices
+            .into_iter()
+            .map(|table_index| {
+                table_index.filter(|table_index| counts.get(table_index) == Some(&1))
+            })
+            .collect()
     }
 
-    fn candidate_has_supported_filter_use(
+    fn candidate_filter_use(
         expr: &Arc<dyn PhysicalExpr>,
         candidate_index: usize,
-    ) -> bool {
-        let references_candidate = collect_columns(expr)
-            .iter()
-            .any(|column| column.index() == candidate_index);
-        if !references_candidate {
-            return true;
-        }
-
+    ) -> FilterCandidateUse {
         if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
             return match binary.op() {
                 Operator::And | Operator::Or => {
-                    Self::candidate_has_supported_filter_use(
-                        binary.left(),
-                        candidate_index,
-                    ) && Self::candidate_has_supported_filter_use(
-                        binary.right(),
-                        candidate_index,
+                    Self::candidate_filter_use(binary.left(), candidate_index).combine(
+                        Self::candidate_filter_use(binary.right(), candidate_index),
                     )
                 }
                 Operator::Eq => {
@@ -337,16 +382,26 @@ impl DictionaryPreservation {
                         expr.downcast_ref::<Column>()
                             .is_some_and(|column| column.index() == candidate_index)
                     };
-                    (is_candidate(binary.left())
+                    if (is_candidate(binary.left())
                         && binary.right().downcast_ref::<Literal>().is_some())
                         || (is_candidate(binary.right())
                             && binary.left().downcast_ref::<Literal>().is_some())
+                    {
+                        FilterCandidateUse::Supported
+                    } else if Self::expression_references_column(expr, candidate_index) {
+                        FilterCandidateUse::Unsupported
+                    } else {
+                        FilterCandidateUse::Unreferenced
+                    }
                 }
-                _ => false,
+                _ if Self::expression_references_column(expr, candidate_index) => {
+                    FilterCandidateUse::Unsupported
+                }
+                _ => FilterCandidateUse::Unreferenced,
             };
         }
 
-        expr.downcast_ref::<InListExpr>().is_some_and(|in_list| {
+        if expr.downcast_ref::<InListExpr>().is_some_and(|in_list| {
             !in_list.negated()
                 && !in_list.list().is_empty()
                 && in_list
@@ -357,7 +412,37 @@ impl DictionaryPreservation {
                     .list()
                     .iter()
                     .all(|expr| expr.downcast_ref::<Literal>().is_some())
+        }) {
+            FilterCandidateUse::Supported
+        } else if Self::expression_references_column(expr, candidate_index) {
+            FilterCandidateUse::Unsupported
+        } else {
+            FilterCandidateUse::Unreferenced
+        }
+    }
+
+    fn expression_references_column(
+        expr: &Arc<dyn PhysicalExpr>,
+        column_index: usize,
+    ) -> bool {
+        expr.exists(|expr| {
+            Ok(expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column.index() == column_index))
         })
+        .expect("expression column search is infallible")
+    }
+
+    fn expression_references_any_column(
+        expr: &Arc<dyn PhysicalExpr>,
+        column_indices: &HashSet<usize>,
+    ) -> bool {
+        expr.exists(|expr| {
+            Ok(expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column_indices.contains(&column.index())))
+        })
+        .expect("expression column search is infallible")
     }
 
     fn rewrite_aggregate_chain(
@@ -394,23 +479,87 @@ impl DictionaryPreservation {
                     .data_source()
                     .downcast_ref::<FileScanConfig>()
                     .expect("group column lineage ends at a file scan");
-                if config.limit.is_some()
-                    || !Self::first_file_may_be_profitable(
+                config.limit.is_none()
+                    && Self::first_file_may_be_profitable(
                         config,
                         column.table_index,
                         DictionaryUse::Aggregate,
                     )
-                    || config.file_source.exact_filter().is_some()
-                {
-                    return false;
+                    && config.file_source.exact_filter().is_none()
+            })
+            .collect();
+        if group_columns.is_empty() {
+            return Ok(None);
+        }
+
+        let mut physical_files_by_scan = HashMap::new();
+        let group_columns: Vec<_> = group_columns
+            .into_iter()
+            .filter(|column| {
+                if column.has_join_exec {
+                    return true;
                 }
-                config.file_source.filter().is_none_or(|predicate| {
-                    !collect_columns(&predicate)
-                        .iter()
-                        .any(|candidate| candidate.index() == column.table_index)
+                let scan = column
+                    .scan
+                    .downcast_ref::<DataSourceExec>()
+                    .expect("group column lineage ends at a data source");
+                let config = scan
+                    .data_source()
+                    .downcast_ref::<FileScanConfig>()
+                    .expect("group column lineage ends at a file scan");
+                let physical_files = physical_files_by_scan
+                    .entry(std::ptr::from_ref(config))
+                    .or_insert_with(|| Self::unique_physical_file_statistics(config));
+                physical_files.as_deref().is_some_and(|physical_files| {
+                    Self::aggregate_candidate_can_meet_cost_with_scan_rows(
+                        physical_files,
+                        column.table_index,
+                    )
                 })
             })
             .collect();
+        if group_columns.is_empty() {
+            return Ok(None);
+        }
+
+        // Prove the surviving columns are not evaluated by an intervening
+        // filter before computing fallible aggregate-input statistics.
+        // The scan-row upper bound above keeps this walk off cheap rejected
+        // paths without changing which candidates can be accepted.
+        let mut validated_group_columns = Vec::with_capacity(group_columns.len());
+        for column in group_columns {
+            let Some(target) = Self::trace_group_column(
+                raw_agg.input(),
+                column.aggregate_input_index,
+                true,
+            )?
+            else {
+                continue;
+            };
+            if target.table_index != column.table_index
+                || target.scan_path != column.scan_path
+                || target.has_filter_exec != column.has_filter_exec
+                || target.has_join_exec != column.has_join_exec
+                || !Arc::ptr_eq(&target.scan, &column.scan)
+            {
+                continue;
+            }
+            let scan = target
+                .scan
+                .downcast_ref::<DataSourceExec>()
+                .expect("group column lineage ends at a data source");
+            let config = scan
+                .data_source()
+                .downcast_ref::<FileScanConfig>()
+                .expect("group column lineage ends at a file scan");
+            if config.file_source.filter().is_some_and(|predicate| {
+                Self::expression_references_column(&predicate, target.table_index)
+            }) {
+                continue;
+            }
+            validated_group_columns.push(column);
+        }
+        let group_columns = validated_group_columns;
         if group_columns.is_empty() {
             return Ok(None);
         }
@@ -424,7 +573,6 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
-        let mut physical_files_by_scan = HashMap::new();
         let group_columns: Vec<_> = group_columns
             .into_iter()
             .filter(|column| {
@@ -568,7 +716,7 @@ impl DictionaryPreservation {
                 continue;
             }
             if let Some(target) =
-                Self::trace_group_column(aggregate.input(), column.index())?
+                Self::trace_group_column(aggregate.input(), column.index(), false)?
             {
                 columns.push(GroupColumn {
                     group_index,
@@ -577,6 +725,7 @@ impl DictionaryPreservation {
                     table_index: target.table_index,
                     scan_path: target.scan_path,
                     has_filter_exec: target.has_filter_exec,
+                    has_join_exec: target.has_join_exec,
                 });
             }
         }
@@ -588,6 +737,7 @@ impl DictionaryPreservation {
     fn trace_group_column(
         plan: &Arc<dyn ExecutionPlan>,
         output_index: usize,
+        validate_filter_use: bool,
     ) -> Result<Option<ScanTarget>> {
         if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
             let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
@@ -626,6 +776,7 @@ impl DictionaryPreservation {
                 table_index,
                 scan_path: vec![],
                 has_filter_exec: false,
+                has_join_exec: false,
             }));
         }
 
@@ -637,15 +788,20 @@ impl DictionaryPreservation {
                 return Ok(None);
             };
             let input_index = column.index();
+            // Projection expressions are normally short. Validate them during
+            // the cheap lineage pass so an unsafe candidate cannot trigger a
+            // scan-wide physical-statistics walk first.
             if projection.expr().iter().enumerate().any(|(index, expr)| {
                 index != output_index
-                    && collect_columns(&expr.expr)
-                        .iter()
-                        .any(|column| column.index() == input_index)
+                    && Self::expression_references_column(&expr.expr, input_index)
             }) {
                 return Ok(None);
             }
-            let target = Self::trace_group_column(projection.input(), input_index)?;
+            let target = Self::trace_group_column(
+                projection.input(),
+                input_index,
+                validate_filter_use,
+            )?;
             return Ok(target.map(|target| target.prepend_child(0)));
         }
 
@@ -670,13 +826,16 @@ impl DictionaryPreservation {
                 }
                 None => output_index,
             };
-            if collect_columns(filter.predicate())
-                .iter()
-                .any(|column| column.index() == input_index)
+            if validate_filter_use
+                && Self::expression_references_column(filter.predicate(), input_index)
             {
                 return Ok(None);
             }
-            let target = Self::trace_group_column(filter.input(), input_index)?;
+            let target = Self::trace_group_column(
+                filter.input(),
+                input_index,
+                validate_filter_use,
+            )?;
             return Ok(target.map(|mut target| {
                 target.has_filter_exec = true;
                 target.prepend_child(0)
@@ -707,40 +866,43 @@ impl DictionaryPreservation {
                 }
                 None => output_index,
             };
-            let (_, column_indices) = build_join_schema(
-                join.left().schema().as_ref(),
-                join.right().schema().as_ref(),
-                join.join_type(),
-            );
-            let Some(column_index) = column_indices.get(join_output_index) else {
-                return Ok(None);
-            };
-            let (input, child_index, is_join_key) = match column_index.side {
-                JoinSide::Left => (
-                    join.left(),
-                    0,
-                    join.on().iter().any(|(left, _)| {
-                        collect_columns(left)
-                            .iter()
-                            .any(|column| column.index() == column_index.index)
-                    }),
-                ),
-                JoinSide::Right => (
-                    join.right(),
-                    1,
-                    join.on().iter().any(|(_, right)| {
-                        collect_columns(right)
-                            .iter()
-                            .any(|column| column.index() == column_index.index)
-                    }),
-                ),
-                JoinSide::None => return Ok(None),
-            };
+            // Inner-join output columns are the left columns followed by the
+            // right columns. Other join types are rejected above.
+            let left_len = join.left().schema().fields().len();
+            let right_len = join.right().schema().fields().len();
+            let (input, child_index, input_index, is_join_key) =
+                if join_output_index < left_len {
+                    (
+                        join.left(),
+                        0,
+                        join_output_index,
+                        join.on().iter().any(|(left, _)| {
+                            Self::expression_references_column(left, join_output_index)
+                        }),
+                    )
+                } else {
+                    let right_index = join_output_index - left_len;
+                    if right_index >= right_len {
+                        return Ok(None);
+                    }
+                    (
+                        join.right(),
+                        1,
+                        right_index,
+                        join.on().iter().any(|(_, right)| {
+                            Self::expression_references_column(right, right_index)
+                        }),
+                    )
+                };
             if is_join_key {
                 return Ok(None);
             }
-            let target = Self::trace_group_column(input, column_index.index)?;
-            return Ok(target.map(|target| target.prepend_child(child_index)));
+            let target =
+                Self::trace_group_column(input, input_index, validate_filter_use)?;
+            return Ok(target.map(|mut target| {
+                target.has_join_exec = true;
+                target.prepend_child(child_index)
+            }));
         }
 
         // Repartitions and every other unrecognized node are rejected until
@@ -934,9 +1096,7 @@ impl DictionaryPreservation {
         column_indices: &HashSet<usize>,
     ) -> Result<bool> {
         let references_candidate = |expr: &Arc<dyn PhysicalExpr>| {
-            collect_columns(expr)
-                .iter()
-                .any(|column| column_indices.contains(&column.index()))
+            Self::expression_references_any_column(expr, column_indices)
         };
         let aggregate_expressions = aggregate_expressions(
             aggregate.aggr_expr(),
@@ -1083,6 +1243,46 @@ impl DictionaryPreservation {
         })
     }
 
+    fn physical_file_rows(
+        physical_files: &[Arc<PhysicalFileStatistics>],
+    ) -> Option<usize> {
+        physical_files.iter().try_fold(0usize, |total, physical| {
+            total.checked_add(physical.num_rows?)
+        })
+    }
+
+    fn aggregate_candidate_can_meet_cost_with_scan_rows(
+        physical_files: &[Arc<PhysicalFileStatistics>],
+        table_index: usize,
+    ) -> bool {
+        let Some(rows) = Self::physical_file_rows(physical_files) else {
+            // This is only a reject-only upper-bound check. Missing or
+            // overflowing footer row counts do not prove the exact
+            // aggregate-input row count is unprofitable.
+            return true;
+        };
+        let Some(distinct_count) =
+            Self::dictionary_distinct_count_upper_bound_with_physical_files(
+                physical_files,
+                table_index,
+            )
+        else {
+            return false;
+        };
+        // Without an intervening join, no filter or projection can increase
+        // the scan's row count. Use the most favorable null-group assumption
+        // as a reject-only upper bound; the exact aggregate-input statistics
+        // remain the acceptance gate below.
+        let may_have_null = distinct_count == 0;
+        Self::has_sufficient_aggregation_heaviness(rows, distinct_count, may_have_null)
+            && Self::is_profitable_with_physical_files(
+                physical_files,
+                table_index,
+                Some(rows),
+                DictionaryUse::Aggregate,
+            )
+    }
+
     fn has_sufficient_aggregation_heaviness(
         rows: usize,
         distinct_count: usize,
@@ -1126,11 +1326,6 @@ impl DictionaryPreservation {
         input_rows: Option<usize>,
         dictionary_use: DictionaryUse,
     ) -> bool {
-        let footer_rows = || {
-            physical_files.iter().try_fold(0usize, |total, physical| {
-                total.checked_add(physical.num_rows?)
-            })
-        };
         let input_rows = match dictionary_use {
             DictionaryUse::Aggregate => {
                 let Some(input_rows) = input_rows else {
@@ -1144,7 +1339,7 @@ impl DictionaryPreservation {
                 }
                 // Footer rows provide a stable file-size heuristic for the
                 // filter-only path, while hosted benchmarks remain the gate.
-                let Some(input_rows) = footer_rows() else {
+                let Some(input_rows) = Self::physical_file_rows(physical_files) else {
                     return false;
                 };
                 input_rows
@@ -1179,9 +1374,8 @@ impl DictionaryPreservation {
         let work_bytes_per_row =
             dictionary_use.work_bytes_per_row(min_value_bytes_per_row);
         saw_file
-            && input_rows
-                .checked_mul(work_bytes_per_row)
-                .is_some_and(|bytes| bytes >= dictionary_use.min_work_bytes())
+            && work_bytes_per_row > 0
+            && input_rows >= dictionary_use.min_work_bytes().div_ceil(work_bytes_per_row)
     }
 
     fn restore_output_schema(
@@ -1241,14 +1435,29 @@ impl PhysicalOptimizerRule for DictionaryPreservation {
         {
             return Ok(plan);
         }
-        plan.transform_down(|plan| {
-            let rewritten = match self.phase {
-                DictionaryPhase::Aggregation => {
-                    Self::try_rewrite_aggregate(&plan, context)?
-                }
-                DictionaryPhase::Filter => Self::try_rewrite_filter(&plan, context)?,
+        // A read-only walk avoids cloning and rebuilding child lists for the
+        // common no-op case. Cache the first rewrite so queries with an
+        // applicable candidate do not repeat its metadata and cost checks.
+        let mut first_rewrite = None;
+        plan.apply(|candidate| {
+            let Some(rewritten) = self.try_rewrite_plan_node(candidate, context)? else {
+                return Ok(TreeNodeRecursion::Continue);
             };
-            Ok(match rewritten {
+            first_rewrite = Some((Arc::clone(candidate), rewritten));
+            Ok(TreeNodeRecursion::Stop)
+        })?;
+        let Some((first_original, first_rewritten)) = first_rewrite else {
+            return Ok(plan);
+        };
+        let mut first_rewritten = Some(first_rewritten);
+
+        plan.transform_down(|plan| {
+            if Arc::ptr_eq(&plan, &first_original) {
+                if let Some(rewritten) = first_rewritten.take() {
+                    return Ok(Transformed::yes(rewritten));
+                }
+            }
+            Ok(match self.try_rewrite_plan_node(&plan, context)? {
                 Some(rewritten) => Transformed::yes(rewritten),
                 None => Transformed::no(plan),
             })
@@ -1275,7 +1484,8 @@ mod tests {
     use arrow::datatypes::{Field, Int32Type, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion_common::{
-        ColumnStatistics, NullEquality, PhysicalColumnStatistics, ScalarValue, Statistics,
+        ColumnStatistics, JoinSide, NullEquality, PhysicalColumnStatistics, ScalarValue,
+        Statistics,
     };
     use datafusion_datasource::PartitionedFile;
     use datafusion_datasource::file::FileSource;
@@ -1868,6 +2078,29 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_all_applicable_nodes_after_preflight() -> Result<()> {
+        use datafusion_physical_plan::union::UnionExec;
+
+        let candidate =
+            aggregate_plan(&[240_000_000], &[Some(12_000_000)], Some(100), true)?;
+        let union = UnionExec::try_new(vec![Arc::clone(&candidate), candidate])?;
+
+        let optimized = optimize(union)?;
+        let union = optimized
+            .downcast_ref::<UnionExec>()
+            .expect("optimizer should preserve the union");
+        assert_eq!(union.inputs().len(), 2);
+        for input in union.inputs() {
+            let scan = rewritten_scan(input);
+            assert!(matches!(
+                scan.file_schema().field(0).data_type(),
+                DataType::Dictionary(_, _)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rewrites_only_columns_that_pass_the_cost_gate() -> Result<()> {
         let plan = aggregate_plan(
             &[240_000_000, 80_000_000],
@@ -1997,6 +2230,125 @@ mod tests {
     }
 
     #[test]
+    fn built_in_aggregation_wrapper_preserves_public_rule_behavior() -> Result<()> {
+        use crate::limited_distinct_aggregation::LimitedDistinctAggregation;
+
+        let plan = aggregate_plan(&[240_000_000], &[Some(12_000_000)], Some(100), true)?;
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = true;
+        config.optimizer.enable_distinct_aggregation_soft_limit = false;
+
+        let public =
+            LimitedDistinctAggregation::new().optimize(Arc::clone(&plan), &config)?;
+        assert!(Arc::ptr_eq(&public, &plan));
+
+        let optimized = LimitedDistinctAggregation::new_with_dictionary_preservation()
+            .optimize(Arc::clone(&plan), &config)?;
+        let scan = rewritten_scan(&optimized);
+        assert!(matches!(
+            scan.file_schema().field(0).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+
+        config.optimizer.enable_dictionary_preservation = false;
+        let disabled = LimitedDistinctAggregation::new_with_dictionary_preservation()
+            .optimize(Arc::clone(&plan), &config)?;
+        assert!(Arc::ptr_eq(&disabled, &plan));
+
+        config.optimizer.enable_dictionary_preservation = true;
+        config.execution.collect_statistics = false;
+        let no_statistics =
+            LimitedDistinctAggregation::new_with_dictionary_preservation()
+                .optimize(Arc::clone(&plan), &config)?;
+        assert!(Arc::ptr_eq(&no_statistics, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_projection_wrapper_preserves_public_rule_behavior() -> Result<()> {
+        use crate::projection_pushdown::ProjectionPushdown;
+
+        let plan = equality_filter_plan(false, MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE)?;
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = true;
+
+        let public = ProjectionPushdown::new().optimize(Arc::clone(&plan), &config)?;
+        let public_scan = find_scan(&public).expect("public rule should retain the scan");
+        assert_eq!(
+            public_scan.file_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+
+        let optimized = ProjectionPushdown::new_with_dictionary_preservation()
+            .optimize(Arc::clone(&plan), &config)?;
+        let scan =
+            find_scan(&optimized).expect("built-in wrapper should retain the scan");
+        assert!(matches!(
+            scan.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+
+        config.optimizer.enable_dictionary_preservation = false;
+        let disabled = ProjectionPushdown::new_with_dictionary_preservation()
+            .optimize(Arc::clone(&plan), &config)?;
+        let disabled_scan =
+            find_scan(&disabled).expect("disabled wrapper should retain the scan");
+        assert_eq!(
+            disabled_scan.file_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+
+        config.optimizer.enable_dictionary_preservation = true;
+        config.execution.collect_statistics = false;
+        let no_statistics = ProjectionPushdown::new_with_dictionary_preservation()
+            .optimize(Arc::clone(&plan), &config)?;
+        let scan = find_scan(&no_statistics)
+            .expect("no-statistics wrapper should retain the scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        Ok(())
+    }
+
+    #[test]
+    fn default_optimizer_runs_fused_filter_pass() -> Result<()> {
+        use crate::optimizer::PhysicalOptimizer;
+
+        let optimize = |mut plan: Arc<dyn ExecutionPlan>,
+                        config: &ConfigOptions|
+         -> Result<Arc<dyn ExecutionPlan>> {
+            for rule in PhysicalOptimizer::new().rules {
+                plan = rule.optimize(plan, config)?;
+            }
+            Ok(plan)
+        };
+
+        let plan = equality_filter_plan(false, MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE)?;
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = true;
+        // Keep the direct FilterExec -> DataSourceExec shape produced when a
+        // scan already has the requested partition count.
+        config.execution.target_partitions = 1;
+        let optimized = optimize(Arc::clone(&plan), &config)?;
+        let scan =
+            find_scan(&optimized).expect("default optimizer should retain the scan");
+        let formatted =
+            datafusion_physical_plan::displayable(optimized.as_ref()).indent(false);
+        assert!(
+            matches!(
+                scan.file_schema().field(1).data_type(),
+                DataType::Dictionary(_, _)
+            ),
+            "expected default optimizer to preserve the dictionary:\n{formatted}"
+        );
+
+        config.optimizer.enable_dictionary_preservation = false;
+        let disabled = optimize(plan, &config)?;
+        let scan =
+            find_scan(&disabled).expect("default optimizer should retain the scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        Ok(())
+    }
+
+    #[test]
     fn aggregate_workload_cost_gate_boundaries() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "group_key",
@@ -2020,7 +2372,7 @@ mod tests {
             Some(rows_at_threshold),
             DictionaryUse::Aggregate,
         ));
-        assert!(!DictionaryPreservation::is_profitable(
+        assert!(DictionaryPreservation::is_profitable(
             config,
             0,
             Some(usize::MAX),
@@ -2048,6 +2400,70 @@ mod tests {
             0,
             Some(rows_at_threshold),
             DictionaryUse::Aggregate,
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_scan_row_precheck_preserves_unknown_upper_bounds() {
+        let mut missing_rows = candidate_physical_statistics(
+            1,
+            0,
+            DataType::Utf8,
+            16,
+            MIN_VALUE_BYTES_PER_PARQUET_BYTE,
+        );
+        missing_rows.num_rows = None;
+        assert!(
+            DictionaryPreservation::aggregate_candidate_can_meet_cost_with_scan_rows(
+                &[Arc::new(missing_rows)],
+                0,
+            )
+        );
+
+        let mut overflowing_rows = candidate_physical_statistics(
+            1,
+            0,
+            DataType::Utf8,
+            16,
+            MIN_VALUE_BYTES_PER_PARQUET_BYTE,
+        );
+        overflowing_rows.num_rows = Some(usize::MAX);
+        let mut extra_row = overflowing_rows.clone();
+        extra_row.num_rows = Some(1);
+        assert!(
+            DictionaryPreservation::aggregate_candidate_can_meet_cost_with_scan_rows(
+                &[Arc::new(overflowing_rows), Arc::new(extra_row)],
+                0,
+            )
+        );
+    }
+
+    #[test]
+    fn rewrites_with_missing_physical_row_count() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group_key",
+            DataType::Utf8View,
+            false,
+        )]));
+        let mut physical_statistics = candidate_physical_statistics(
+            1,
+            0,
+            DataType::Utf8,
+            24,
+            MIN_VALUE_BYTES_PER_PARQUET_BYTE,
+        );
+        physical_statistics.num_rows = None;
+        let file = PartitionedFile::new("data.parquet", 1024)
+            .with_extension(physical_statistics);
+        let scan = scan_plan(Arc::clone(&schema), vec![file], None, None, None)?;
+        let plan = single_group_aggregate(scan, 0)?;
+
+        let optimized = optimize(plan)?;
+        let scan = find_scan(&optimized).expect("rewritten plan should contain scan");
+        assert!(matches!(
+            scan.file_schema().field(0).data_type(),
+            DataType::Dictionary(_, _)
         ));
         Ok(())
     }
@@ -2764,6 +3180,65 @@ mod tests {
     }
 
     #[test]
+    fn skips_unreferenced_filter_candidate() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("candidate", DataType::Utf8View, false),
+            Field::new("filter_key", DataType::Utf8View, false),
+        ]));
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("filter_key", 1)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+                "target".to_string(),
+            )))),
+        )) as Arc<dyn PhysicalExpr>;
+        let file = candidate_file(
+            "data.parquet",
+            2,
+            0,
+            DataType::Utf8,
+            12,
+            MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
+        );
+        let scan =
+            scan_plan(schema, vec![file], None, Some(Arc::clone(&predicate)), None)?;
+        let plan = Arc::new(
+            FilterExecBuilder::new(predicate, scan)
+                .apply_projection(Some(vec![1]))?
+                .build()?,
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized = optimize_filter(Arc::clone(&plan))?;
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_mixed_filter_uses_as_unsupported() {
+        let equality = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("candidate", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+                "target".to_string(),
+            )))),
+        )) as Arc<dyn PhysicalExpr>;
+        let unsupported =
+            Arc::new(IsNotNullExpr::new(Arc::new(Column::new("candidate", 0))))
+                as Arc<dyn PhysicalExpr>;
+        let mixed = Arc::new(BinaryExpr::new(equality, Operator::And, unsupported))
+            as Arc<dyn PhysicalExpr>;
+
+        assert_eq!(
+            DictionaryPreservation::candidate_filter_use(&mixed, 0),
+            FilterCandidateUse::Unsupported
+        );
+        assert_eq!(
+            DictionaryPreservation::candidate_filter_use(&mixed, 1),
+            FilterCandidateUse::Unreferenced
+        );
+    }
+
+    #[test]
     fn skips_filter_rewrite_with_fetch_scan_limit_or_exact_filter() -> Result<()> {
         let base = equality_filter_plan(false, MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE)?;
         let filter = base
@@ -2969,7 +3444,7 @@ mod tests {
         let right = profitable_scan(right_schema);
         let join = Arc::new(HashJoinExec::try_new(
             left,
-            right,
+            Arc::clone(&right),
             vec![(
                 Arc::new(Column::new("join_key", 0)),
                 Arc::new(Column::new("join_key", 0)),
@@ -2981,6 +3456,12 @@ mod tests {
             NullEquality::NullEqualsNothing,
             false,
         )?) as Arc<dyn ExecutionPlan>;
+        let target = DictionaryPreservation::trace_group_column(&join, 0, false)?
+            .expect("projected right payload should trace to its scan");
+        assert!(Arc::ptr_eq(&target.scan, &right));
+        assert_eq!(target.table_index, 1);
+        assert_eq!(target.scan_path, vec![1]);
+        assert!(target.has_join_exec);
         let plan = single_group_aggregate(join, 0)?;
         let optimized = optimize(Arc::clone(&plan))?;
         assert!(Arc::ptr_eq(&optimized, &plan));
