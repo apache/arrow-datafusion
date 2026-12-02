@@ -69,10 +69,19 @@ pub fn serialize_expr(
                 expr_type: Some(ExprType::Alias(alias)),
             }
         }
-        Expr::Literal(value, _) => {
+        Expr::Literal(value, metadata) => {
             let pb_value: protobuf::ScalarValue = value.try_into()?;
+            let expr_type = match metadata {
+                Some(metadata) if !metadata.is_empty() => {
+                    ExprType::LiteralWithMetadata(protobuf::LiteralNode {
+                        value: Some(pb_value),
+                        metadata: metadata.to_hashmap(),
+                    })
+                }
+                _ => ExprType::Literal(pb_value),
+            };
             protobuf::LogicalExprNode {
-                expr_type: Some(ExprType::Literal(pb_value)),
+                expr_type: Some(expr_type),
             }
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
