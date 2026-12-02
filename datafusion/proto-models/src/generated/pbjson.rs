@@ -23322,6 +23322,9 @@ impl serde::Serialize for PhysicalScalarUdfNode {
         if !self.return_field_name.is_empty() {
             len += 1;
         }
+        if !self.return_field_metadata.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalScalarUdfNode", len)?;
         if !self.name.is_empty() {
             struct_ser.serialize_field("name", &self.name)?;
@@ -23343,6 +23346,9 @@ impl serde::Serialize for PhysicalScalarUdfNode {
         if !self.return_field_name.is_empty() {
             struct_ser.serialize_field("returnFieldName", &self.return_field_name)?;
         }
+        if !self.return_field_metadata.is_empty() {
+            struct_ser.serialize_field("returnFieldMetadata", &self.return_field_metadata)?;
+        }
         struct_ser.end()
     }
 }
@@ -23362,6 +23368,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
             "nullable",
             "return_field_name",
             "returnFieldName",
+            "return_field_metadata",
+            "returnFieldMetadata",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -23372,6 +23380,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
             ReturnType,
             Nullable,
             ReturnFieldName,
+            ReturnFieldMetadata,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -23399,6 +23408,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                             "returnType" | "return_type" => Ok(GeneratedField::ReturnType),
                             "nullable" => Ok(GeneratedField::Nullable),
                             "returnFieldName" | "return_field_name" => Ok(GeneratedField::ReturnFieldName),
+                            "returnFieldMetadata" | "return_field_metadata" => Ok(GeneratedField::ReturnFieldMetadata),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -23424,6 +23434,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                 let mut return_type__ = None;
                 let mut nullable__ = None;
                 let mut return_field_name__ = None;
+                let mut return_field_metadata__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Name => {
@@ -23464,6 +23475,14 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                             }
                             return_field_name__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ReturnFieldMetadata => {
+                            if return_field_metadata__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("returnFieldMetadata"));
+                            }
+                            return_field_metadata__ = Some(
+                                map_.next_value::<std::collections::HashMap<_, _>>()?
+                            );
+                        }
                     }
                 }
                 Ok(PhysicalScalarUdfNode {
@@ -23473,6 +23492,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                     return_type: return_type__,
                     nullable: nullable__.unwrap_or_default(),
                     return_field_name: return_field_name__.unwrap_or_default(),
+                    return_field_metadata: return_field_metadata__.unwrap_or_default(),
                 })
             }
         }
