@@ -30,7 +30,7 @@ use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
 use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
-    PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
+    PartitionBounds, PartitionBuildData, SharedBuildAccumulator, build_keys,
 };
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::AtRow;
@@ -317,10 +317,6 @@ impl BuildReportHandle {
             waiter: None,
             state: BuildReportState::NotReported,
         }
-    }
-
-    fn has_accumulator(&self) -> bool {
-        self.build_accumulator.is_some()
     }
 
     fn schedule(&mut self, build_data: PartitionBuildData) {
@@ -659,9 +655,12 @@ impl HashJoinStream {
     fn transition_after_build_collected(
         &mut self,
         left_data: &Arc<JoinLeftData>,
-    ) -> HashJoinStreamState {
-        if !self.build_report.has_accumulator() {
-            return Self::state_after_build_ready(self.join_type, left_data.as_ref());
+    ) -> Result<HashJoinStreamState> {
+        if self.build_report.build_accumulator.is_none() {
+            return Ok(Self::state_after_build_ready(
+                self.join_type,
+                left_data.as_ref(),
+            ));
         }
 
         let pushdown = left_data.membership().clone();
@@ -677,17 +676,24 @@ impl HashJoinStream {
             .iter()
             .any(|array| array.logical_null_count() > 0);
 
+        let num_distinct = left_data.map().num_of_distinct_key();
+        let keys = build_keys(left_data.build());
+
         let build_data = match self.mode {
             PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                 partition_id: self.partition,
                 pushdown,
                 bounds,
                 keys_have_null,
+                num_distinct,
+                keys,
             },
             PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
                 pushdown,
                 bounds,
                 keys_have_null,
+                num_distinct,
+                keys,
             },
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
@@ -695,7 +701,7 @@ impl HashJoinStream {
         };
 
         self.build_report.schedule(build_data);
-        HashJoinStreamState::WaitPartitionBoundsReport
+        Ok(HashJoinStreamState::WaitPartitionBoundsReport)
     }
 
     /// Separate implementation function that unpins the [`HashJoinStream`] so
@@ -789,7 +795,7 @@ impl HashJoinStream {
         // not the build side (left). The probe-side NULL check happens during process_probe_batch.
         // The probe_side_has_null flag will be set there if any probe batch contains NULL.
 
-        self.state = self.transition_after_build_collected(&left_data);
+        self.state = self.transition_after_build_collected(&left_data)?;
 
         self.build_side = BuildSide::Ready(BuildSideReadyState { left_data });
         Poll::Ready(Ok(StatefulStreamResult::Continue))
@@ -1277,6 +1283,8 @@ mod tests {
             pushdown: PushdownStrategy::Empty,
             bounds: PartitionBounds::new(vec![]),
             keys_have_null: false,
+            num_distinct: 0,
+            keys: Arc::new(|_| Ok(())),
         }
     }
 

@@ -26,7 +26,8 @@ use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::regular_join::RegularHashJoinStream;
 use crate::joins::hash_join::shared_bounds::{
-    ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
+    ColumnBounds, GlobalFilterOptions, PartitionBounds, PushdownStrategy,
+    SharedBuildAccumulator,
 };
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
@@ -45,7 +46,6 @@ use crate::projection::{
     EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
     try_pushdown_through_join_with_column_indices,
 };
-use crate::repartition::REPARTITION_RANDOM_STATE;
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::{
     ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
@@ -316,6 +316,11 @@ pub(super) struct JoinLeftData {
 }
 
 impl JoinLeftData {
+    /// The build data, shared with the dynamic filter until it is complete
+    pub(super) fn build(&self) -> &Arc<JoinBuildData> {
+        &self.build
+    }
+
     /// return a reference to the map
     pub(super) fn map(&self) -> &Map {
         &self.build.map
@@ -1154,55 +1159,10 @@ impl HashJoinExec {
             return false;
         }
 
-        // Under `preserve_file_partitions`, file groups can report Hash without following
-        // the dynamic filter hash router and look like a real hash repartition, so reject
-        // Hash. Range inputs with matching split points are safe.
-        // Follow-up work: enable dynamic filtering for preserve_file_partitioned scans (issue #20195).
-        // https://github.com/apache/datafusion/issues/20195
-        if config.optimizer.preserve_file_partitions > 0
-            && self.mode == PartitionMode::Partitioned
-            && matches!(
-                (
-                    self.left.output_partitioning(),
-                    self.right.output_partitioning()
-                ),
-                (Partitioning::Hash(_, _), Partitioning::Hash(_, _))
-            )
-        {
-            return false;
-        }
-
-        if self.mode == PartitionMode::Partitioned
-            && !self.has_partitioned_dynamic_filter_routing()
-        {
-            return false;
-        }
-
+        // The partitioning of the inputs does not matter. The filter holds the
+        // keys of every build partition whose stream can probe, so it passes
+        // every row that a stream can join.
         true
-    }
-
-    fn has_partitioned_dynamic_filter_routing(&self) -> bool {
-        match (
-            self.left.output_partitioning(),
-            self.right.output_partitioning(),
-        ) {
-            (
-                Partitioning::Hash(_, left_partition_count),
-                Partitioning::Hash(_, right_partition_count),
-            ) => left_partition_count == right_partition_count,
-            (Partitioning::Range(_), Partitioning::Range(_)) => {
-                let children = [self.left.as_ref(), self.right.as_ref()];
-                matches!(
-                    self.input_distribution_requirements()
-                        .unsatisfied_co_partitioned_children(self.name(), &children),
-                    Ok(unsatisfied) if unsatisfied.is_empty()
-                )
-            }
-            (left_partitioning, right_partitioning) => {
-                left_partitioning.partition_count() == 1
-                    && right_partitioning.partition_count() == 1
-            }
-        }
     }
 
     /// left (build) side which gets hashed
@@ -1776,8 +1736,6 @@ impl ExecutionPlan for HashJoinExec {
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, partition);
 
         // Initialize build_accumulator lazily with runtime partition counts (only if enabled)
-        // Use RepartitionExec's random state (seeds: 0,0,0,0) for partition routing
-        let repartition_random_state = REPARTITION_RANDOM_STATE;
         let build_accumulator = enable_dynamic_filter_pushdown
             .then(|| {
                 self.dynamic_filter.as_ref().map(|df| {
@@ -1794,10 +1752,10 @@ impl ExecutionPlan for HashJoinExec {
                             self.right.as_ref(),
                             filter,
                             on_right,
-                            repartition_random_state,
                             self.null_equality,
                             not_in,
-                            &context.session_config().options().optimizer,
+                            GlobalFilterOptions::new(context.session_config().options())
+                                .with_memory_pool(Arc::clone(context.memory_pool())),
                         ))
                     })))
                 })
@@ -3509,7 +3467,6 @@ fn build_in_memory(
         PushdownStrategy::Empty
     } else {
         // If the build side is small enough we can use IN list pushdown.
-        // If it's too big we fall back to pushing down a reference to the hash table.
         // See `PushdownStrategy` for more details.
         let estimated_size = left_values
             .iter()
@@ -3553,7 +3510,7 @@ fn build_in_memory(
                 }
                 ok
             });
-            PushdownStrategy::Map(Arc::clone(&map), pruning_bitmap)
+            PushdownStrategy::Large(pruning_bitmap)
         }
     };
 
@@ -3812,16 +3769,47 @@ mod tests {
         Ok(())
     }
 
-    /// The dynamic filter shares the build map and can outlive the join's
-    /// stream and plan, so the map stays reserved until the last holder drops
-    /// it, not only until the partition's stream ends.
+    /// Bytes of the bloom filters in `expr`.
+    fn bloom_filter_bytes(expr: &Arc<dyn PhysicalExpr>) -> Result<usize> {
+        let mut bytes = 0;
+        expr.apply(|e| {
+            if let Some(bloom) =
+                e.downcast_ref::<crate::joins::hash_join::bloom_filter::BloomFilterExpr>()
+            {
+                bytes += bloom.filter_bytes();
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(bytes)
+    }
+
+    /// The dynamic filter can outlive the join's streams and plan. It holds
+    /// its own bloom filter, not the build map, so after the plan is dropped
+    /// the pool holds only the bloom filter, until the filter is dropped.
     #[rstest]
+    #[case::collect_left(PartitionMode::CollectLeft, 1)]
+    #[case::partitioned(PartitionMode::Partitioned, 1)]
+    #[case::two_hash_partitions(PartitionMode::Partitioned, 2)]
     #[tokio::test]
-    async fn build_map_stays_reserved_with_dynamic_filter(
-        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
-        mode: PartitionMode,
+    async fn dynamic_filter_reserves_only_its_bloom_filter(
+        #[case] mode: PartitionMode,
+        #[case] partitions: usize,
     ) -> Result<()> {
-        let SparseKeyJoinInputs { build, probe, on } = sparse_key_join_inputs()?;
+        let SparseKeyJoinInputs {
+            mut build,
+            mut probe,
+            on,
+        } = sparse_key_join_inputs()?;
+        if partitions > 1 {
+            let repartition = |input, key: &PhysicalExprRef| {
+                let partitioning = Partitioning::Hash(vec![Arc::clone(key)], partitions);
+                Ok::<_, datafusion_common::DataFusionError>(Arc::new(
+                    RepartitionExec::try_new(input, partitioning)?,
+                ) as _)
+            };
+            build = repartition(build, &on[0].0)?;
+            probe = repartition(probe, &on[0].1)?;
+        }
         let (join, filter) = hash_join_with_dynamic_filter_and_mode(
             build,
             probe,
@@ -3845,144 +3833,109 @@ mod tests {
                 .with_runtime(runtime)
                 .with_session_config(config),
         );
-        let batches = common::collect(join.execute(0, task_ctx)?).await?;
+        let batches = crate::execution_plan::collect(Arc::clone(&join), task_ctx).await?;
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
 
-        let build_mem_used = join
-            .metrics()
-            .unwrap()
-            .sum_by_name("build_mem_used")
-            .unwrap()
-            .as_usize();
-        let keys = sparse_keys();
-        let map_bytes =
-            estimate_memory_size::<(u32, u64)>(keys.len(), size_of::<JoinHashMapU32>())?
-                + keys.len() * size_of::<u32>();
-        let keys_array: ArrayRef = Arc::new(Int64Array::from(keys.clone()));
-        let bitmap_bytes = KeyRangeBitmap::try_new(
-            &keys_array,
-            &ScalarValue::Int64(Some(0)),
-            &ScalarValue::Int64(Some(keys[keys.len() - 1])),
-            keys.len(),
-        )
-        .map_or(0, |bitmap| bitmap.size());
-        let expected = match mode {
-            // The stream is gone; only the map and its bitmap are still held.
-            PartitionMode::Partitioned => map_bytes + bitmap_bytes,
-            PartitionMode::CollectLeft => build_mem_used,
-            PartitionMode::Auto => unreachable!(),
-        };
-        assert_eq!(pool.reserved(), expected);
-
-        // The filter is the last holder.
+        let bloom_bytes = bloom_filter_bytes(&filter.current()?)?;
+        assert!(bloom_bytes > 0);
         drop(join);
-        assert_eq!(pool.reserved(), map_bytes + bitmap_bytes);
+        assert_eq!(pool.reserved(), bloom_bytes);
         drop(filter);
         assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 
-    /// Dense keys build an `ArrayMap`, which is charged to the map's own
-    /// reservation in `array_map_key_range` rather than the build's.
+    /// The plan owns the dynamic filter state. After a stream reports its build
+    /// side and is dropped, that state does not hold the build data.
     #[rstest]
     #[tokio::test]
-    async fn array_map_stays_reserved_with_dynamic_filter(
-        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
-        mode: PartitionMode,
+    async fn dropped_stream_releases_build_data(
+        #[values(false, true)] migration: bool,
     ) -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-        let batch = |keys: Vec<i64>| {
-            let column = Arc::new(Int64Array::from(keys)) as ArrayRef;
-            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
-            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let keys: ArrayRef =
+            Arc::new(Int32Array::from_iter_values((0..10_000).map(|i| i * 7919)));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![keys])?;
+        let exec = || {
+            TestMemoryExec::try_new_exec(
+                &[vec![batch.clone()], vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )
         };
         let on = vec![(
             Arc::new(Column::new_with_schema("k", &schema)?) as _,
             Arc::new(Column::new_with_schema("k", &schema)?) as _,
         )];
-        let (join, filter) = hash_join_with_dynamic_filter_and_mode(
-            batch((0..20_000).collect())?,
-            batch(vec![0, 5, 15])?,
-            on,
-            JoinType::Inner,
-            mode,
-        )?;
-        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 22));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()?;
-        let mut config = SessionConfig::new();
-        config
-            .options_mut()
-            .optimizer
-            .hash_join_inlist_pushdown_max_size = 0;
-        let task_ctx = Arc::new(
-            TaskContext::default()
-                .with_runtime(runtime)
-                .with_session_config(config),
-        );
-        let batches = common::collect(join.execute(0, task_ctx)?).await?;
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
-        assert_phj_used(&join.metrics().unwrap(), true);
-
-        drop(join);
-        assert_eq!(
-            pool.reserved(),
-            ArrayMap::estimate_memory_size(0, 19_999, 20_000)
-        );
-        drop(filter);
-        assert_eq!(pool.reserved(), 0);
-        Ok(())
-    }
-
-    /// With rows in more than one build partition, the filter is a routed lookup
-    /// that holds every partition's map, so the maps stay reserved until it is
-    /// dropped.
-    #[cfg(not(feature = "force_hash_collisions"))]
-    #[tokio::test]
-    async fn routed_maps_stay_reserved_with_dynamic_filter() -> Result<()> {
-        let SparseKeyJoinInputs { build, probe, on } = sparse_key_join_inputs()?;
-        let repartition = |input: Arc<dyn ExecutionPlan>, key: &PhysicalExprRef| {
-            let partitioning = Partitioning::Hash(vec![Arc::clone(key)], 2);
-            RepartitionExec::try_new(input, partitioning)
-        };
-        let (join, filter) = hash_join_with_dynamic_filter_and_mode(
-            Arc::new(repartition(build, &on[0].0)?),
-            Arc::new(repartition(probe, &on[0].1)?),
+        let (join, _filter) = hash_join_with_dynamic_filter_and_mode(
+            exec()?,
+            exec()?,
             on,
             JoinType::Inner,
             PartitionMode::Partitioned,
         )?;
-        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
             .build_arc()?;
         let mut config = SessionConfig::new();
-        config
-            .options_mut()
-            .optimizer
-            .hash_join_inlist_pushdown_max_size = 0;
+        let options = config.options_mut();
+        options.optimizer.hash_join_inlist_pushdown_max_size = 0;
+        options.execution.enable_migration_hash_join = migration;
         let task_ctx = Arc::new(
             TaskContext::default()
                 .with_runtime(runtime)
                 .with_session_config(config),
         );
-        let batches = crate::execution_plan::collect(Arc::clone(&join), task_ctx).await?;
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
-        assert!(format!("{:?}", filter.current()?).contains("routed by"));
-
-        // Every stream is gone; only the maps and their bitmaps are still held.
-        let reserved = pool.reserved();
-        assert!(reserved > 0);
-        // The filter is the last holder.
-        drop(join);
-        assert_eq!(pool.reserved(), reserved);
-        drop(filter);
+        // Partition 1 never reports, so partition 0 waits for it
+        let mut stream = join.execute(0, task_ctx)?;
+        for _ in 0..20 {
+            assert!(futures::poll!(stream.next()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert!(pool.reserved() > 0);
+        drop(stream);
         assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// A hash map build fills the bloom filter from the hashes stored in the
+    /// map, and the filter is probed with `HASH_JOIN_SEED`. String keys take
+    /// the hash map path, so this fails if the build map uses another seed.
+    #[tokio::test]
+    async fn bloom_filter_from_hash_map_keeps_every_build_key() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..1000).map(|i| format!("key-{i}")),
+        ));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&keys)])?;
+        let exec = || {
+            TestMemoryExec::try_new_exec(
+                &[vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )
+        };
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+        let (join, filter) =
+            hash_join_with_dynamic_filter(exec()?, exec()?, on, JoinType::Inner)?;
+
+        let mut config = SessionConfig::new();
+        config
+            .options_mut()
+            .optimizer
+            .hash_join_inlist_pushdown_max_size = 0;
+        let task_ctx = Arc::new(TaskContext::default().with_session_config(config));
+        let batches = crate::execution_plan::collect(Arc::new(join), task_ctx).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1000);
+
+        let current = filter.current()?;
+        assert!(bloom_filter_bytes(&current)? > 0);
+        let kept = current.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(kept.as_boolean().true_count(), 1000);
         Ok(())
     }
 
@@ -9540,7 +9493,7 @@ mod tests {
                 &child_right_schema,
             )?) as _,
         )];
-        let (child_join, _child_dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+        let (child_join, child_dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
             child_left,
             child_right,
             child_on,
@@ -9582,6 +9535,13 @@ mod tests {
                 "+--------------------+-----------+------------------+---------------------+-----------------+-------------------+",
             ],
             &batches
+        );
+
+        // The parent drops child partitions 1 and 3, so the filter holds only
+        // the keys of partitions 0 and 2.
+        assert_eq!(
+            child_dynamic_filter.current()?.to_string(),
+            "child_right_key@1 >= 0 AND child_right_key@1 <= 2 AND child_right_key@1 IN (SET) ([0, 2])"
         );
 
         Ok(())
@@ -10713,9 +10673,7 @@ mod tests {
     ///
     /// Here the build-side logical NULL lives in exactly one build partition, so
     /// the `keys_have_null` flag has to survive the per-partition aggregation in
-    /// `build_partitioned_filter` and widen the *routed* filter as a whole: the
-    /// probe NULL is routed to a single partition, and OR-ing `IS NULL` into
-    /// that one partition's check would still drop it for every other route.
+    /// `build_partitioned_filter` and widen the global filter as a whole.
     #[tokio::test]
     async fn test_partitioned_null_equal_dynamic_filter_keeps_probe_nulls_for_build_logical_null()
     -> Result<()> {
@@ -10768,7 +10726,7 @@ mod tests {
 
         // The FilterExec sits above the repartition so each probe partition is only
         // read after the join has waited for every partition's build report, which
-        // makes the finalized (routed and widened) filter the one actually applied.
+        // makes the finalized (widened) filter the one actually applied.
         let dynamic_filter = HashJoinExec::create_dynamic_filter(&on);
         let consumer: Arc<dyn PhysicalExpr> = Arc::clone(&dynamic_filter) as _;
         let right_filtered: Arc<dyn ExecutionPlan> =
@@ -10794,11 +10752,11 @@ mod tests {
 
         dynamic_filter.wait_complete().await;
         let filter = dynamic_filter.current()?.to_string();
-        // The aggregated build-side NULL must widen the whole merged filter once,
-        // at the top: `c2 IS NULL OR <membership over every partition>`.
+        // The aggregated build-side NULL must widen the global filter once, at the
+        // top: `c2 IS NULL OR <filter of all partitions>`.
         assert!(
             filter.starts_with("c2@0 IS NULL OR"),
-            "expected the IS NULL disjunct to wrap the whole routed filter, got: {filter}"
+            "expected the IS NULL disjunct to wrap the whole filter, got: {filter}"
         );
 
         // The NULL-NULL row (d1 = 200, d2 = 20) is only produced if the probe
@@ -12476,52 +12434,32 @@ mod tests {
             .build()
     }
 
+    /// The filter holds the keys of every build partition whose stream can
+    /// probe, so it does not depend on how the inputs are partitioned.
     #[test]
-    fn test_partitioned_dynamic_filter_pushdown_allows_supported_partitioning()
-    -> Result<()> {
-        let (range_join, on) = range_partitioned_dynamic_filter_test_join(10, 10)?;
-        let hash_join = with_hash_partitioned_children(&range_join, &on)?;
-        let mut session_config = SessionConfig::default();
-        session_config
-            .options_mut()
-            .optimizer
-            .enable_join_dynamic_filter_pushdown = true;
-
-        assert!(range_join.allow_join_dynamic_filter_pushdown(session_config.options()));
-        assert!(hash_join.allow_join_dynamic_filter_pushdown(session_config.options()));
-
-        session_config
-            .options_mut()
-            .optimizer
-            .preserve_file_partitions = 1;
-        assert!(range_join.allow_join_dynamic_filter_pushdown(session_config.options()));
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_partitioned_dynamic_filter_pushdown_rejects_unsupported_partitioning()
-    -> Result<()> {
+    fn test_partitioned_dynamic_filter_pushdown_allows_any_partitioning() -> Result<()> {
         let (range_join, on) = range_partitioned_dynamic_filter_test_join(10, 10)?;
         let hash_join = with_hash_partitioned_children(&range_join, &on)?;
         let (mismatched_range_join, _) =
             range_partitioned_dynamic_filter_test_join(10, 11)?;
+        let joins = [&range_join, &hash_join, &mismatched_range_join];
         let mut session_config = SessionConfig::default();
         session_config
             .options_mut()
             .optimizer
             .enable_join_dynamic_filter_pushdown = true;
 
-        assert!(
-            !mismatched_range_join
-                .allow_join_dynamic_filter_pushdown(session_config.options())
-        );
-
-        session_config
-            .options_mut()
-            .optimizer
-            .preserve_file_partitions = 1;
-        assert!(!hash_join.allow_join_dynamic_filter_pushdown(session_config.options()));
+        for preserve_file_partitions in [0, 1] {
+            session_config
+                .options_mut()
+                .optimizer
+                .preserve_file_partitions = preserve_file_partitions;
+            for join in joins {
+                assert!(
+                    join.allow_join_dynamic_filter_pushdown(session_config.options())
+                );
+            }
+        }
 
         Ok(())
     }
