@@ -848,7 +848,10 @@ impl EquivalenceGroup {
                 if let Some(projected) = indirect {
                     cls.push(projected);
                 }
-            } else if targets.len() > 1 || indirect.is_some() {
+            } else if targets.len() > 1
+                || indirect.is_some()
+                || (targets.len() == 1 && targets.first().0.is::<Literal>())
+            {
                 // `ProjectionMapping` keys are already distinct and `normalize_expr`
                 // is the identity when there are no input classes, so sources cannot
                 // collide and we only need a class when there are multiple members.

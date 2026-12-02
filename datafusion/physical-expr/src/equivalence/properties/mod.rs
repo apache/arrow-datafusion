@@ -1418,10 +1418,25 @@ impl EquivalenceProperties {
         &self,
         mapping: &'a ProjectionMapping,
     ) -> Cow<'a, ProjectionMapping> {
-        if self.eq_group.is_empty()
-            && mapping.iter().all(|(source, _)| !is_volatile(source))
-        {
-            return Cow::Borrowed(mapping);
+        if self.eq_group.is_empty() {
+            let Some(first_volatile) =
+                mapping.iter().position(|(source, _)| is_volatile(source))
+            else {
+                return Cow::Borrowed(mapping);
+            };
+            return Cow::Owned(
+                mapping
+                    .iter()
+                    .take(first_volatile)
+                    .chain(
+                        mapping
+                            .iter()
+                            .skip(first_volatile + 1)
+                            .filter(|(source, _)| !is_volatile(source)),
+                    )
+                    .map(|(source, target)| (Arc::clone(source), target.clone()))
+                    .collect(),
+            );
         }
         Cow::Owned(
             mapping
