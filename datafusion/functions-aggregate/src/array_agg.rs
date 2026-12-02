@@ -1299,7 +1299,8 @@ fn datatype_contains_dictionary(dt: &DataType) -> bool {
         DataType::List(f)
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => datatype_contains_dictionary(f.data_type()),
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => datatype_contains_dictionary(f.data_type()),
         DataType::Struct(fields) => fields
             .iter()
             .any(|f| datatype_contains_dictionary(f.data_type())),
@@ -2197,7 +2198,7 @@ impl Accumulator for OrderSensitiveArrayAggAccumulator {
 mod tests {
     use super::*;
     use arrow::array::{DictionaryArray, Int32Builder, ListBuilder, StringBuilder};
-    use arrow::datatypes::{Int32Type, Schema};
+    use arrow::datatypes::{Schema, UInt32Type};
     use datafusion_common::cast::as_generic_string_array;
     use datafusion_common::internal_err;
     use datafusion_physical_expr::PhysicalExpr;
@@ -4030,24 +4031,27 @@ mod tests {
 
     #[test]
     fn distinct_groups_accumulator_keeps_dictionary_type() -> Result<()> {
-        let datatype =
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        let mut acc =
-            DistinctArrayAggGroupsAccumulator::new(datatype.clone(), None, false);
-        let values: ArrayRef = Arc::new(
-            vec!["a", "b", "a", "a"]
-                .into_iter()
-                .collect::<DictionaryArray<Int32Type>>(),
+        let dict = ["a", "b", "a", "a"]
+            .into_iter()
+            .collect::<DictionaryArray<UInt32Type>>();
+        let run_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", dict.data_type().clone(), true)),
         );
-        acc.update_batch(&[values], &[0, 0, 0, 1], None, 2)?;
+        for values in [cast(&dict, &run_type)?, Arc::new(dict)] {
+            let datatype = values.data_type().clone();
+            let mut acc =
+                DistinctArrayAggGroupsAccumulator::new(datatype.clone(), None, false);
+            acc.update_batch(&[values], &[0, 0, 0, 1], None, 2)?;
 
-        let result = acc.evaluate(EmitTo::All)?;
-        let lists = result.as_list::<i32>();
-        assert_eq!(lists.values().data_type(), &datatype);
-        let flat = cast(lists.values().as_ref(), &DataType::Utf8)?;
-        let flat = flat.as_string::<i32>().iter().collect::<Vec<_>>();
-        assert_eq!(flat, vec![Some("a"), Some("b"), Some("a")]);
-        assert_eq!(lists.value_offsets(), &[0, 2, 3]);
+            let result = acc.evaluate(EmitTo::All)?;
+            let lists = result.as_list::<i32>();
+            assert_eq!(lists.values().data_type(), &datatype);
+            let flat = cast(lists.values().as_ref(), &DataType::Utf8)?;
+            let flat = flat.as_string::<i32>().iter().collect::<Vec<_>>();
+            assert_eq!(flat, vec![Some("a"), Some("b"), Some("a")]);
+            assert_eq!(lists.value_offsets(), &[0, 2, 3]);
+        }
         Ok(())
     }
 
