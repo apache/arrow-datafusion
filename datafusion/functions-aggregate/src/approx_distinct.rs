@@ -21,7 +21,6 @@ use arrow::datatypes::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::utils::has_float_leaf;
 use datafusion_common::{
     DataFusionError, Result, downcast_value, internal_datafusion_err, internal_err,
     not_impl_err,
@@ -866,10 +865,9 @@ impl AggregateUDFImpl for ApproxDistinct {
             | DataType::Map(_, _)
             | DataType::Struct(_)
             | DataType::Union(_, _)
-            | DataType::LargeBinary => Box::new(HLLAccumulator::new()),
-            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => {
-                Box::new(HLLAccumulator::new())
-            }
+            | DataType::LargeBinary
+            | DataType::Dictionary(_, _)
+            | DataType::RunEndEncoded(_, _) => Box::new(HLLAccumulator::new()),
             DataType::Null => {
                 Box::new(NoopAccumulator::new(ScalarValue::UInt64(Some(0))))
             }
@@ -928,10 +926,6 @@ fn is_fixed_domain_type(data_type: &DataType) -> bool {
 
 /// Returns true if `approx_distinct` can run on this data type
 fn is_supported_type(data_type: &DataType) -> bool {
-    if has_float_leaf(data_type) {
-        return false;
-    }
-
     match data_type {
         DataType::Dictionary(_, values) => is_supported_type(values),
         DataType::RunEndEncoded(_, values) => is_supported_type(values.data_type()),
@@ -969,15 +963,19 @@ fn is_supported_type(data_type: &DataType) -> bool {
         | DataType::Binary
         | DataType::BinaryView
         | DataType::FixedSizeBinary(_)
-        | DataType::LargeBinary
-        | DataType::List(_)
-        | DataType::LargeList(_)
-        | DataType::FixedSizeList(_, _)
-        | DataType::ListView(_)
-        | DataType::LargeListView(_)
-        | DataType::Map(_, _)
-        | DataType::Struct(_)
-        | DataType::Union(_, _) => true,
+        | DataType::LargeBinary => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => is_supported_type(f.data_type()),
+        DataType::Struct(fields) => {
+            fields.iter().all(|f| is_supported_type(f.data_type()))
+        }
+        DataType::Union(fields, _) => {
+            fields.iter().all(|(_, f)| is_supported_type(f.data_type()))
+        }
         _ => false,
     }
 }
