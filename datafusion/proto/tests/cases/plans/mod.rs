@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod aggregates;
 mod data_source_layers;
+mod data_source_registry;
 mod dispatch;
 mod dynamic_filters;
 mod expr_registry;
