@@ -1108,6 +1108,8 @@ config_namespace! {
         /// false (non-matching files are skipped). Only files listed for a query are
         /// checked, so partition filters that narrow the listing prefix narrow the check,
         /// and a `LIMIT` can stop the listing before it reaches a non-matching file.
+        /// When `listing_table_ignore_subdirectory` is true, a file inside a directory
+        /// whose name has no `=` is not listed, so it is not checked either.
         /// `INSERT INTO` lists every file in the table, so it also fails when any file
         /// does not match.
         pub listing_table_strict_partitions: bool, default = false
