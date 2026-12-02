@@ -1970,7 +1970,6 @@ dependencies = [
  "datafusion-common-runtime",
  "datafusion-execution",
  "datafusion-expr",
- "datafusion-expr-common",
  "datafusion-functions",
  "datafusion-physical-expr",
  "datafusion-physical-expr-adapter",

@@ -26,7 +26,6 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_expr::Operator;
-use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::collect_columns;
@@ -62,6 +61,13 @@ pub fn try_rewrite_dictionary_filter_predicate(
     input_schema: &Schema,
     changed_column_indices: &[usize],
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let cast_literal = |value: &ScalarValue, target_type: &DataType| {
+        let source_type = value.data_type();
+        if !source_type.is_string() || !target_type.is_string() {
+            return None;
+        }
+        value.cast_to(target_type).ok()
+    };
     let references_changed_column = |expr: &Arc<dyn PhysicalExpr>| {
         collect_columns(expr)
             .iter()
@@ -128,9 +134,7 @@ pub fn try_rewrite_dictionary_filter_predicate(
                 let value = if literal.value().is_null() {
                     ScalarValue::try_new_null(value_type)?
                 } else {
-                    let Some(value) =
-                        try_cast_literal_to_type(literal.value(), value_type)
-                    else {
+                    let Some(value) = cast_literal(literal.value(), value_type) else {
                         return Ok(None);
                     };
                     value
@@ -168,8 +172,7 @@ pub fn try_rewrite_dictionary_filter_predicate(
                 if literal.value().is_null() {
                     return ScalarValue::try_new_null(value_type).map(Some);
                 }
-                let Some(value) = try_cast_literal_to_type(literal.value(), value_type)
-                else {
+                let Some(value) = cast_literal(literal.value(), value_type) else {
                     return Ok(None);
                 };
                 Ok(Some(value))

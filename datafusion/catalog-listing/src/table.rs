@@ -674,7 +674,7 @@ impl ListingTable {
         &self,
         state: &dyn Session,
         projection: Option<&[usize]>,
-        excluded_columns: &HashSet<&str>,
+        filters: &[Expr],
     ) -> Vec<usize> {
         if !state
             .config_options()
@@ -690,13 +690,27 @@ impl ListingTable {
             None => (0..file_fields.len()).collect(),
         };
         columns.retain(|index| {
-            file_fields.get(*index).is_some_and(|field| {
-                field.data_type() == &DataType::Utf8View
-                    && !excluded_columns.contains(field.name().as_str())
-            })
+            file_fields
+                .get(*index)
+                .is_some_and(|field| field.data_type() == &DataType::Utf8View)
         });
         columns.sort_unstable();
         columns.dedup();
+
+        // Avoid inspecting predicates for scans that cannot use physical
+        // string statistics. This is the common path for numeric projections
+        // and when the optimization is disabled.
+        if columns.is_empty() || filters.is_empty() {
+            return columns;
+        }
+
+        columns.retain(|index| {
+            file_fields.get(*index).is_some_and(|field| {
+                filters.iter().all(|filter| {
+                    Self::filter_supports_dictionary_column(filter, field.name())
+                })
+            })
+        });
         columns
     }
 
@@ -740,31 +754,14 @@ impl ListingTable {
             filters.iter().cloned().partition(|filter| {
                 can_be_evaluated_for_partition_pruning(&table_partition_col_names, filter)
             });
-        // A data filter can remain transparent to a dictionary grouping column
-        // when it does not reference that column. Equality and `IN` filters can
-        // also benefit when the string is discarded immediately afterwards.
-        // Exclude columns whose filter use cannot support either rewrite.
-        let filtered_columns: HashSet<_> = filters
-            .iter()
-            .flat_map(Expr::column_refs)
-            .map(|column| column.name.as_str())
-            .collect();
-        let excluded_columns: HashSet<_> = filtered_columns
-            .into_iter()
-            .filter(|column_name| {
-                filters.iter().any(|filter| {
-                    !Self::filter_supports_dictionary_column(filter, column_name)
-                })
-            })
-            .collect();
         let physical_statistics_columns = limit
             .is_none()
             .then(|| {
-                self.physical_statistics_columns(
-                    state,
-                    projection.as_deref(),
-                    &excluded_columns,
-                )
+                // A data filter can remain transparent to a dictionary grouping
+                // column when it does not reference that column. Equality and
+                // `IN` filters can also benefit when the string is discarded
+                // immediately afterwards.
+                self.physical_statistics_columns(state, projection.as_deref(), &filters)
             })
             .unwrap_or_default();
 
@@ -1049,7 +1046,7 @@ impl ListingTable {
     ) -> datafusion_common::Result<ListFilesResult> {
         let physical_statistics_columns = limit
             .is_none()
-            .then(|| self.physical_statistics_columns(ctx, None, &HashSet::new()))
+            .then(|| self.physical_statistics_columns(ctx, None, filters))
             .unwrap_or_default();
         self.list_files_for_scan_inner(
             ctx,

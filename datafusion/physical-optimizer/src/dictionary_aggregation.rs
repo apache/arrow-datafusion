@@ -202,7 +202,13 @@ impl DictionaryPreservation {
         let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
             return Ok(None);
         };
-        if config.limit.is_some() || config.file_source.exact_filter().is_some() {
+        if config.limit.is_some() {
+            return Ok(None);
+        }
+        if Self::first_file_physical_statistics(config).is_none() {
+            return Ok(None);
+        }
+        if config.file_source.exact_filter().is_some() {
             return Ok(None);
         }
 
@@ -374,6 +380,41 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
+        // Reject scans without usable physical evidence before computing
+        // aggregate input statistics. Most grouped queries do not have a
+        // dictionary candidate, and statistics can require a full plan walk.
+        let group_columns: Vec<_> = group_columns
+            .into_iter()
+            .filter(|column| {
+                let scan = column
+                    .scan
+                    .downcast_ref::<DataSourceExec>()
+                    .expect("group column lineage ends at a data source");
+                let config = scan
+                    .data_source()
+                    .downcast_ref::<FileScanConfig>()
+                    .expect("group column lineage ends at a file scan");
+                if config.limit.is_some()
+                    || !Self::first_file_may_be_profitable(
+                        config,
+                        column.table_index,
+                        DictionaryUse::Aggregate,
+                    )
+                    || config.file_source.exact_filter().is_some()
+                {
+                    return false;
+                }
+                config.file_source.filter().is_none_or(|predicate| {
+                    !collect_columns(&predicate)
+                        .iter()
+                        .any(|candidate| candidate.index() == column.table_index)
+                })
+            })
+            .collect();
+        if group_columns.is_empty() {
+            return Ok(None);
+        }
+
         // A dictionary that is cheap at the scan can still be a loss when an
         // intervening join or projection leaves too little work at the
         // aggregate. Cost the representation change where it is consumed.
@@ -387,7 +428,6 @@ impl DictionaryPreservation {
         let group_columns: Vec<_> = group_columns
             .into_iter()
             .filter(|column| {
-                let table_index = column.table_index;
                 let scan = column
                     .scan
                     .downcast_ref::<DataSourceExec>()
@@ -396,13 +436,6 @@ impl DictionaryPreservation {
                     .data_source()
                     .downcast_ref::<FileScanConfig>()
                     .expect("group column lineage ends at a file scan");
-                let source_filter_supported =
-                    config.file_source.filter().is_none_or(|predicate| {
-                        let references_candidate = collect_columns(&predicate)
-                            .iter()
-                            .any(|column| column.index() == table_index);
-                        !references_candidate
-                    });
                 let has_source_filter = config.file_source.filter().is_some();
                 let input_rows = match statistics.num_rows {
                     Precision::Exact(rows)
@@ -414,13 +447,6 @@ impl DictionaryPreservation {
                         return false;
                     }
                 };
-                if !Self::first_file_may_be_profitable(
-                    config,
-                    column.table_index,
-                    DictionaryUse::Aggregate,
-                ) {
-                    return false;
-                }
                 let physical_files = physical_files_by_scan
                     .entry(std::ptr::from_ref(config))
                     .or_insert_with(|| Self::unique_physical_file_statistics(config));
@@ -438,22 +464,18 @@ impl DictionaryPreservation {
                     .is_none_or(|column| {
                         !matches!(column.null_count, Precision::Exact(0))
                     });
-                config.limit.is_none()
-                    && config.file_source.exact_filter().is_none()
-                    && source_filter_supported
-                    && distinct_count.is_some_and(|distinct_count| {
-                        Self::has_sufficient_aggregation_heaviness(
-                            input_rows,
-                            distinct_count,
-                            may_have_null,
-                        )
-                    })
-                    && Self::is_profitable_with_physical_files(
-                        physical_files,
-                        column.table_index,
-                        Some(input_rows),
-                        DictionaryUse::Aggregate,
+                distinct_count.is_some_and(|distinct_count| {
+                    Self::has_sufficient_aggregation_heaviness(
+                        input_rows,
+                        distinct_count,
+                        may_have_null,
                     )
+                }) && Self::is_profitable_with_physical_files(
+                    physical_files,
+                    column.table_index,
+                    Some(input_rows),
+                    DictionaryUse::Aggregate,
+                )
             })
             .collect();
         if group_columns.is_empty() {
@@ -1011,24 +1033,26 @@ impl DictionaryPreservation {
 
     /// Cheap reject-only gate before validating and deduplicating every file
     /// range. Acceptance still requires the full scan-wide checks below.
+    fn first_file_physical_statistics(
+        config: &FileScanConfig,
+    ) -> Option<&PhysicalFileStatistics> {
+        let file = config
+            .file_groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .next()?;
+        if file.arrow_schema.is_some() || file.extensions.len() != 1 {
+            return None;
+        }
+        file.extension::<PhysicalFileStatistics>()
+    }
+
     fn first_file_may_be_profitable(
         config: &FileScanConfig,
         table_index: usize,
         dictionary_use: DictionaryUse,
     ) -> bool {
-        let Some(file) = config
-            .file_groups
-            .iter()
-            .flat_map(|group| group.iter())
-            .next()
-        else {
-            return false;
-        };
-        if file.arrow_schema.is_some() || file.extensions.len() != 1 {
-            return false;
-        }
-        let Some(column) = file
-            .extension::<PhysicalFileStatistics>()
+        let Some(column) = Self::first_file_physical_statistics(config)
             .and_then(|statistics| statistics.column(table_index))
         else {
             return false;
