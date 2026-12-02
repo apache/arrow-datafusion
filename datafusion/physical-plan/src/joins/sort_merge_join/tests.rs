@@ -34,6 +34,7 @@ use crate::{
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, DictionaryArray,
     FixedSizeBinaryArray, Int8Array, Int32Array, RecordBatch, StringArray, UInt64Array,
+    new_null_array,
 };
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
 use arrow::datatypes::{DataType, Field, Int8Type, Int32Type, Schema};
@@ -5572,6 +5573,64 @@ async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
         c2.values().to_vec(),
         (32..96).chain(32..96).collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+/// Long runs of buffered rows are copied as ranges. Here they come from two
+/// buffered batches, with a null-joined pair between them and nulls in the
+/// copied columns: integers and strings, which have their own copies, and
+/// booleans, which `MutableArrayData` copies.
+#[tokio::test]
+async fn join_left_copies_runs_of_several_batches() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 2, 3]),
+        ("b1", &vec![0, 0, 0]),
+        ("c1", &vec![10, 20, 30]),
+    );
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("a2", DataType::Int32, false),
+        Field::new("b2", DataType::Int32, true),
+        Field::new("c2", DataType::Utf8, true),
+        Field::new("d2", DataType::Boolean, true),
+    ]));
+    // Key 1 has rows 0 to 39 of the first batch, and key 3 its rows 40 to 59
+    // and rows 0 to 19 of the second.
+    let batch = |keys: Vec<i32>, first: i32| {
+        let rows = first..first + keys.len() as i32;
+        RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(Int32Array::from_iter(
+                    rows.clone().map(|i| (i % 5 != 4).then_some(i)),
+                )),
+                Arc::new(StringArray::from_iter(
+                    rows.clone().map(|i| (i % 7 != 6).then(|| format!("r{i}"))),
+                )),
+                Arc::new(BooleanArray::from_iter(
+                    rows.map(|i| (i % 11 != 10).then_some(i % 3 == 0)),
+                )),
+            ],
+        )
+    };
+    let first = batch([vec![1; 40], vec![3; 20]].concat(), 0)?;
+    let second = batch([vec![3; 20], vec![4; 5]].concat(), 60)?;
+    let right = build_table_from_batches(vec![first.clone(), second.clone()]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Left).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    for column in [1, 2, 3] {
+        let expected = arrow::compute::concat(&[
+            first.column(column).slice(0, 40).as_ref(),
+            new_null_array(first.column(column).data_type(), 1).as_ref(),
+            first.column(column).slice(40, 20).as_ref(),
+            second.column(column).slice(0, 20).as_ref(),
+        ])?;
+        assert_eq!(output.column(3 + column), &expected, "column {column}");
+    }
     Ok(())
 }
 

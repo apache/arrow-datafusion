@@ -29,12 +29,16 @@ use crate::spill::spill_manager::SpillManager;
 use crate::stream::{EmptyRecordBatchStream, ObservedStream, RecordBatchStreamAdapter};
 use crate::{PhysicalExpr, SendableRecordBatchStream};
 
-use arrow::array::{types::UInt64Type, *};
-use arrow::buffer::NullBuffer;
+use arrow::array::types::{
+    BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, UInt64Type, Utf8Type,
+};
+use arrow::array::*;
+use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{
     self, BatchCoalescer, FilterBuilder, FilterPredicate, SortOptions, concat_batches,
     filter_record_batch, interleave,
 };
+use arrow::datatypes::ArrowNativeType;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatchOptions;
 use datafusion_common::cast::{as_boolean_array, as_uint64_array};
@@ -457,25 +461,147 @@ impl BufferedRows<'_> {
 }
 
 /// Copies `ranges` of the `column` of `batches` into one array of `num_rows`.
+/// Primitive and byte arrays are copied from their buffers, and other types
+/// with `MutableArrayData`.
 fn copy_ranges(
     batches: &[&RecordBatch],
     column: usize,
     ranges: &[CopiedRange],
     num_rows: usize,
 ) -> Result<ArrayRef> {
-    let data: Vec<ArrayData> =
-        batches.iter().map(|b| b.column(column).to_data()).collect();
-    let nulls = ranges.iter().any(|r| r.source.is_none());
-    let mut copied = MutableArrayData::try_new(data.iter().collect(), nulls, num_rows)?;
+    let arrays: Vec<&ArrayRef> = batches.iter().map(|b| b.column(column)).collect();
+    let array = arrays[0];
+    downcast_primitive_array!(
+        array => Ok(copy_primitive_ranges(array, &arrays, ranges, num_rows)),
+        DataType::Utf8 => copy_byte_ranges::<Utf8Type>(&arrays, ranges, num_rows),
+        DataType::LargeUtf8 => copy_byte_ranges::<LargeUtf8Type>(&arrays, ranges, num_rows),
+        DataType::Binary => copy_byte_ranges::<BinaryType>(&arrays, ranges, num_rows),
+        DataType::LargeBinary => {
+            copy_byte_ranges::<LargeBinaryType>(&arrays, ranges, num_rows)
+        }
+        _ => {
+            let data: Vec<ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
+            let nulls = ranges.iter().any(|r| r.source.is_none());
+            let mut copied =
+                MutableArrayData::try_new(data.iter().collect(), nulls, num_rows)?;
+            for range in ranges {
+                match range.source {
+                    Some(source) => {
+                        copied.try_extend(source, range.start, range.start + range.len)?
+                    }
+                    None => copied.try_extend_nulls(range.len)?,
+                }
+            }
+            Ok(make_array(copied.freeze()))
+        }
+    )
+}
+
+/// [`copy_ranges`] for the primitive `arrays`, of which `first` is the first.
+fn copy_primitive_ranges<T: ArrowPrimitiveType>(
+    first: &PrimitiveArray<T>,
+    arrays: &[&ArrayRef],
+    ranges: &[CopiedRange],
+    num_rows: usize,
+) -> ArrayRef {
+    let arrays: Vec<&PrimitiveArray<T>> =
+        arrays.iter().map(|a| a.as_primitive::<T>()).collect();
+    let mut values = Vec::with_capacity(num_rows);
     for range in ranges {
         match range.source {
-            Some(source) => {
-                copied.try_extend(source, range.start, range.start + range.len)?
-            }
-            None => copied.try_extend_nulls(range.len)?,
+            Some(source) => values.extend_from_slice(
+                &arrays[source].values()[range.start..range.start + range.len],
+            ),
+            None => values.resize(values.len() + range.len, T::Native::default()),
         }
     }
-    Ok(make_array(copied.freeze()))
+    let nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
+    Arc::new(
+        PrimitiveArray::<T>::new(
+            values.into(),
+            copy_range_nulls(&nulls, ranges, num_rows),
+        )
+        .with_data_type(first.data_type().clone()),
+    )
+}
+
+/// [`copy_ranges`] for the byte `arrays`, which copies whole values and rebases
+/// their offsets.
+fn copy_byte_ranges<T: ByteArrayType>(
+    arrays: &[&ArrayRef],
+    ranges: &[CopiedRange],
+    num_rows: usize,
+) -> Result<ArrayRef> {
+    let arrays: Vec<&GenericByteArray<T>> =
+        arrays.iter().map(|a| a.as_bytes::<T>()).collect();
+    let value_offsets = |range: &CopiedRange| {
+        range.source.map(|source| {
+            &arrays[source].value_offsets()[range.start..=range.start + range.len]
+        })
+    };
+    let num_bytes: usize = ranges
+        .iter()
+        .filter_map(value_offsets)
+        .map(|offsets| (offsets[offsets.len() - 1] - offsets[0]).as_usize())
+        .sum();
+    if T::Offset::from_usize(num_bytes).is_none() {
+        return exec_err!("{num_bytes} bytes overflow the offsets of {}", T::DATA_TYPE);
+    }
+    let mut values: Vec<u8> = Vec::with_capacity(num_bytes);
+    let mut offsets: Vec<T::Offset> = Vec::with_capacity(num_rows + 1);
+    offsets.push(T::Offset::default());
+    let mut end = T::Offset::default();
+    for range in ranges {
+        match (range.source, value_offsets(range)) {
+            (Some(source), Some(source_offsets)) => {
+                let base = source_offsets[0];
+                offsets.extend(source_offsets[1..].iter().map(|&o| end + (o - base)));
+                let last = source_offsets[range.len];
+                values.extend_from_slice(
+                    &arrays[source].value_data()[base.as_usize()..last.as_usize()],
+                );
+                end += last - base;
+            }
+            _ => offsets.resize(offsets.len() + range.len, end),
+        }
+    }
+    let nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
+    let nulls = copy_range_nulls(&nulls, ranges, num_rows);
+    // SAFETY: the offsets start at 0 and grow by the length of each copied
+    // value, up to `num_bytes`, which fits the offset type. The values are whole
+    // values of arrays of the same type, so they are valid (e.g. UTF-8).
+    let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
+    Ok(Arc::new(unsafe {
+        GenericByteArray::<T>::new_unchecked(offsets, values.into(), nulls)
+    }))
+}
+
+/// The validity of the rows of `ranges` from sources with the validity `nulls`,
+/// in which a range without a source is null, or `None` if every row is valid.
+fn copy_range_nulls(
+    nulls: &[Option<&NullBuffer>],
+    ranges: &[CopiedRange],
+    num_rows: usize,
+) -> Option<NullBuffer> {
+    let source_nulls = |range: &CopiedRange| range.source.map(|s| nulls[s]);
+    if ranges.iter().all(|range| {
+        source_nulls(range).is_some_and(|n| n.is_none_or(|n| n.null_count() == 0))
+    }) {
+        return None;
+    }
+    let mut validity = BooleanBufferBuilder::new(num_rows);
+    for range in ranges {
+        match source_nulls(range) {
+            None => validity.append_n(range.len, false),
+            Some(None) => validity.append_n(range.len, true),
+            Some(Some(source)) => {
+                let bits = source.inner();
+                let start = bits.offset() + range.start;
+                validity.append_packed_range(start..start + range.len, bits.values());
+            }
+        }
+    }
+    Some(NullBuffer::new(validity.finish()))
 }
 
 /// The rows of `ranges` at which `mask` is set, as ranges.
