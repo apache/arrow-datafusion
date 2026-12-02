@@ -215,7 +215,7 @@ impl DictionaryPreservation {
 
         let input_schema = filter.input().schema();
         let source_predicate = config.file_source.filter();
-        let mut table_indices = vec![];
+        let mut candidates = vec![];
         for input_index in input_indices {
             // ProjectionPushdown embeds the output projection into FilterExec.
             // A candidate is safe only when the filter is its last consumer.
@@ -224,40 +224,29 @@ impl DictionaryPreservation {
                     .fields()
                     .get(input_index)
                     .is_none_or(|field| field.data_type() != &DataType::Utf8View)
-                || !Self::candidate_has_supported_filter_use(
-                    filter.predicate(),
-                    input_index,
-                )
             {
                 continue;
             }
             let Some(table_index) = Self::scan_table_index(config, input_index) else {
                 continue;
             };
-            if source_predicate.as_ref().is_some_and(|predicate| {
-                !Self::candidate_has_supported_filter_use(predicate, table_index)
-            }) {
+            // Reject obviously ineligible columns before validating the full scan.
+            if !Self::first_file_may_be_profitable(
+                config,
+                table_index,
+                DictionaryUse::Filter,
+            ) {
                 continue;
             }
-            table_indices.push(table_index);
+            candidates.push((input_index, table_index));
         }
-        if table_indices.is_empty() {
-            return Ok(None);
-        }
-        table_indices.retain(|table_index| {
-            Self::first_file_may_be_profitable(
-                config,
-                *table_index,
-                DictionaryUse::Filter,
-            )
-        });
-        if table_indices.is_empty() {
+        if candidates.is_empty() {
             return Ok(None);
         }
         let Some(physical_files) = Self::unique_physical_file_statistics(config) else {
             return Ok(None);
         };
-        table_indices.retain(|table_index| {
+        candidates.retain(|(_, table_index)| {
             Self::is_profitable_with_physical_files(
                 &physical_files,
                 *table_index,
@@ -265,6 +254,20 @@ impl DictionaryPreservation {
                 DictionaryUse::Filter,
             )
         });
+        // Apply the scan-wide work gate before walking a potentially large
+        // predicate once for each surviving candidate column.
+        let table_indices: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|(input_index, table_index)| {
+                (Self::candidate_has_supported_filter_use(
+                    filter.predicate(),
+                    input_index,
+                ) && source_predicate.as_ref().is_none_or(|predicate| {
+                    Self::candidate_has_supported_filter_use(predicate, table_index)
+                }))
+                .then_some(table_index)
+            })
+            .collect();
         if table_indices.is_empty() {
             return Ok(None);
         }
