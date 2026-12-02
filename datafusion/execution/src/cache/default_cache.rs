@@ -298,7 +298,7 @@ mod tests {
     use crate::cache::{Cache, CacheEntryInfo};
     use crate::cache::{CacheKey, CacheValue};
     use crate::cache::{SchemaFingerprint, TableScopedPath};
-    use arrow::array::{Int32Array, ListArray, RecordBatch};
+    use arrow::array::{Array, Int32Array, ListArray, RecordBatch, StructArray};
     use arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use chrono::DateTime;
@@ -1222,6 +1222,50 @@ mod tests {
 
         cache.clear();
         assert_eq!(cache.len(), 0);
+        assert_eq!(cache.memory_used(), 0);
+    }
+
+    #[test]
+    fn test_cache_admits_struct_statistic_at_exact_limit() {
+        let array = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Arc::new(Int32Array::from(vec![42])) as _,
+        )]);
+        let schema = Schema::new(vec![Field::new("s", array.data_type().clone(), false)]);
+        let mut stats = Statistics::new_unknown(&schema);
+        let meta = create_test_meta("test.parquet", 100);
+        let key = TableScopedPath {
+            path: meta.location.clone(),
+            table: None,
+        };
+
+        let arc_refcounts = 2 * size_of::<usize>();
+        let struct_bytes = arc_refcounts + array.get_array_memory_size();
+        let stats_overhead = arc_refcounts
+            + size_of::<Statistics>()
+            + stats.column_statistics.capacity() * size_of::<ColumnStatistics>();
+        let budget = key.path.as_ref().len()
+            + meta.location.as_ref().len()
+            + stats_overhead
+            + struct_bytes;
+
+        stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Struct(Arc::new(array)));
+        let value = CachedFileMetadata::new(
+            meta,
+            Arc::new(SchemaFingerprint::from_schema(&schema)),
+            Arc::new(stats),
+            None,
+        );
+
+        let cache = DefaultCache::new(budget);
+        cache.put(&key, value.clone());
+        assert!(cache.contains_key(&key));
+        assert_eq!(cache.memory_used(), budget);
+
+        let cache = DefaultCache::new(budget - 1);
+        cache.put(&key, value);
+        assert!(!cache.contains_key(&key));
         assert_eq!(cache.memory_used(), 0);
     }
 

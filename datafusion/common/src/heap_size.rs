@@ -737,6 +737,24 @@ mod tests {
     }
 
     #[test]
+    fn test_list_view_array() {
+        use arrow::array::types::Int32Type;
+
+        let rows = [Some([Some(1), None]), None];
+        let array = ListViewArray::from_iter_primitive::<Int32Type, _, _>(rows);
+        let large = LargeListViewArray::from_iter_primitive::<Int32Type, _, _>(rows);
+
+        assert_eq!(
+            size(&array),
+            array.get_array_memory_size() - size_of::<ListViewArray>()
+        );
+        assert_eq!(
+            size(&large),
+            large.get_array_memory_size() - size_of::<LargeListViewArray>()
+        );
+    }
+
+    #[test]
     fn test_struct_array() {
         use arrow::array::Int32Array;
 
