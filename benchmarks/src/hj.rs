@@ -553,6 +553,97 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         probe_size: "100K_count",
         isolate_partitioned_join: true,
     },
+    // Q29: a fact table carrying four DECIMAL columns through a join to a small
+    // dimension, into an aggregation (a TPC-DS store_sales-to-dimension shape).
+    // Build Side: supplier (100K rows, CollectLeft) | Probe Side: lineitem (60M
+    // rows), each of which finds exactly one supplier, in order.
+    HashJoinQuery {
+        sql: r###"SELECT s.s_nationkey, sum(l.l_quantity), sum(l.l_extendedprice),
+          sum(l.l_discount), sum(l.l_tax)
+        FROM supplier s JOIN lineitem l ON s.s_suppkey = l.l_suppkey
+        GROUP BY s.s_nationkey"###,
+        density: 1.0,
+        prob_hit: 1.0,
+        build_size: "100K",
+        probe_size: "60M_4_decimal_payload",
+        isolate_partitioned_join: false,
+    },
+    // Q30: Q29 with one supplier in ten left out of the build side, so about 90%
+    // of the probe rows find one.
+    HashJoinQuery {
+        sql: r###"SELECT s.s_nationkey, sum(l.l_quantity), sum(l.l_extendedprice),
+          sum(l.l_discount), sum(l.l_tax)
+        FROM (SELECT s_suppkey, s_nationkey FROM supplier WHERE s_suppkey % 10 <> 0) s
+        JOIN lineitem l ON s.s_suppkey = l.l_suppkey
+        GROUP BY s.s_nationkey"###,
+        density: 0.9,
+        prob_hit: 0.9,
+        build_size: "90K",
+        probe_size: "60M_4_decimal_payload",
+        isolate_partitioned_join: false,
+    },
+    // Q31: Q29's payload through a Partitioned join to a large dimension.
+    // Build Side: orders (15M rows) | Probe Side: lineitem (60M rows), each of
+    // which finds exactly one order.
+    HashJoinQuery {
+        sql: r###"SELECT o.o_orderpriority, sum(l.l_quantity), sum(l.l_extendedprice),
+          sum(l.l_discount), sum(l.l_tax)
+        FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey
+        GROUP BY o.o_orderpriority"###,
+        density: 1.0,
+        prob_hit: 1.0,
+        build_size: "15M",
+        probe_size: "60M_4_decimal_payload",
+        isolate_partitioned_join: true,
+    },
+    // Q32: the payload carried through two joins in a row (TPC-DS q04's
+    // year_total shape): lineitem to orders, then the result to customer.
+    // Build Sides: orders (15M rows), customer (1.5M rows) | Probe Side:
+    // lineitem (60M rows); every row finds one row in each.
+    HashJoinQuery {
+        sql: r###"SELECT c.c_nationkey, sum(ol.l_quantity), sum(ol.l_extendedprice),
+          sum(ol.l_discount), sum(ol.l_tax)
+        FROM customer c
+        JOIN (
+          SELECT o.o_custkey, l.l_quantity, l.l_extendedprice, l.l_discount, l.l_tax
+          FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey
+        ) ol ON c.c_custkey = ol.o_custkey
+        GROUP BY c.c_nationkey"###,
+        density: 1.0,
+        prob_hit: 1.0,
+        build_size: "15M_then_1.5M",
+        probe_size: "60M_4_decimal_payload_two_joins",
+        isolate_partitioned_join: true,
+    },
+    // Q33: Q29 without the payload: the join carries no probe column.
+    HashJoinQuery {
+        sql: r###"SELECT s.s_nationkey, count(*)
+        FROM supplier s JOIN lineitem l ON s.s_suppkey = l.l_suppkey
+        GROUP BY s.s_nationkey"###,
+        density: 1.0,
+        prob_hit: 1.0,
+        build_size: "100K",
+        probe_size: "60M_no_payload",
+        isolate_partitioned_join: false,
+    },
+    // Q34: Q29 with every supplier twice on the build side, so each probe row
+    // finds two rows.
+    HashJoinQuery {
+        sql: r###"SELECT s.s_nationkey, sum(l.l_quantity), sum(l.l_extendedprice),
+          sum(l.l_discount), sum(l.l_tax)
+        FROM (
+          SELECT s_suppkey, s_nationkey FROM supplier
+          UNION ALL
+          SELECT s_suppkey, s_nationkey + 25 FROM supplier
+        ) s
+        JOIN lineitem l ON s.s_suppkey = l.l_suppkey
+        GROUP BY s.s_nationkey"###,
+        density: 1.0,
+        prob_hit: 1.0,
+        build_size: "200K_(2_rows_per_key)",
+        probe_size: "60M_4_decimal_payload",
+        isolate_partitioned_join: false,
+    },
 ];
 
 impl RunOpt {
@@ -598,6 +689,15 @@ impl RunOpt {
             }
         }
 
+        let thresholds = {
+            let state = ctx.state();
+            let optimizer = &state.config().options().optimizer;
+            (
+                optimizer.hash_join_single_partition_threshold,
+                optimizer.hash_join_single_partition_threshold_rows,
+            )
+        };
+
         let mut benchmark_run = BenchmarkRun::new();
         benchmark_run.set_memory_pool(&ctx.runtime_env().memory_pool);
 
@@ -617,17 +717,22 @@ impl RunOpt {
 
             // For Q23 force Partitioned mode: zero the CollectLeft thresholds
             // so the planner cannot prove the build side is small (as happens
-            // when the datasource provides no row-count stats).
-            if query.isolate_partitioned_join {
-                ctx.sql(
-                    "SET datafusion.optimizer.hash_join_single_partition_threshold = 0",
-                )
-                .await?;
-                ctx.sql(
-                    "SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0",
-                )
-                .await?;
-            }
+            // when the datasource provides no row-count stats). Other queries
+            // get the session's thresholds back, so a query plans the same in
+            // a run of every query as when run alone.
+            let (threshold, threshold_rows) = if query.isolate_partitioned_join {
+                (0, 0)
+            } else {
+                thresholds
+            };
+            ctx.sql(&format!(
+                "SET datafusion.optimizer.hash_join_single_partition_threshold = {threshold}"
+            ))
+            .await?;
+            ctx.sql(&format!(
+                "SET datafusion.optimizer.hash_join_single_partition_threshold_rows = {threshold_rows}"
+            ))
+            .await?;
 
             let query_run = self
                 .benchmark_query(query.sql, &query_id.to_string(), &ctx)
