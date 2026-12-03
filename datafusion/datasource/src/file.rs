@@ -13,6 +13,11 @@ use crate::file_groups::FileGroupPartitioner;
 use crate::file_scan_config::FileScanConfig;
 use crate::file_stream::FileOpener;
 use crate::morsel::{FileOpenerMorselizer, Morselizer};
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionFileSourceFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_file_source;
 #[expect(deprecated)]
 use crate::schema_adapter::SchemaAdapterFactory;
 use datafusion_common::config::ConfigOptions;
@@ -391,6 +396,8 @@ pub trait FileSource: Any + Send + Sync {
     ///
     /// A file source defined outside DataFusion returns the `extension` arm, which
     /// carries a name and an opaque payload.
+    /// Implement [`ExtensionFileSourceFromProto`] and register it so that the
+    /// decoding session can rebuild the file source from that payload.
     ///
     /// The default returns `Ok(None)`. The caller then encodes the whole
     /// [`DataSourceExec`](crate::source::DataSourceExec) with its extension codec.
