@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! ParquetSource implementation for reading parquet files
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_functions::core::file_row_index::FileRowIndexFunc;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
 use datafusion_physical_expr::projection::ProjectionExprs;
-use datafusion_physical_expr::utils::split_conjunction;
+use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{EquivalenceProperties, conjunction};
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::rewrite::{
@@ -302,6 +303,11 @@ pub struct ParquetSource {
     pub(crate) metadata_size_hint: Option<usize>,
     /// Projection to apply to the output.
     pub(crate) projection: ProjectionExprs,
+    /// Whether conjuncts without a dynamic filter become row filters.
+    /// `None` until [`FileSource::try_pushdown_filters`] decides, which means
+    /// they do. Once true it stays true: the filters it pushed are no longer
+    /// evaluated above the scan.
+    pub(crate) push_static_filters: Option<bool>,
     #[cfg(feature = "parquet_encryption")]
     pub(crate) encryption_factory: Option<Arc<dyn EncryptionFactory>>,
     /// If true, the opener flips row-group iteration order. Unless
@@ -337,6 +343,7 @@ impl ParquetSource {
         let indices: Vec<usize> = (0..full_schema.fields().len()).collect();
         Self {
             projection: ProjectionExprs::from_indices(&indices, full_schema),
+            push_static_filters: None,
             table_schema,
             table_parquet_options: TableParquetOptions::default(),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -442,6 +449,10 @@ impl ParquetSource {
     /// Return the value described in [`Self::with_pushdown_filters`]
     pub(crate) fn pushdown_filters(&self) -> bool {
         self.table_parquet_options.global.pushdown_filters
+    }
+
+    pub(crate) fn push_static_filters(&self) -> bool {
+        self.push_static_filters.unwrap_or(true)
     }
 
     /// If true, the `RowFilter` made by `pushdown_filters` may try to
@@ -634,6 +645,7 @@ impl FileSource for ParquetSource {
             parquet_file_reader_factory,
             schema_provider: self.schema_provider.clone(),
             pushdown_filters: self.pushdown_filters(),
+            push_static_filters: self.push_static_filters(),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -699,8 +711,7 @@ impl FileSource for ParquetSource {
             .into_iter()
             .filter(|expr| can_expr_be_pushed_down_with_schemas(expr, pushable_schema))
             .filter(|expr| {
-                !crate::row_filter::pushdown_dynamic_only()
-                    || crate::row_filter::is_dynamic(expr)
+                self.push_static_filters() || crate::row_filter::is_dynamic(expr)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -914,6 +925,14 @@ impl FileSource for ParquetSource {
             }
             None => conjunction(allowed_filters),
         };
+        if filters.iter().any(|f| {
+            matches!(f.discriminant, PushedDown::Yes)
+                && !crate::row_filter::is_dynamic(&f.predicate)
+        }) && source.push_static_filters != Some(true)
+        {
+            source.push_static_filters =
+                Some(should_push_static_filters(&predicate, &source.projection));
+        }
         source.predicate = Some(predicate);
         source = source.with_pushdown_filters(pushdown_filters);
         let source = Arc::new(source);
@@ -929,7 +948,7 @@ impl FileSource for ParquetSource {
             filters
                 .iter()
                 .map(|f| {
-                    if crate::row_filter::pushdown_dynamic_only()
+                    if !source.push_static_filters()
                         && !crate::row_filter::is_dynamic(&f.predicate)
                     {
                         PushedDown::No
@@ -1173,6 +1192,7 @@ impl FileSource for ParquetSource {
             batch_size: _,
             metadata_size_hint,
             // Carried by `base` as projection expressions.
+            push_static_filters: _,
             projection: _,
             // Not serialized or restored by the default decoder.
             #[cfg(feature = "parquet_encryption")]
@@ -1393,6 +1413,37 @@ fn table_schema_with_row_index_col(table_schema: &TableSchema) -> (TableSchema, 
             .build(),
         Column::new(&row_index_name, row_index_table_idx),
     )
+}
+
+/// Whether the conjuncts of `predicate` without a dynamic filter should
+/// become row filters of a scan that outputs `projection`.
+///
+/// A row filter decodes its columns first and then only the selected rows of
+/// the other columns, which pays off when there are more of those. Otherwise
+/// decoding all columns and filtering afterwards is cheaper.
+fn should_push_static_filters(
+    predicate: &Arc<dyn PhysicalExpr>,
+    projection: &ProjectionExprs,
+) -> bool {
+    match std::env::var("DF_PUSHDOWN_MODE").as_deref() {
+        Ok("dynamic") => return false,
+        Ok("auto") => {}
+        _ => return true,
+    }
+    let filter_columns: HashSet<String> = split_conjunction(predicate)
+        .into_iter()
+        .filter(|expr| !crate::row_filter::is_dynamic(expr))
+        .flat_map(collect_columns)
+        .map(|column| column.name().to_string())
+        .collect();
+    let other_columns = projection
+        .iter()
+        .flat_map(|proj| collect_columns(&proj.expr))
+        .map(|column| column.name().to_string())
+        .filter(|name| !filter_columns.contains(name))
+        .collect::<HashSet<_>>()
+        .len();
+    other_columns > filter_columns.len()
 }
 
 #[cfg(test)]

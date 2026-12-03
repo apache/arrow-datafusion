@@ -420,7 +420,8 @@ pub fn build_row_filter(
     // that splits conjuncts, orders candidates, and wires metrics — callers
     // that build once per file go through the same code as the per-row-group
     // rebuild path in `RowFilterContext`.
-    let Some(prebuilt) = prebuild_row_filter_candidates(expr, file_schema, metadata)?
+    let Some(prebuilt) =
+        prebuild_row_filter_candidates(expr, file_schema, metadata, true)?
     else {
         return Ok(None);
     };
@@ -476,13 +477,14 @@ pub(crate) fn prebuild_row_filter_candidates(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &SchemaRef,
     metadata: &ParquetMetaData,
+    push_static_filters: bool,
 ) -> Result<Option<Vec<PrebuiltRowFilterCandidate>>> {
     // Split into conjuncts:
     // `a = 1 AND b = 2 AND c = 3` -> [`a = 1`, `b = 2`, `c = 3`]
     let predicates = split_conjunction(expr);
     let candidates: Vec<FilterCandidate> = predicates
         .into_iter()
-        .filter(|expr| !pushdown_dynamic_only() || is_dynamic(expr))
+        .filter(|expr| push_static_filters || is_dynamic(expr))
         .map(|expr| {
             FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
                 .build(metadata)
@@ -514,13 +516,6 @@ pub(crate) fn prebuild_row_filter_candidates(
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Some(prebuilt))
-}
-
-/// When set (`DF_PUSHDOWN_MODE=dynamic`), only conjuncts holding a dynamic
-/// filter become row filters; static conjuncts stay in a `FilterExec`.
-pub(crate) fn pushdown_dynamic_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DF_PUSHDOWN_MODE").is_ok_and(|v| v == "dynamic"))
 }
 
 pub(crate) fn is_dynamic(expr: &Arc<dyn PhysicalExpr>) -> bool {
