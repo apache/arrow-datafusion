@@ -116,11 +116,6 @@ impl BaselineMetrics {
         &self.output_batches
     }
 
-    /// return the metric for the total number of output bytes produced
-    pub fn output_bytes(&self) -> &Count {
-        &self.output_bytes
-    }
-
     /// Returns a derived metric that summarizes how unevenly `output_rows`
     /// are distributed across partitions.
     ///
