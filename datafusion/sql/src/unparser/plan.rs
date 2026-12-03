@@ -39,7 +39,7 @@ use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX}
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
     LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    TableScan, Unnest, UserDefinedLogicalNode, Window, cast, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -383,17 +383,12 @@ impl Unparser<'_> {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
+                select.group_by(self.group_by_to_sql(
+                    agg,
+                    &unparser_agg_scope,
+                    &items,
+                )?);
                 select.projection(items);
-                select.group_by(ast::GroupByExpr::Expressions(
-                    agg.group_expr
-                        .iter()
-                        .cloned()
-                        .map(|expr| {
-                            self.expr_to_sql(&unparser_agg_scope.normalize(expr)?)
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    vec![],
-                ));
                 Ok(true)
             }
             (None, Some(window)) => {
@@ -584,6 +579,52 @@ impl Unparser<'_> {
             Some(agg) => UnparserAggScope::new(agg).prepare_sort_expr(sort_expr, input),
             None => unproject_sort_expr(sort_expr, None, input),
         }
+    }
+
+    /// Unparses the group keys of `agg`, whose `SELECT` lists `select_items`.
+    fn group_by_to_sql(
+        &self,
+        agg: &Aggregate,
+        scope: &UnparserAggScope,
+        select_items: &[ast::SelectItem],
+    ) -> Result<ast::GroupByExpr> {
+        let exprs = agg
+            .group_expr
+            .iter()
+            .map(|expr| {
+                let expr = scope.normalize(expr.clone())?.unalias();
+                let sql = self.expr_to_sql(&expr)?;
+                // A bare integer in GROUP BY means an output column position, and
+                // dialects such as PostgreSQL reject other bare constants.
+                let Expr::Literal(value, _) = &expr else {
+                    return Ok(sql);
+                };
+                let position = select_items.iter().position(|item| {
+                    matches!(
+                        item,
+                        ast::SelectItem::UnnamedExpr(item_expr)
+                            | ast::SelectItem::ExprWithAlias { expr: item_expr, .. }
+                            if *item_expr == sql
+                    )
+                });
+                if let Some(position) = position {
+                    Ok(ast::Expr::value(ast::Value::Number(
+                        // GROUP BY positions are 1-based
+                        (position + 1).to_string(),
+                        false,
+                    )))
+                } else if let Ok(cast_sql @ ast::Expr::Cast { .. }) =
+                    self.expr_to_sql(&cast(expr.clone(), value.data_type()))
+                {
+                    // A cast is not a constant, so it is grouped by as an expression.
+                    Ok(cast_sql)
+                } else {
+                    // Types without a SQL cast, such as NULL, keep the bare literal.
+                    Ok(sql)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ast::GroupByExpr::Expressions(exprs, Vec::new()))
     }
 
     fn derive(
@@ -1373,18 +1414,12 @@ impl Unparser<'_> {
                             self.select_item_to_sql(&unparser_agg_scope.normalize(expr)?)
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    select.group_by(self.group_by_to_sql(
+                        agg,
+                        &unparser_agg_scope,
+                        &exprs,
+                    )?);
                     select.projection(exprs);
-
-                    select.group_by(ast::GroupByExpr::Expressions(
-                        agg.group_expr
-                            .iter()
-                            .cloned()
-                            .map(|expr| {
-                                self.expr_to_sql(&unparser_agg_scope.normalize(expr)?)
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        vec![],
-                    ));
                 } else if Self::contains_aggregate_before_relation(agg.input.as_ref()) {
                     return self.derive_with_dialect_alias(
                         "derived_aggregate",
