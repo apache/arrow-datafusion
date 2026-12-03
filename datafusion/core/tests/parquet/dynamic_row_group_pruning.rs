@@ -24,6 +24,7 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::ScalarValue;
 use parquet::arrow::ArrowWriter;
@@ -102,6 +103,84 @@ fn file_with_missing_null_count(descending: bool, has_null: bool) -> NamedTempFi
         .finish()
         .unwrap();
     file
+}
+
+/// Real files written by parquet-rs 53.0.0, which left out a zero `null_count`
+/// (see `tests/data/legacy_null_counts/README.md`). A missing count is zero for
+/// that writer, but stays unknown once `created_by` is overridden.
+#[tokio::test]
+async fn missing_null_count_is_zero_for_legacy_writers() {
+    for (file, expected_topk_pruned, expected_fully_matched) in [
+        ("parquet_rs_53_0_0.parquet", 1, 2),
+        ("custom_created_by.parquet", 0, 0),
+    ] {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1)
+            .with_parquet_page_index_pruning(false);
+        // Keep the live filter on the row-group path, as in
+        // `dynamic_rg_pruning_preserves_missing_null_count`.
+        config.options_mut().execution.collect_statistics = false;
+        config.options_mut().optimizer.enable_sort_pushdown = false;
+        config
+            .options_mut()
+            .optimizer
+            .enable_topk_dynamic_filter_pushdown = true;
+        config.options_mut().execution.parquet.pushdown_filters = false;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_parquet(
+            "t",
+            &format!("tests/data/legacy_null_counts/{file}"),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Runtime TopK pruning: with `NULLS FIRST` the live filter keeps
+        // `v IS NULL`, so a group can be skipped only when its missing count
+        // means zero.
+        let plan = ctx
+            .sql("SELECT v FROM t ORDER BY v NULLS FIRST LIMIT 1")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let batches = collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(None),
+            "{file}",
+        );
+        let metrics = MetricsFinder::find_metrics(plan.as_ref()).unwrap();
+        let pruned = metrics
+            .sum_by_name("row_groups_pruned_dynamic_filter")
+            .unwrap()
+            .as_usize();
+        assert_eq!(pruned, expected_topk_pruned, "{file}\n{metrics}");
+
+        // `v >= 0` holds for every non-null value, so the groups proven
+        // null-free are exactly the fully matched ones.
+        let plan = ctx
+            .sql("SELECT v FROM t WHERE v >= 0")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+        let metrics = MetricsFinder::find_metrics(plan.as_ref()).unwrap();
+        let fully_matched = match metrics
+            .sum(|m| m.value().name() == "row_groups_pruned_statistics")
+            .unwrap()
+        {
+            MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            } => pruning_metrics.fully_matched(),
+            other => panic!("unexpected metric {other:?}"),
+        };
+        assert_eq!(fully_matched, expected_fully_matched, "{file}\n{metrics}");
+    }
 }
 
 #[tokio::test]
@@ -460,35 +539,23 @@ fn build_five_thousand_row_rgs(schema: &Arc<Schema>) -> Vec<RecordBatch> {
         .collect()
 }
 
-/// Regression test for <https://github.com/apache/datafusion/issues/24355>:
-/// when a page-index `RowSelection` is live, the runtime dynamic row-group
-/// pruner is intentionally **not built**, so its `into_builder` rebuild can
-/// never drop a row group without slicing the carried selection (which would
-/// silently return wrong rows). Correctness is bought at the cost of the
-/// dynamic-pruning optimization for this scan.
-///
-/// The behavior asserted below (pruner disabled →
-/// `row_groups_pruned_dynamic_filter == 0`) is expected to change once the
-/// proper upstream fix lands, which keeps both mechanisms:
-/// <https://github.com/apache/arrow-rs/issues/10624> (tracked on the
-/// DataFusion side in <https://github.com/apache/datafusion/issues/24358>).
+/// Runtime dynamic row-group pruning runs while a page-index `RowSelection`
+/// is live. Each row group carries its own local selection, and a pruning
+/// rebuild passes the survivors' selections back to the decoder. See
+/// <https://github.com/apache/datafusion/issues/24355> for the bug that a
+/// single file-wide selection caused.
 ///
 /// Layout: 5 RGs × 1000 rows, with `data_page_row_count_limit=100` so
 /// each RG has 10 pages of 100 rows.
 ///
 /// Query: `SELECT v FROM t WHERE v >= 500 ORDER BY v DESC LIMIT 5`.
 /// - `v >= 500` engages the page index: in RG 0 (values 0..1000) the
-///   first 5 pages (values 0..500) are pruned, the last 5 (500..1000)
-///   are scanned. RGs 1..4 keep all their pages (every page has
-///   `max >= 500`). The decoder receives a `RowSelection` that masks
-///   out those first 5 pages of RG 0 — its presence is what suppresses
-///   the runtime pruner.
-/// - `ORDER BY v DESC LIMIT 5` would let the tightened TopK threshold
-///   (≥ 4995) prune RGs 0..3, but because a row selection is present the
-///   runtime pruner is never created, so `row_groups_pruned_dynamic_filter`
-///   stays 0. Results are still correct and page-index pruning still runs.
+///   first 5 pages (values 0..500) are pruned, and the last 5 are scanned.
+///   RGs 1..4 keep all their pages.
+/// - `ORDER BY v DESC LIMIT 5` tightens the TopK threshold to `>= 4995`,
+///   which proves the other row groups unwinnable once RG 4 is read.
 #[tokio::test]
-async fn dynamic_rg_pruning_disabled_when_page_index_row_selection_present() {
+async fn dynamic_rg_pruning_with_page_index_row_selection() {
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
     let batches = build_five_thousand_row_rgs(&schema);
 
@@ -517,9 +584,7 @@ async fn dynamic_rg_pruning_disabled_when_page_index_row_selection_present() {
         );
     }
 
-    // Page-index pruning still engages: RG 0's first 5 pages are entirely
-    // < 500. #24355 only suppresses the *runtime* row-group pruner, not
-    // page-index pruning, so this must remain non-zero.
+    // Page-index pruning engages: RG 0's first 5 pages are entirely < 500.
     let pages_pruned = output.metric_value("page_index_pages_pruned").unwrap_or(0);
     assert!(
         pages_pruned >= 5,
@@ -528,18 +593,13 @@ async fn dynamic_rg_pruning_disabled_when_page_index_row_selection_present() {
         output.description(),
     );
 
-    // The runtime dynamic pruner must be disabled while a page-index row
-    // selection is live (#24355): with no pruner there is no rebuild that
-    // could misapply the carried selection. Before the fix the pruner ran
-    // and this metric was >= 1.
     let pruned = output
         .row_groups_pruned_dynamic_filter()
         .expect("`row_groups_pruned_dynamic_filter` metric must be registered");
-    assert_eq!(
-        pruned,
-        0,
-        "runtime row-group pruning must be skipped when a page-index row \
-         selection is present; pruned={pruned}\n{}",
+    assert!(
+        pruned >= 1,
+        "runtime row-group pruning must run with a page-index row selection; \
+         pruned={pruned}\n{}",
         output.description(),
     );
 }
@@ -908,10 +968,7 @@ async fn topk_pushdown_does_not_reread_delivered_row_group() {
     // enables `pushdown_filters`, required for the dynamic filter to reach the
     // parquet scan. Page-index reading is disabled: this test exercises the
     // #24352 empty-row-group / rg_plan-sync path, which is row-filter-driven and
-    // does not need the page index. With the page index on, `search_phrase <> ''`
-    // produces an intra-row-group `RowSelection`, and #24355 disables the runtime
-    // pruner whenever a row selection is present — which would stop this test
-    // from exercising the dynamic pruner at all.
+    // does not need the page index.
     let mut config = SessionConfig::new();
     config.options_mut().execution.parquet.enable_page_index = false;
     let mut ctx = ContextWithParquet::with_config(

@@ -358,15 +358,16 @@ struct ConsumingInputStreamsState {
     /// Key is the partition number.
     channels: HashMap<usize, PartitionChannels>,
 
-    /// Helper that ensures that background jobs are killed once they are no longer needed.
-    abort_helper: Arc<Vec<SpawnedTask<()>>>,
+    /// Last drop of this Arc will abort any running producer tasks.
+    /// Reset once all streams are started.
+    producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 }
 
 impl Debug for ConsumingInputStreamsState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsumingInputStreamsState")
             .field("num_channels", &self.channels.len())
-            .field("abort_helper", &self.abort_helper)
+            .field("producer_tasks", &self.producer_tasks)
             .finish()
     }
 }
@@ -623,7 +624,7 @@ impl RepartitionExecState {
         }
         *self = Self::ConsumingInputStreams(ConsumingInputStreamsState {
             channels,
-            abort_helper: Arc::new(spawned_tasks),
+            producer_tasks: Arc::new(spawned_tasks),
         });
         match self {
             RepartitionExecState::ConsumingInputStreams(value) => Ok(value),
@@ -1786,7 +1787,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let stream = futures::stream::once(async move {
             // lock scope
-            let (rx, reservation, spill_readers, abort_helper) = {
+            let (rx, reservation, spill_readers, producer_tasks) = {
                 // lock mutexes
                 let mut state = state.lock();
                 let state = state.consume_input_streams(
@@ -1812,12 +1813,15 @@ impl ExecutionPlan for RepartitionExec {
                     .remove(&partition)
                     .expect("partition not used yet");
 
-                (
-                    rx,
-                    reservation,
-                    spill_readers,
-                    Arc::clone(&state.abort_helper),
-                )
+                // The last output partition takes the handle. Otherwise the plan node
+                // keeps the input tasks alive after every output stream drops.
+                let producer_tasks = if state.channels.is_empty() {
+                    std::mem::take(&mut state.producer_tasks)
+                } else {
+                    Arc::clone(&state.producer_tasks)
+                };
+
+                (rx, reservation, spill_readers, producer_tasks)
             };
 
             trace!(
@@ -1841,7 +1845,7 @@ impl ExecutionPlan for RepartitionExec {
                         Box::pin(PerPartitionStream::new(
                             Arc::clone(&schema_captured),
                             receiver,
-                            Arc::clone(&abort_helper),
+                            Arc::clone(&producer_tasks),
                             Arc::clone(&reservation),
                             spill_stream,
                             1, // Each receiver handles one input partition
@@ -1879,7 +1883,7 @@ impl ExecutionPlan for RepartitionExec {
                     rx.into_iter()
                         .next()
                         .expect("at least one receiver should exist"),
-                    abort_helper,
+                    producer_tasks,
                     reservation,
                     spill_stream,
                     num_input_partitions,
@@ -2206,11 +2210,13 @@ impl RepartitionExec {
         // and per-partition constants no longer hold.
         if input.output_partitioning().partition_count() > 1 {
             eq_properties.clear_orderings();
+            eq_properties.clear_groupings();
+            // Clear the constants first: an ordering added while they hold
+            // implies orderings that hold only within each input partition.
+            eq_properties.clear_per_partition_constants();
             if preserve_order && let Some(ordering) = input.output_ordering() {
                 eq_properties.add_ordering(ordering.clone());
             }
-            eq_properties.clear_groupings();
-            eq_properties.clear_per_partition_constants();
         }
         eq_properties
     }
@@ -2490,7 +2496,7 @@ struct PerPartitionStream {
     receiver: DistributionReceiver<MaybeBatch>,
 
     /// Handle to ensure background tasks are killed when no longer needed.
-    _drop_helper: Arc<Vec<SpawnedTask<()>>>,
+    _producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 
     /// Memory reservation.
     reservation: SharedMemoryReservation,
@@ -2514,7 +2520,7 @@ impl PerPartitionStream {
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
-        drop_helper: Arc<Vec<SpawnedTask<()>>>,
+        producer_tasks: Arc<Vec<SpawnedTask<()>>>,
         reservation: SharedMemoryReservation,
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
@@ -2523,7 +2529,7 @@ impl PerPartitionStream {
         Self {
             schema,
             receiver,
-            _drop_helper: drop_helper,
+            _producer_tasks: producer_tasks,
             reservation,
             spill_stream,
             state: StreamState::ReadingMemory,
@@ -2990,6 +2996,78 @@ mod tests {
             HashSet::from([6, 7, 8])
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_equal_split_points() -> Result<()> {
+        let schema = test_schema(false);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![5, 10, 15, 25]))],
+        )?;
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::default(), vec![10, 10, 20])?;
+
+        let output = repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(
+            output
+                .iter()
+                .map(|partition| collect_partition_u32_values(partition))
+                .collect::<Vec<_>>(),
+            vec![
+                vec![Some(5)],
+                vec![],
+                vec![Some(10), Some(15)],
+                vec![Some(25)],
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_equal_split_points_compound_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![5, 10, 10, 15, 20, 20, 25])),
+                Arc::new(UInt32Array::from(vec![1, 0, 1, 1, 0, 1, 1])),
+            ],
+        )?;
+        let point = |a, b| {
+            SplitPoint::new(vec![
+                ScalarValue::UInt32(Some(a)),
+                ScalarValue::UInt32(Some(b)),
+            ])
+        };
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            [
+                PhysicalSortExpr::new_default(col("a", &schema)?),
+                PhysicalSortExpr::new_default(col("b", &schema)?),
+            ]
+            .into(),
+            vec![point(10, 1), point(10, 1), point(20, 1)],
+        )?);
+
+        let output = repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(
+            output
+                .iter()
+                .map(|partition| collect_partition_u32_pairs(partition))
+                .collect::<Vec<_>>(),
+            vec![
+                vec![(5, 1), (10, 0)],
+                vec![],
+                vec![(10, 1), (15, 1), (20, 0)],
+                vec![(20, 1), (25, 1)],
+            ]
+        );
         Ok(())
     }
 
@@ -4419,6 +4497,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_drop_all_outputs_cancel() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float32, true)]));
+
+        let blocking_exec = Arc::new(BlockingExec::new(Arc::clone(&schema), 2));
+        let refs = blocking_exec.refs();
+        let repartition_exec: Arc<RepartitionExec> = Arc::new(RepartitionExec::try_new(
+            blocking_exec,
+            Partitioning::RoundRobinBatch(2),
+        )?);
+
+        let mut stream0 = repartition_exec.execute(0, Arc::clone(&task_ctx))?;
+        let mut stream1 = repartition_exec.execute(1, Arc::clone(&task_ctx))?;
+        assert!(futures::poll!(stream0.next()).is_pending());
+        assert!(futures::poll!(stream1.next()).is_pending());
+        drop(stream0);
+        drop(stream1);
+
+        // Wait for for everything to get dropped
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::sync::Weak::strong_count(&refs) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("input streams must drop while the plan is alive");
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn hash_repartition_avoid_empty_batch() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
         let batch = RecordBatch::try_from_iter(vec![(
@@ -4939,6 +5049,105 @@ mod test {
             DataSourceExec: partitions=1, partition_sizes=[0]
             DataSourceExec: partitions=1, partition_sizes=[0]
         ");
+        Ok(())
+    }
+
+    /// Merging partitions keeps only the merge key ordering. Here each input
+    /// partition has its own constant `k`, `a = CAST(c AS DATE)`, and is sorted
+    /// by `[k, a, c]`, so within a partition the rows are also sorted by `[c]`.
+    /// Partition `k = 0` has later dates than partition `k = 1`, so the merged
+    /// rows are not sorted by `[c]`.
+    #[tokio::test]
+    async fn test_preserve_order_drops_per_partition_implied_ordering() -> Result<()> {
+        use crate::filter::FilterExec;
+        use crate::sorts::sort::SortExec;
+        use arrow::array::{Date32Array, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, lit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Date32, true),
+            Field::new("c", DataType::Timestamp(TimeUnit::Second, None), true),
+        ]));
+        let partition = |k: i32, days: [i32; 2]| -> Result<Arc<dyn ExecutionPlan>> {
+            // One o'clock on each day:
+            let times = days.map(|day| i64::from(day) * 86_400 + 3_600);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Date32Array::from(days.to_vec())),
+                    Arc::new(TimestampSecondArray::from(times.to_vec())),
+                ],
+            )?;
+            let source =
+                TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+            Ok(Arc::new(ProjectionExec::try_new(
+                vec![
+                    (lit(ScalarValue::Int32(Some(k))), "k".to_string()),
+                    (col("a", &schema)?, "a".to_string()),
+                    (col("c", &schema)?, "c".to_string()),
+                ],
+                source,
+            )?))
+        };
+        let union =
+            UnionExec::try_new(vec![partition(0, [10, 11])?, partition(1, [1, 2])?])?;
+        let union_schema = union.schema();
+        let cast_c = Arc::new(CastExpr::new_with_target_field(
+            col("c", &union_schema)?,
+            Arc::new(Field::new("c", DataType::Date32, true)),
+            None,
+        ));
+        let filter = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("a", &union_schema)?,
+                Operator::Eq,
+                cast_c,
+            )),
+            union,
+        )?);
+        let ordering = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| Ok(PhysicalSortExpr::new_default(col(name, &union_schema)?)))
+                .collect::<Result<Vec<_>>>()
+        };
+        let sort = Arc::new(
+            SortExec::new(
+                LexOrdering::new(ordering(&["k", "a", "c"])?).unwrap(),
+                filter,
+            )
+            .with_preserve_partitioning(true),
+        );
+        assert!(
+            sort.properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering(&["c"])?)?
+        );
+
+        let exec = Arc::new(
+            RepartitionExec::try_new(sort, Partitioning::RoundRobinBatch(1))?
+                .with_preserve_order(),
+        );
+        let properties = exec.properties().equivalence_properties();
+        assert!(properties.ordering_satisfy(ordering(&["k", "a", "c"])?)?);
+        assert!(!properties.ordering_satisfy(ordering(&["c"])?)?);
+
+        let batches = crate::collect(exec, Arc::new(TaskContext::default())).await?;
+        assert_batches_eq!(
+            [
+                "+---+------------+---------------------+",
+                "| k | a          | c                   |",
+                "+---+------------+---------------------+",
+                "| 0 | 1970-01-11 | 1970-01-11T01:00:00 |",
+                "| 0 | 1970-01-12 | 1970-01-12T01:00:00 |",
+                "| 1 | 1970-01-02 | 1970-01-02T01:00:00 |",
+                "| 1 | 1970-01-03 | 1970-01-03T01:00:00 |",
+                "+---+------------+---------------------+",
+            ],
+            &batches
+        );
         Ok(())
     }
 

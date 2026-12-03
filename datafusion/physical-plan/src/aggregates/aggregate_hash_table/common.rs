@@ -7,10 +7,9 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, new_empty_array, new_null_array,
-};
-use arrow::compute::{filter_record_batch, prep_null_mask_filter};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, new_null_array};
+use arrow::buffer::BooleanBuffer;
+use arrow::compute::prep_null_mask_filter;
 use arrow::datatypes::SchemaRef;
 use arrow::downcast_dictionary_array;
 use arrow::record_batch::RecordBatch;
@@ -23,7 +22,9 @@ use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use log::debug;
 
 use crate::PhysicalExpr;
-use crate::aggregates::aggregate_argument::AggregateArgument;
+use crate::aggregates::aggregate_argument::{
+    AggregateArgument, AggregateFilter, AggregateSelection,
+};
 use crate::aggregates::group_values::{
     AccumulatorPhase, AggregateAccumulatorMetrics, AggregateArgumentMetrics,
     GroupByMetrics, GroupValues, new_group_values,
@@ -159,6 +160,10 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .map(|(((agg_expr, arguments), filter), submetrics)| {
                 let accumulator =
                     create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
+                let arguments = arguments
+                    .into_iter()
+                    .map(|expr| AggregateArgument::try_new(expr, &input_schema))
+                    .collect::<Result<_>>()?;
                 Ok(HashAggregateAccumulator::new(
                     Arc::clone(agg_expr),
                     arguments,
@@ -482,13 +487,11 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             let values = state
                 .accumulators
                 .iter()
-                .map(|acc| {
-                    Ok(CompactedAccumulatorArgs {
-                        arguments: acc.null_arguments(&self.input_schema, 0)?,
-                        selection: None,
-                    })
+                .map(|acc| CompactedAccumulatorArgs {
+                    arguments: acc.null_arguments(0),
+                    selection: AggregateSelection::All,
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Vec<_>>();
             group_by_metrics.time_aggregation(|| {
                 for (idx, (acc, values)) in
                     state.accumulators.iter_mut().zip(values.iter()).enumerate()
@@ -519,10 +522,10 @@ pub(super) struct HashAggregateAccumulator {
     /// Example: `CORR(x, y)` stores two arguments here, while `SUM(x)` stores one.
     arguments: Vec<AggregateArgument>,
 
-    /// Optional `FILTER` expression for this accumulator.
+    /// Optional `FILTER` clause for this accumulator.
     ///
     /// Example: `SUM(x) FILTER (WHERE x > 10)` stores the `x > 10` predicate.
-    filter: Option<Arc<dyn PhysicalExpr>>,
+    filter: Option<AggregateFilter>,
 
     /// Accumulator state for all groups for one aggregate expression.
     accumulator: Box<dyn GroupsAccumulator>,
@@ -538,7 +541,7 @@ pub(super) type AggregateAccumulator = HashAggregateAccumulator;
 ///
 /// Arguments:
 /// * accumulator to update.
-/// * accumulator's compacted arguments and optional row-aligned selection.
+/// * accumulator's compacted arguments and optional selection.
 /// * one group index per input row, mapping each row to its interned group.
 /// * total number of groups currently interned in that buffer, including newly
 ///   interned groups.
@@ -563,15 +566,17 @@ pub(super) struct CompactedAccumulatorArgs {
     /// Argument arrays containing only selected rows. Some aggregate functions take
     /// multiple arguments.
     pub(super) arguments: Vec<ArrayRef>,
-    /// Original row-aligned selection used only to compact the matching group IDs.
-    pub(super) selection: Option<BooleanArray>,
+    /// Selected rows, used only to compact the matching group IDs. Without a
+    /// filter, every row is selected.
+    pub(super) selection: AggregateSelection,
 }
 
 /// Evaluated aggregate arguments that preserve one output row per input row.
 pub(super) struct RowAlignedAccumulatorArgs {
     /// Row-aligned argument arrays. Rejected rows are represented as nulls.
     pub(super) arguments: Vec<ArrayRef>,
-    /// Original row-aligned filter passed through to state conversion.
+    /// Row-aligned filter passed through to state conversion, `None` if every
+    /// row is selected.
     pub(super) filter: Option<BooleanArray>,
 }
 
@@ -736,14 +741,15 @@ fn compact_group_indices(
 impl HashAggregateAccumulator {
     pub(super) fn new(
         aggregate_expr: Arc<AggregateFunctionExpr>,
-        arguments: Vec<Arc<dyn PhysicalExpr>>,
+        arguments: Vec<AggregateArgument>,
         filter: Option<Arc<dyn PhysicalExpr>>,
         accumulator: Box<dyn GroupsAccumulator>,
         submetrics: Arc<dyn AggregateMetrics>,
     ) -> Self {
+        let filter = filter.map(|predicate| AggregateFilter::new(predicate, &arguments));
         Self {
             aggregate_expr,
-            arguments: arguments.into_iter().map(AggregateArgument::new).collect(),
+            arguments,
             filter,
             accumulator,
             submetrics,
@@ -759,9 +765,11 @@ impl HashAggregateAccumulator {
             Arc::clone(&self.aggregate_expr),
             self.arguments
                 .iter()
-                .map(|argument| Arc::clone(argument.expr()))
+                .map(AggregateArgument::empty_like)
                 .collect(),
-            self.filter.clone(),
+            self.filter
+                .as_ref()
+                .map(|filter| Arc::clone(filter.predicate())),
             accumulator,
             Arc::clone(&self.submetrics),
         ))
@@ -772,6 +780,8 @@ impl HashAggregateAccumulator {
     /// For example, `AVG(2 / x) FILTER (WHERE x > 0)` evaluates `x > 0`
     /// first, then evaluates `2 / x` against a compact batch containing only
     /// selected rows. Filtered rows won't trigger errors such as divide by zero.
+    /// Only the columns that the arguments read are copied into the compact
+    /// batch (see [`AggregateFilter::select`]).
     ///
     /// Before updating [`GroupsAccumulator`], the retained selection is used to
     /// compact the matching group IDs and is not passed through.
@@ -779,32 +789,22 @@ impl HashAggregateAccumulator {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<CompactedAccumulatorArgs> {
-        let selection = self.evaluate_filter(batch)?;
-        let selected_rows = selection.as_ref().map(|selection| selection.true_count());
-        let filtered_batch = match (selection.as_ref(), selected_rows) {
-            (Some(selection), Some(selected_rows))
-                if selected_rows > 0 && selected_rows < batch.num_rows() =>
-            {
-                Some(filter_record_batch(batch, selection)?)
+        let (selection, argument_batch) = match &mut self.filter {
+            None => (AggregateSelection::All, Some(Cow::Borrowed(batch))),
+            Some(filter) => {
+                let selection = filter.evaluate(batch)?;
+                let argument_batch = filter.selected_batch(batch, &selection)?;
+                (selection, argument_batch)
             }
-            _ => None,
-        };
-        let argument_batch = match selected_rows {
-            None => Some(batch),
-            Some(0) => None,
-            Some(selected_rows) if selected_rows == batch.num_rows() => Some(batch),
-            Some(_) => filtered_batch.as_ref(),
         };
         let arguments = self
             .arguments
             .iter_mut()
             .map(|argument| {
-                if let Some(argument_batch) = argument_batch {
+                if let Some(argument_batch) = &argument_batch {
                     argument.evaluate(argument_batch)
                 } else {
-                    let data_type =
-                        argument.expr().data_type(batch.schema_ref().as_ref())?;
-                    Ok(new_empty_array(&data_type))
+                    Ok(argument.null_array(0))
                 }
             })
             .collect::<Result<_>>()?;
@@ -824,30 +824,40 @@ impl HashAggregateAccumulator {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<RowAlignedAccumulatorArgs> {
-        let filter = self.evaluate_filter(batch)?;
-        let selection = filter.as_ref();
-        let arguments = self
-            .arguments
-            .iter_mut()
-            .map(|argument| match selection {
-                Some(selection) => argument.evaluate_selection(batch, selection),
-                None => argument.evaluate(batch),
-            })
-            .collect::<Result<_>>()?;
+        let Some(filter) = &mut self.filter else {
+            return Ok(RowAlignedAccumulatorArgs {
+                arguments: self.evaluate_arguments(batch)?,
+                filter: None,
+            });
+        };
+        let (arguments, selection) = match filter.evaluate(batch)? {
+            AggregateSelection::All => (self.evaluate_arguments(batch)?, None),
+            AggregateSelection::Empty => {
+                // No argument is evaluated, but state conversion still needs
+                // the filter to reject every row: aggregates such as
+                // `array_agg` keep null arguments.
+                let num_rows = batch.num_rows();
+                let rejected =
+                    BooleanArray::new(BooleanBuffer::new_unset(num_rows), None);
+                (self.null_arguments(num_rows), Some(rejected))
+            }
+            AggregateSelection::Rows(selection) => {
+                let selected = filter.select(batch, &selection)?;
+                let arguments = self
+                    .arguments
+                    .iter_mut()
+                    .map(|argument| {
+                        argument.evaluate_selection(batch, &selection, &selected)
+                    })
+                    .collect::<Result<_>>()?;
+                (arguments, Some(selection))
+            }
+        };
 
-        Ok(RowAlignedAccumulatorArgs { arguments, filter })
-    }
-
-    fn evaluate_filter(&self, batch: &RecordBatch) -> Result<Option<BooleanArray>> {
-        self.filter
-            .as_ref()
-            .map(|filter| {
-                filter
-                    .evaluate(batch)
-                    .and_then(|value| value.into_array(batch.num_rows()))
-                    .map(|filter| filter.as_boolean().clone())
-            })
-            .transpose()
+        Ok(RowAlignedAccumulatorArgs {
+            arguments,
+            filter: selection,
+        })
     }
 
     pub(super) fn size(&self) -> usize {
@@ -865,11 +875,15 @@ impl HashAggregateAccumulator {
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> Result<()> {
-        let filtered_group_indices = values
-            .selection
-            .as_ref()
-            .and_then(|selection| compact_group_indices(group_indices, selection));
-        let group_indices = filtered_group_indices.as_deref().unwrap_or(group_indices);
+        let compacted;
+        let group_indices = match &values.selection {
+            AggregateSelection::All => group_indices,
+            AggregateSelection::Empty => &[],
+            AggregateSelection::Rows(selection) => {
+                compacted = compact_group_indices(group_indices, selection);
+                compacted.as_deref().unwrap_or(group_indices)
+            }
+        };
         self.accumulator.update_batch(
             &values.arguments,
             group_indices,
@@ -884,7 +898,7 @@ impl HashAggregateAccumulator {
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> Result<()> {
-        debug_assert!(values.selection.is_none());
+        debug_assert!(matches!(values.selection, AggregateSelection::All));
         self.accumulator
             .merge_batch(&values.arguments, group_indices, total_num_groups)
     }
@@ -919,17 +933,18 @@ impl HashAggregateAccumulator {
             .convert_to_state(&values.arguments, values.filter.as_ref())
     }
 
-    pub(super) fn null_arguments(
-        &self,
-        input_schema: &SchemaRef,
-        num_rows: usize,
-    ) -> Result<Vec<ArrayRef>> {
+    /// Evaluates every argument for every row of `batch`.
+    fn evaluate_arguments(&mut self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        self.arguments
+            .iter_mut()
+            .map(|argument| argument.evaluate(batch))
+            .collect()
+    }
+
+    pub(super) fn null_arguments(&self, num_rows: usize) -> Vec<ArrayRef> {
         self.arguments
             .iter()
-            .map(|argument| {
-                let data_type = argument.expr().data_type(input_schema)?;
-                Ok(new_null_array(&data_type, num_rows))
-            })
+            .map(|argument| argument.null_array(num_rows))
             .collect()
     }
 }
@@ -953,10 +968,12 @@ impl AggregateHashTableState {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use arrow::array::{
-        Array, BooleanArray, DictionaryArray, Int32Array, Int64Array, PrimitiveArray,
-        StringArray,
+        Array, BooleanArray, DictionaryArray, Int32Array, Int64Array, ListBuilder,
+        PrimitiveArray, StringArray, UInt32Array, UInt32Builder,
     };
     use arrow::buffer::ScalarBuffer;
     use arrow::compute::cast;
@@ -964,13 +981,120 @@ mod tests {
         ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Schema,
         UInt8Type,
     };
-    use datafusion_functions_aggregate::sum::sum_udaf;
+    use datafusion_expr::AggregateMetric;
+    use datafusion_functions_aggregate::{array_agg::array_agg_udaf, sum::sum_udaf};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_expr::expressions::{Column, col};
 
     use super::*;
     use crate::aggregates::group_values::aggregate_sub_metrics;
     use crate::metrics::ExecutionPlanMetricsSet;
+
+    #[derive(Debug)]
+    struct CountingMetric(Arc<AtomicUsize>);
+
+    impl AggregateMetric for CountingMetric {
+        fn add_duration(&self, _duration: Duration) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingMetrics {
+        resolutions: Arc<AtomicUsize>,
+        durations: Arc<AtomicUsize>,
+    }
+
+    impl AggregateMetrics for CountingMetrics {
+        fn metric(&self, _subphase: &'static str) -> Arc<dyn AggregateMetric> {
+            self.resolutions.fetch_add(1, Ordering::Relaxed);
+            Arc::new(CountingMetric(Arc::clone(&self.durations)))
+        }
+    }
+
+    /// `array_agg(DISTINCT)` has a native groups accumulator, so build the
+    /// per-group adapter explicitly to cover its metric handling.
+    fn distinct_adapter(
+        aggregate_expr: Arc<AggregateFunctionExpr>,
+        metrics: Arc<dyn AggregateMetrics>,
+    ) -> GroupsAccumulatorAdapter {
+        let mut adapter =
+            GroupsAccumulatorAdapter::new(move || aggregate_expr.create_accumulator());
+        adapter.set_metrics(metrics);
+        adapter
+    }
+
+    #[test]
+    fn grouped_distinct_adapter_installs_metrics_for_conversion_and_update() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt32,
+            false,
+        )]));
+        let aggregate_expr = Arc::new(
+            AggregateExprBuilder::new(array_agg_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .distinct()
+                .alias("distinct_values")
+                .build()?,
+        );
+        let metric_resolutions = Arc::new(AtomicUsize::new(0));
+        let metric_durations = Arc::new(AtomicUsize::new(0));
+        let mut accumulator = distinct_adapter(
+            aggregate_expr,
+            Arc::new(CountingMetrics {
+                resolutions: Arc::clone(&metric_resolutions),
+                durations: Arc::clone(&metric_durations),
+            }),
+        );
+        let values: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3]));
+
+        accumulator.convert_to_state(&[Arc::clone(&values)], None)?;
+        accumulator.update_batch(&[values], &[0, 1, 2], None, 3)?;
+
+        // Three temporary conversion accumulators and three grouped accumulators
+        // each receive the aggregate expression's metrics.
+        assert_eq!(metric_resolutions.load(Ordering::Relaxed), 6);
+        assert_eq!(metric_durations.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_distinct_adapter_merge_records_metric_once() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt32,
+            false,
+        )]));
+        let aggregate_expr = Arc::new(
+            AggregateExprBuilder::new(array_agg_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .distinct()
+                .alias("distinct_values")
+                .build()?,
+        );
+        let metric_resolutions = Arc::new(AtomicUsize::new(0));
+        let metric_durations = Arc::new(AtomicUsize::new(0));
+        let mut accumulator = distinct_adapter(
+            aggregate_expr,
+            Arc::new(CountingMetrics {
+                resolutions: Arc::clone(&metric_resolutions),
+                durations: Arc::clone(&metric_durations),
+            }),
+        );
+
+        let mut state = ListBuilder::new(UInt32Builder::new());
+        for value in [1, 2, 3] {
+            state.append_value([Some(value)]);
+        }
+        accumulator.merge_batch(&[Arc::new(state.finish())], &[1, 2, 3], 4)?;
+
+        // Four group accumulators each receive the aggregate expression's metrics.
+        assert_eq!(metric_resolutions.load(Ordering::Relaxed), 4);
+        assert_eq!(metric_durations.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 
     #[test]
     fn compact_group_indices_uses_filter_bitmap() {
@@ -1160,7 +1284,7 @@ mod tests {
             create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics))?;
         Ok(HashAggregateAccumulator::new(
             aggregate_expr,
-            vec![argument],
+            vec![AggregateArgument::try_new(argument, schema)?],
             Some(Arc::new(Column::new(filter_name, filter_index))),
             accumulator,
             submetrics,

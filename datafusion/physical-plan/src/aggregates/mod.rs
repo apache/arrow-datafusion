@@ -4,6 +4,11 @@
 
 //! Aggregate functionality
 //!
+//! # Physical design for vectorization
+//!
+//! See [`aggregate_hash_table`] for details on the physical design of group-key
+//! and accumulator storage.
+//!
 //! # Aggregate planning
 //!
 //! DataFusion selects different aggregate implementations (streams) based on the
@@ -37,8 +42,9 @@
 //!
 //! ### Group clustering optimization
 //!
-//! When the input is ordered by group keys, rows are clustered by those keys.
-//! The clustered paths use this guarantee to emit completed groups early.
+//! When the input is ordered by group keys, or its equivalence properties declare
+//! them grouped, rows are clustered by those keys. The clustered paths use this
+//! guarantee to emit completed groups early.
 //!
 //! ```text
 //! AggregateExec (final, clustered)
@@ -121,17 +127,6 @@
 //! This mode is useful in a distributed setting.
 //!
 //! See [`PartialReduceHashAggregateStream`] for details.
-//!
-//! ## 6. Legacy grouped hash aggregation
-//!
-//! [`GroupedHashAggregateStream`] is the legacy implementation that all of the
-//! grouped streams above were split out of. The split is complete, so it is no
-//! longer planned: it is only reachable by setting
-//! [`datafusion.execution.enable_migration_aggregate`](datafusion_common::config::ExecutionOptions::enable_migration_aggregate)
-//! to `false`. That fallback is kept for one release and will then be removed
-//! together with this stream.
-//!
-//! See the issue for details: <https://github.com/apache/datafusion/issues/22710>
 #![expect(rustdoc::private_intra_doc_links)]
 
 use std::borrow::Cow;
@@ -143,7 +138,6 @@ use crate::aggregates::{
     clustered_final_stream::ClusteredFinalAggregateStream,
     clustered_partial_stream::ClusteredPartialAggregateStream,
     clustered_single_stream::ClusteredSingleAggregateStream,
-    grouped_hash_stream::GroupedHashAggregateStream,
     grouped_topk_stream::GroupedTopKAggregateStream,
     hash_stream::{FinalHashAggregateStream, PartialHashAggregateStream},
     partial_reduce_stream::PartialReduceHashAggregateStream,
@@ -179,10 +173,12 @@ use datafusion_common::{
     assert_eq_or_internal_err, internal_err, not_impl_err,
 };
 use datafusion_execution::TaskContext;
+use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::{Accumulator, Aggregate, AggregateMetrics};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr::projection::expr_column_statistics;
 use datafusion_physical_expr::{
     ConstExpr, EquivalenceProperties, physical_exprs_contains,
 };
@@ -206,7 +202,6 @@ mod clustered_single_stream;
 #[cfg(test)]
 mod clustered_test_util;
 pub mod group_values;
-mod grouped_hash_stream;
 mod grouped_topk_stream;
 mod hash_stream;
 mod optimizations;
@@ -216,6 +211,34 @@ mod single_stream;
 mod skip_partial;
 mod spill;
 mod topk;
+
+/// Batches passing between operators are bounded by `batch_size` rows and are
+/// not charged to the memory pool. A partial-state batch is charged only when
+/// its rows carry more than this many bytes on average, which means a row holds
+/// many input values (`median`, `array_agg`), so its size follows the input.
+const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
+
+/// Below this size a batch is never charged, whatever its row count.
+const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
+
+fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+    let in_flight_bytes = batch
+        .num_rows()
+        .saturating_mul(MAX_IN_FLIGHT_STATE_BYTES_PER_ROW)
+        .max(MIN_CHARGED_STATE_BATCH_BYTES);
+    let buffer_bytes =
+        datafusion_common::utils::memory::get_record_batch_memory_size(batch);
+    if buffer_bytes <= in_flight_bytes {
+        return 0;
+    }
+    // A zero-copy slice of a larger output shares buffers that its producer
+    // still reserves, so charge only the bytes its rows reference.
+    let sizes = crate::spill::spilled_row_sizes::SpilledRowSizes::new(batch);
+    let bytes = (0..batch.num_rows())
+        .map(|row| sizes.row(row))
+        .fold(0usize, usize::saturating_add);
+    if bytes > in_flight_bytes { bytes } else { 0 }
+}
 
 /// Hard-coded seed for aggregations to ensure hash values differ from `RepartitionExec`, avoiding collisions.
 const AGGREGATION_HASH_SEED: datafusion_common::hash_utils::RandomState =
@@ -654,7 +677,6 @@ impl PartialEq for PhysicalGroupBy {
 /// partial state:              [g, AVG(x) state columns, e.g. sum/count]
 /// final result:               [g, AVG(x)]
 /// ```
-#[expect(clippy::large_enum_variant)]
 enum StreamType {
     /// Single group (no group by) aggregate stream.
     /// Input output scheme: initial input -> final result
@@ -677,12 +699,6 @@ enum StreamType {
     ClusteredFinalAggregate(ClusteredFinalAggregateStream),
     /// Single stage of aggregation for clustered input.
     ClusteredSingleAggregate(ClusteredSingleAggregateStream),
-    /// Legacy hash aggregation reused for multiple stages
-    ///
-    /// Every path it handles now has a dedicated stream, so this variant is only
-    /// produced when `datafusion.execution.enable_migration_aggregate` is set to
-    /// `false`. See [`grouped_hash_stream`] for the deprecation schedule.
-    GroupedHash(GroupedHashAggregateStream),
     /// Grouped TopK aggregate stream.
     /// Input output scheme: initial input -> final result
     ///
@@ -702,8 +718,7 @@ impl From<StreamType> for SendableRecordBatchStream {
             StreamType::ClusteredPartialAggregate(stream) => stream.into_stream(),
             StreamType::ClusteredFinalAggregate(stream) => stream.into_stream(),
             StreamType::ClusteredSingleAggregate(stream) => Box::pin(stream),
-            StreamType::GroupedHash(stream) => Box::pin(stream),
-            StreamType::GroupedPriorityQueue(stream) => Box::pin(stream),
+            StreamType::GroupedPriorityQueue(stream) => stream.into_stream(),
         }
     }
 }
@@ -1009,7 +1024,6 @@ impl AggregateExec {
             LexRequirement::new(new_requirements).map(OrderingRequirements::new_soft);
 
         // Constant expressions never change, so they cannot mark a completed group.
-        // Exclude them from both the ordering indices and the group expression count.
         // If our aggregation has grouping sets then our base grouping exprs will
         // be expanded based on the flags in `group_by.groups` where for each
         // group we swap the grouping expr for `null` if the flag is `true`
@@ -1025,13 +1039,18 @@ impl AggregateExec {
             })
             .collect();
 
-        let num_non_constant_groupby_exprs = groupby_exprs
+        let has_non_constant_groupby_exprs = groupby_exprs
             .iter()
-            .filter(|expr| input_eq_properties.is_expr_constant(expr).is_none())
-            .count();
-        let mut group_clustering_mode = if indices.len() == num_non_constant_groupby_exprs
-            && !indices.is_empty()
-            && group_by.groups.len() == 1
+            .any(|expr| input_eq_properties.is_expr_constant(expr).is_none());
+        // Grouping sets can change group keys. PartialReduce combines intermediate
+        // states without using group boundaries to recognize completed groups.
+        let group_clustering_mode = if group_by.has_grouping_set()
+            || group_by.groups != [vec![false; group_by.expr.len()]]
+            || mode == AggregateMode::PartialReduce
+        {
+            GroupClusteringMode::None
+        } else if has_non_constant_groupby_exprs
+            && input_eq_properties.grouping_satisfy(groupby_exprs.iter().cloned())?
         {
             GroupClusteringMode::Full
         } else if !indices.is_empty() {
@@ -1039,12 +1058,6 @@ impl AggregateExec {
         } else {
             GroupClusteringMode::None
         };
-
-        // Grouping sets can change group keys. PartialReduce combines intermediate
-        // states without using group boundaries to recognize completed groups.
-        if group_by.has_grouping_set() || mode == AggregateMode::PartialReduce {
-            group_clustering_mode = GroupClusteringMode::None;
-        }
 
         // construct a map from the input expression to the output expression of the Aggregation group by
         let group_expr_mapping =
@@ -1354,21 +1367,6 @@ impl AggregateExec {
             ));
         }
 
-        // `GroupedHashAggregateStream` is the legacy implementation of every
-        // grouped path below. It is only planned as an opt-in fallback, see the
-        // `grouped_hash_stream` module documentation for the deprecation
-        // schedule.
-        if !context
-            .session_config()
-            .options()
-            .execution
-            .enable_migration_aggregate
-        {
-            return Ok(StreamType::GroupedHash(GroupedHashAggregateStream::new(
-                self, context, partition,
-            )?));
-        }
-
         // Grouping sets are expanded by the raw-input stages, so the stages
         // consuming partial state must receive the expanded keys as a plain
         // group by (see `PhysicalGroupBy::as_final`).
@@ -1585,30 +1583,62 @@ impl AggregateExec {
     /// - Per-set products are summed across all grouping sets
     /// - Requires NDV stats for ALL active group-by columns; if any lacks stats,
     ///   falls back to `input_rows` (or `Absent` if that is also unknown)
+    /// - A plain `GROUP BY` with final output also accepts integer bounds for
+    ///   a key without NDV (see [`Self::final_group_key_count`])
     fn statistics_inner(
         &self,
         child_statistics: &Statistics,
         partition: Option<usize>,
     ) -> Result<Statistics> {
-        // TODO stats: group expressions:
-        // - once expressions will be able to compute their own stats, use it here
-        // - case where we group by on a column for which with have the `distinct` stat
         // TODO stats: aggr expression:
         // - aggregations sometimes also preserve invariants such as min, max...
 
+        // A partial aggregate can emit a group more than once.
+        let plain_group_by = self.group_by().is_single();
+        let use_range_bounds =
+            plain_group_by && self.mode.output_mode() == AggregateOutputMode::Final;
+        let has_one_final_key = use_range_bounds && self.group_by().expr.len() == 1;
+        let mut final_group_count = use_range_bounds.then_some(FinalGroupCount {
+            groups: 1,
+            upper_bound_only: false,
+        });
+        let input_schema = self.input.schema();
         let column_statistics = {
             // self.schema: [<group by exprs>, <aggregate exprs>]
             let mut column_statistics = Statistics::unknown_column(&self.schema());
 
             for (idx, (expr, _)) in self.group_by().expr.iter().enumerate() {
-                if let Some(col) = expr.downcast_ref::<Column>() {
-                    let child_col_stats =
-                        &child_statistics.column_statistics[col.index()];
-                    column_statistics[idx].max_value = child_col_stats.max_value.clone();
-                    column_statistics[idx].min_value = child_col_stats.min_value.clone();
-                    column_statistics[idx].distinct_count =
-                        child_col_stats.distinct_count;
+                let key_stats = Self::group_key_statistics(
+                    expr.as_ref(),
+                    child_statistics,
+                    &input_schema,
+                );
+                final_group_count = final_group_count.and_then(|product| {
+                    let key = Self::final_group_key_count(
+                        expr.as_ref(),
+                        &key_stats,
+                        &input_schema,
+                    )?;
+                    Some(FinalGroupCount {
+                        groups: product.groups.saturating_mul(key.groups),
+                        upper_bound_only: product.upper_bound_only
+                            || key.upper_bound_only,
+                    })
+                });
+                if plain_group_by {
+                    // Partial aggregates can repeat groups, and other keys can
+                    // distinguish several groups with a NULL in this key.
+                    column_statistics[idx].null_count = match key_stats.null_count {
+                        Precision::Exact(0) => Precision::Exact(0),
+                        count if has_one_final_key => {
+                            count.map(|n| n.min(1)).to_inexact()
+                        }
+                        _ => Precision::Absent,
+                    };
                 }
+                column_statistics[idx].max_value = key_stats.max_value;
+                column_statistics[idx].min_value = key_stats.min_value;
+                column_statistics[idx].distinct_count = key_stats.distinct_count;
             }
 
             column_statistics
@@ -1625,7 +1655,18 @@ impl AggregateExec {
                 })
             }
             None => {
-                let num_rows = self.estimate_num_rows(child_statistics, partition);
+                let group_count = if use_range_bounds {
+                    // A range only bounds the groups from above, so it caps
+                    // a known input row count but does not replace it.
+                    let has_input_rows = child_statistics.num_rows.get_value().is_some();
+                    final_group_count
+                        .filter(|count| has_input_rows || !count.upper_bound_only)
+                        .map(|count| count.groups)
+                } else {
+                    self.compute_group_ndv(child_statistics)
+                };
+                let num_rows =
+                    self.estimate_num_rows(child_statistics, partition, group_count);
                 let column_statistics = self.nullify_group_columns_for_empty_input(
                     column_statistics,
                     child_statistics,
@@ -1761,25 +1802,21 @@ impl AggregateExec {
         }
     }
 
-    /// Estimates the output row count for grouped aggregations, combining NDV,
-    /// input row count, and TopK limit into a single [`Precision<usize>`].
+    /// Combines the group count estimate, input row count, and TopK limit into
+    /// a single [`Precision<usize>`].
     fn estimate_num_rows(
         &self,
         child_statistics: &Statistics,
         partition: Option<usize>,
+        group_count: Option<usize>,
     ) -> Precision<usize> {
-        let ndv = if !self.group_by().expr.is_empty() {
-            self.compute_group_ndv(child_statistics)
-        } else {
-            None
-        };
         let limit = self.limit_options().as_ref().map(|lo| lo.limit);
 
         if let Some(&value) = child_statistics.num_rows.get_value() {
             if value > 1 {
                 let mut num_rows = child_statistics.num_rows.to_inexact();
-                if let Some(ndv) = ndv {
-                    num_rows = num_rows.map(|n| n.min(ndv));
+                if let Some(groups) = group_count {
+                    num_rows = num_rows.map(|n| n.min(groups));
                 }
                 if let Some(limit) = limit {
                     num_rows = num_rows.map(|n| n.min(limit));
@@ -1801,7 +1838,7 @@ impl AggregateExec {
                 num_rows
             }
         } else {
-            match (ndv, limit) {
+            match (group_count, limit) {
                 (Some(n), Some(l)) => Precision::Inexact(n.min(l)),
                 (Some(n), None) => Precision::Inexact(n),
                 (None, Some(l)) => Precision::Inexact(l),
@@ -1813,9 +1850,7 @@ impl AggregateExec {
     /// Computes the estimated number of distinct groups across all grouping sets.
     /// For each grouping set, computes `product(NDV_i + null_adj_i)` for active columns,
     /// then sums across all sets. Returns `None` if any active column is not a direct
-    /// column reference or lacks `distinct_count` stats. Non-column expressions
-    /// (e.g. `abs(a)`) are not yet supported because expression-level statistics
-    /// propagation is still in progress (see <https://github.com/apache/datafusion/pull/21122>).
+    /// column reference or lacks `distinct_count` stats.
     /// When `null_count` is absent or unknown, null_adjustment defaults to 0.
     ///
     /// **Single key:** `GROUP BY a` where NDV(a) = 100, null_count(a) = 5
@@ -1848,6 +1883,56 @@ impl AggregateExec {
             total = total.saturating_add(set_product);
         }
         Some(total)
+    }
+
+    /// Estimates the contribution of one key to a plain `GROUP BY` with final
+    /// output. The number of values between integer bounds limits the NDV of
+    /// a key. A key without NDV uses that number, plus one NULL group unless
+    /// the key has no NULLs.
+    ///
+    /// **Example:** `GROUP BY date_part('year', d)` where `d` is in
+    /// `[1992-01-02, 1998-12-01]` and the key is nullable with an unknown
+    /// NULL count → 1998 - 1992 + 1 = 7 years, + 1 NULL group = 8
+    fn final_group_key_count(
+        expr: &dyn PhysicalExpr,
+        stats: &ColumnStatistics,
+        input_schema: &Schema,
+    ) -> Option<FinalGroupCount> {
+        let range_size = integer_range_size(stats);
+        if let Some(&ndv) = stats.distinct_count.get_value() {
+            let ndv = range_size.map_or(ndv, |size| ndv.min(size));
+            let has_nulls = stats.null_count.get_value().is_some_and(|&n| n > 0);
+            return Some(FinalGroupCount {
+                groups: ndv.saturating_add(usize::from(has_nulls)).max(1),
+                upper_bound_only: false,
+            });
+        }
+        let no_nulls = stats.null_count == Precision::Exact(0)
+            || !expr.nullable(input_schema).unwrap_or(true);
+        Some(FinalGroupCount {
+            groups: range_size?.saturating_add(usize::from(!no_nulls)),
+            upper_bound_only: true,
+        })
+    }
+
+    /// Statistics of the values of the group expression `expr` in the input.
+    fn group_key_statistics(
+        expr: &dyn PhysicalExpr,
+        child_statistics: &Statistics,
+        input_schema: &Schema,
+    ) -> ColumnStatistics {
+        if let Some(col) = expr.downcast_ref::<Column>() {
+            return child_statistics.column_statistics[col.index()].clone();
+        }
+        match expr.data_type(input_schema) {
+            Ok(data_type) => expr_column_statistics(
+                expr,
+                &child_statistics.column_statistics,
+                Some(input_schema),
+                &data_type,
+            ),
+            Err(_) => ColumnStatistics::new_unknown(),
+        }
     }
 
     /// Check if dynamic filter is possible for the current plan node.
@@ -2457,7 +2542,7 @@ impl ExecutionPlan for AggregateExec {
             metrics: _,
             // Derived at construction from the input ordering and `group_by`.
             required_input_ordering: _,
-            // Derived at construction from the input ordering and `group_by`.
+            // Derived at construction from the input properties and `group_by`.
             group_clustering_mode: _,
             // Derived at construction by `Self::compute_properties`.
             cache: _,
@@ -2848,6 +2933,33 @@ impl AggregateExec {
     }
 }
 
+/// Estimated groups of a plain `GROUP BY` with final output.
+#[derive(Debug, Clone, Copy)]
+struct FinalGroupCount {
+    groups: usize,
+    /// Whether a key without NDV uses its range, which only bounds the groups
+    /// from above.
+    upper_bound_only: bool,
+}
+
+/// Number of integers from `min_value` to `max_value` of `stats`, inclusive.
+/// Returns `None` if a bound is missing or NULL, if the bounds are not
+/// integers, or if the bounds are not in order.
+fn integer_range_size(stats: &ColumnStatistics) -> Option<usize> {
+    let (Some(min), Some(max)) =
+        (stats.min_value.get_value(), stats.max_value.get_value())
+    else {
+        return None;
+    };
+    if min.is_null() || max.is_null() || !min.data_type().is_integer() {
+        return None;
+    }
+    let size = Interval::try_new(min.clone(), max.clone())
+        .ok()?
+        .cardinality()?;
+    usize::try_from(size).ok()
+}
+
 /// Creates the output schema for an [`AggregateExec`] containing the group by columns followed
 /// by the aggregate columns.
 fn create_schema(
@@ -3122,6 +3234,10 @@ fn merge_expressions(
 
 pub type AccumulatorItem = Box<dyn Accumulator>;
 
+#[deprecated(
+    since = "57.0.0",
+    note = "No longer used by DataFusion. Call `AggregateFunctionExpr::create_accumulator` for each expression instead"
+)]
 pub fn create_accumulators(
     aggr_expr: &[Arc<AggregateFunctionExpr>],
 ) -> Result<Vec<AccumulatorItem>> {
@@ -3145,6 +3261,10 @@ pub(crate) fn create_accumulators_with_metrics(
 
 /// returns a vector of ArrayRefs, where each entry corresponds to either the
 /// final value (mode = Final, FinalPartitioned and Single) or states (mode = Partial)
+#[deprecated(
+    since = "57.0.0",
+    note = "No longer used by DataFusion. Call `Accumulator::evaluate` or `Accumulator::state` for each accumulator instead"
+)]
 pub fn finalize_aggregation(
     accumulators: &mut [AccumulatorItem],
     mode: &AggregateMode,
@@ -3175,28 +3295,16 @@ pub fn finalize_aggregation(
 }
 
 /// Evaluates groups of expressions against a record batch.
+#[deprecated(
+    since = "57.0.0",
+    note = "No longer used by DataFusion. Call `evaluate_expressions_to_arrays` for each group of expressions instead"
+)]
 pub fn evaluate_many(
     expr: &[Vec<Arc<dyn PhysicalExpr>>],
     batch: &RecordBatch,
 ) -> Result<Vec<Vec<ArrayRef>>> {
     expr.iter()
         .map(|expr| evaluate_expressions_to_arrays(expr, batch))
-        .collect()
-}
-
-fn evaluate_optional(
-    expr: &[Option<Arc<dyn PhysicalExpr>>],
-    batch: &RecordBatch,
-) -> Result<Vec<Option<ArrayRef>>> {
-    expr.iter()
-        .map(|expr| {
-            expr.as_ref()
-                .map(|expr| {
-                    expr.evaluate(batch)
-                        .and_then(|v| v.into_array(batch.num_rows()))
-                })
-                .transpose()
-        })
         .collect()
 }
 
@@ -3372,7 +3480,8 @@ mod tests {
     use crate::test::TestMemoryExec;
     use crate::test::assert_is_pending;
     use crate::test::exec::{
-        BlockingExec, PanicExec, StatisticsExec, assert_strong_count_converges_to_zero,
+        BarrierExec, BlockingExec, PanicExec, StatisticsExec,
+        assert_strong_count_converges_to_zero,
     };
 
     use arrow::array::AsArray;
@@ -3381,7 +3490,7 @@ mod tests {
         Int64Array, NullArray, StringArray, StructArray, UInt32Array, UInt64Array,
     };
     use arrow::compute::{SortOptions, concat_batches};
-    use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt32Type};
+    use arrow::datatypes::{Float64Type, Int32Type, Int64Type, TimeUnit, UInt32Type};
     use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
     use datafusion_common::{DataFusionError, assert_contains, internal_err};
     use datafusion_execution::config::SessionConfig;
@@ -3394,6 +3503,7 @@ mod tests {
         Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Operator,
         Signature, Volatility,
     };
+    use datafusion_functions::datetime::date_bin;
     use datafusion_functions_aggregate::approx_percentile_cont::approx_percentile_cont_udaf;
     use datafusion_functions_aggregate::array_agg::array_agg_udaf;
     use datafusion_functions_aggregate::average::avg_udaf;
@@ -3402,10 +3512,9 @@ mod tests {
     use datafusion_functions_aggregate::median::median_udaf;
     use datafusion_functions_aggregate::min_max::min_udaf;
     use datafusion_functions_aggregate::sum::sum_udaf;
-    use datafusion_physical_expr::Partitioning;
-    use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::{Literal, NotExpr, binary};
+    use datafusion_physical_expr::{Partitioning, PhysicalSortExpr, ScalarFunctionExpr};
 
     use crate::projection::ProjectionExec;
     use crate::repartition::RepartitionExec;
@@ -3562,6 +3671,56 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn grouped_aggregate_reports_distinct_array_agg_submetric() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group", DataType::Int32, false),
+            Field::new("value", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 2, 2])),
+                Arc::new(UInt32Array::from(vec![3, 3, 4, 4])),
+            ],
+        )?;
+        let input = Arc::new(TestMemoryExec::try_new(
+            &[vec![batch]],
+            Arc::clone(&schema),
+            None,
+        )?);
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            col("group", &schema)?,
+            "group".to_string(),
+        )]);
+        let aggregate_expr = Arc::new(
+            AggregateExprBuilder::new(array_agg_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .distinct()
+                .alias("distinct_values")
+                .build()?,
+        );
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![aggregate_expr],
+            vec![None],
+            input,
+            schema,
+        )?;
+
+        collect(aggregate_exec.execute(0, Arc::new(TaskContext::default()))?).await?;
+
+        let metrics = aggregate_exec.metrics().unwrap();
+        let distinct_time = metrics
+            .iter()
+            .find(|metric| metric.value().name() == "agg_expr_0_internal_distinct_time")
+            .expect("internal distinct time metric");
+        assert!(distinct_time.value().as_usize() > 0);
+
+        Ok(())
+    }
+
     fn new_spill_ctx(batch_size: usize, max_memory: usize) -> Arc<TaskContext> {
         let session_config = SessionConfig::new().with_batch_size(batch_size);
         let runtime = RuntimeEnvBuilder::new()
@@ -3574,28 +3733,25 @@ mod tests {
         Arc::new(task_ctx)
     }
 
-    fn new_migrated_spill_ctx(batch_size: usize, max_memory: usize) -> Arc<TaskContext> {
+    fn new_hash_spill_ctx(batch_size: usize, max_memory: usize) -> Arc<TaskContext> {
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(FairSpillPool::new(max_memory)))
             .build_arc()
             .unwrap();
         Arc::new(
             TaskContext::default()
-                .with_session_config(migrated_hash_session_config(batch_size))
+                .with_session_config(hash_session_config(batch_size))
                 .with_runtime(runtime),
         )
     }
 
-    fn migrated_hash_session_config(batch_size: usize) -> SessionConfig {
-        SessionConfig::new()
-            .with_batch_size(batch_size)
-            .set_bool("datafusion.execution.enable_migration_aggregate", true)
+    fn hash_session_config(batch_size: usize) -> SessionConfig {
+        SessionConfig::new().with_batch_size(batch_size)
     }
 
-    fn new_migrated_hash_ctx(batch_size: usize) -> Arc<TaskContext> {
+    fn new_hash_ctx(batch_size: usize) -> Arc<TaskContext> {
         Arc::new(
-            TaskContext::default()
-                .with_session_config(migrated_hash_session_config(batch_size)),
+            TaskContext::default().with_session_config(hash_session_config(batch_size)),
         )
     }
 
@@ -3612,12 +3768,12 @@ mod tests {
     /// Bytes `aggregate`'s stream for partition 0 reserves when it is created,
     /// before any input is polled.
     fn initial_reservation(aggregate: &AggregateExec) -> Result<usize> {
-        let task_ctx = new_migrated_hash_ctx(1);
+        let task_ctx = new_hash_ctx(1);
         let _stream = aggregate.execute_typed(0, &task_ctx)?;
         Ok(task_ctx.memory_pool().reserved())
     }
 
-    fn new_finite_memory_migrated_hash_ctx(
+    fn new_finite_memory_hash_ctx(
         batch_size: usize,
         max_memory: usize,
     ) -> Result<Arc<TaskContext>> {
@@ -3628,129 +3784,8 @@ mod tests {
         Ok(Arc::new(
             TaskContext::default()
                 .with_runtime(runtime)
-                .with_session_config(migrated_hash_session_config(batch_size)),
+                .with_session_config(hash_session_config(batch_size)),
         ))
-    }
-
-    #[rstest::rstest]
-    #[case::single(AggregateMode::Single)]
-    #[case::final_stage(AggregateMode::Final)]
-    #[tokio::test]
-    async fn legacy_aggregate_spill_merge_leaves_memory_for_replay(
-        #[case] mode: AggregateMode,
-    ) -> Result<()> {
-        use arrow::array::ListArray;
-        use arrow::buffer::OffsetBuffer;
-
-        const KEYS: usize = 64;
-        const VALUES_PER_KEY: i64 = 64;
-        // Leave only a small amount above 8 KiB for the empty aggregate state.
-        const MEMORY_LIMIT: usize = 8_384;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Int64, false),
-            Field::new("value", DataType::Int64, false),
-        ]));
-        let group_by =
-            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".into())]);
-        let aggregates = vec![Arc::new(
-            AggregateExprBuilder::new(array_agg_udaf(), vec![col("value", &schema)?])
-                .schema(Arc::clone(&schema))
-                .alias("values")
-                .build()?,
-        )];
-        let input_schema = if mode == AggregateMode::Single {
-            Arc::clone(&schema)
-        } else {
-            Arc::new(create_schema(
-                &schema,
-                &group_by,
-                &aggregates,
-                AggregateMode::Partial,
-            )?)
-        };
-        let mut batches = vec![];
-        // Each group grows across many one-row replay batches before it can be
-        // emitted. A merge that fills the allowance starves this state growth.
-        for value in 1..=VALUES_PER_KEY {
-            for key in (0..KEYS as i64).rev() {
-                let values: ArrayRef = Arc::new(Int64Array::from(vec![value]));
-                let values = if mode == AggregateMode::Single {
-                    values
-                } else {
-                    let DataType::List(field) = input_schema.field(1).data_type() else {
-                        unreachable!("ARRAY_AGG state must be a list")
-                    };
-                    Arc::new(ListArray::new(
-                        Arc::clone(field),
-                        OffsetBuffer::from_lengths([1]),
-                        values,
-                        None,
-                    )) as ArrayRef
-                };
-                batches.push(RecordBatch::try_new(
-                    Arc::clone(&input_schema),
-                    vec![Arc::new(Int64Array::from(vec![key])), values],
-                )?);
-            }
-        }
-        let input = TestMemoryExec::try_new_exec(&[batches], input_schema, None)?;
-        let aggregate = AggregateExec::try_new(
-            mode,
-            group_by,
-            aggregates,
-            vec![None],
-            input,
-            schema,
-        )?;
-        let pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
-            MEMORY_LIMIT,
-        ))));
-        let context = Arc::new(
-            TaskContext::default()
-                .with_session_config(
-                    SessionConfig::new().with_batch_size(1).set_bool(
-                        "datafusion.execution.enable_migration_aggregate",
-                        false,
-                    ),
-                )
-                .with_runtime(
-                    RuntimeEnvBuilder::new()
-                        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
-                        .build_arc()?,
-                ),
-        );
-        let stream = aggregate.execute_typed(0, &context)?;
-        assert!(matches!(stream, StreamType::GroupedHash(_)));
-        let output = collect(stream.into()).await?;
-        let mut seen = HashSet::new();
-        for batch in output {
-            assert!(
-                batch
-                    .columns()
-                    .iter()
-                    .all(|column| column.null_count() == 0)
-            );
-            let keys = batch.column(0).as_primitive::<Int64Type>();
-            let values = batch.column(1).as_list::<i32>();
-            for row in 0..batch.num_rows() {
-                let key = keys.value(row);
-                assert!((0..KEYS as i64).contains(&key));
-                assert!(seen.insert(key), "duplicate group");
-                let values = values.value(row);
-                assert_eq!(values.null_count(), 0);
-                let mut values = values.as_primitive::<Int64Type>().values().to_vec();
-                values.sort_unstable();
-                assert_eq!(values, (1..=VALUES_PER_KEY).collect::<Vec<_>>());
-            }
-        }
-        assert_eq!(seen.len(), KEYS);
-        assert!(aggregate.metrics().unwrap().spill_count().unwrap() > 1);
-        assert!(pool.peak_reserved() <= MEMORY_LIMIT);
-        assert_eq!(pool.reserved(), 0);
-        let progress = context.runtime_env().disk_manager.spilling_progress();
-        assert_eq!(progress.current_bytes, 0);
-        assert_eq!(progress.active_files_count, 0);
-        Ok(())
     }
 
     // This high-cardinality memory test would create quadratic collision scratch
@@ -3762,7 +3797,7 @@ mod tests {
     #[case::ordered_final(AggregateMode::Final, true)]
     #[case::ordered_single(AggregateMode::Single, true)]
     #[tokio::test]
-    async fn migrated_aggregate_spill_merge_leaves_memory_for_replay(
+    async fn aggregate_spill_merge_leaves_memory_for_replay(
         #[case] mode: AggregateMode,
         #[case] ordered: bool,
         #[values(false, true)] with_peer: bool,
@@ -3873,7 +3908,7 @@ mod tests {
         });
         let context = Arc::new(
             TaskContext::default()
-                .with_session_config(migrated_hash_session_config(BATCH_SIZE))
+                .with_session_config(hash_session_config(BATCH_SIZE))
                 .with_runtime(
                     RuntimeEnvBuilder::new()
                         .with_memory_pool(memory_pool)
@@ -3940,7 +3975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrated_aggregate_spill_merge_allows_indivisible_rows() -> Result<()> {
+    async fn aggregate_spill_merge_allows_indivisible_rows() -> Result<()> {
         use arrow::array::StringArray;
         use datafusion_execution::memory_pool::GreedyMemoryPool;
 
@@ -3985,7 +4020,7 @@ mod tests {
         ))));
         let context = Arc::new(
             TaskContext::default()
-                .with_session_config(migrated_hash_session_config(1))
+                .with_session_config(hash_session_config(1))
                 .with_runtime(
                     RuntimeEnvBuilder::new()
                         .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
@@ -4594,9 +4629,6 @@ mod tests {
                 0 => {
                     assert!(matches!(stream, StreamType::AggregateStream(_)));
                 }
-                1 => {
-                    assert!(matches!(stream, StreamType::GroupedHash(_)));
-                }
                 2 => {
                     assert!(matches!(stream, StreamType::SingleHash(_)));
                 }
@@ -4824,7 +4856,7 @@ mod tests {
         let aggregate =
             constructor_allocating_grouped_aggregate(mode, ordered, STATE_BYTES)?;
 
-        let too_small = new_finite_memory_migrated_hash_ctx(8, STATE_BYTES / 2)?;
+        let too_small = new_finite_memory_hash_ctx(8, STATE_BYTES / 2)?;
         let err = aggregate
             .execute_typed(0, &too_small)
             .err()
@@ -4834,7 +4866,7 @@ mod tests {
             "Wrong error type: {err}",
         );
 
-        let fits = new_finite_memory_migrated_hash_ctx(8, 4 * STATE_BYTES)?;
+        let fits = new_finite_memory_hash_ctx(8, 4 * STATE_BYTES)?;
         let stream = aggregate.execute_typed(0, &fits)?;
         match (mode, ordered, &stream) {
             (AggregateMode::Partial, false, StreamType::PartialHash(_))
@@ -4936,25 +4968,12 @@ mod tests {
             Arc::clone(&schema),
         )?);
         let task_ctx = Arc::new(
-            TaskContext::default().with_session_config(
-                SessionConfig::new()
-                    .with_batch_size(2)
-                    .set_bool("datafusion.execution.enable_migration_aggregate", true),
-            ),
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(2)),
         );
 
         let partial_stream = partial_aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(partial_stream, StreamType::PartialHash(_)));
-
-        let fallback_task_ctx = Arc::new(
-            TaskContext::default().with_session_config(
-                SessionConfig::new()
-                    .with_batch_size(2)
-                    .set_bool("datafusion.execution.enable_migration_aggregate", false),
-            ),
-        );
-        let stream = partial_aggregate.execute_typed(0, &fallback_task_ctx)?;
-        assert!(matches!(stream, StreamType::GroupedHash(_)));
 
         let stream: SendableRecordBatchStream = partial_stream.into();
         let batches = collect(stream).await?;
@@ -4979,9 +4998,6 @@ mod tests {
 
         let final_stream = final_aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(final_stream, StreamType::FinalHash(_)));
-
-        let stream = final_aggregate.execute_typed(0, &fallback_task_ctx)?;
-        assert!(matches!(stream, StreamType::GroupedHash(_)));
 
         let stream: SendableRecordBatchStream = final_stream.into();
         let batches = collect(stream).await?;
@@ -5029,17 +5045,12 @@ mod tests {
             input,
             Arc::clone(&schema),
         )?);
-        let task_ctx = Arc::new(
-            TaskContext::default().with_session_config(
-                SessionConfig::new()
-                    .with_batch_size(2)
-                    .set_bool("datafusion.execution.enable_migration_aggregate", true)
-                    .set(
-                        "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
-                        &ScalarValue::Float64(Some(2.0)),
-                    ),
+        let task_ctx = Arc::new(TaskContext::default().with_session_config(
+            SessionConfig::new().with_batch_size(2).set(
+                "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+                &ScalarValue::Float64(Some(2.0)),
             ),
-        );
+        ));
 
         let stream = aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::PartialHash(_)));
@@ -5104,7 +5115,7 @@ mod tests {
             input,
             Arc::clone(&schema),
         )?);
-        let task_ctx = new_migrated_hash_ctx(BATCH_SIZE);
+        let task_ctx = new_hash_ctx(BATCH_SIZE);
 
         let stream = aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::SingleHash(_)));
@@ -5134,7 +5145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limited_distinct_aggregate_uses_migrated_hash_streams() -> Result<()> {
+    async fn limited_distinct_aggregate_uses_hash_streams() -> Result<()> {
         let schema =
             Arc::new(Schema::new(vec![Field::new("a", DataType::UInt32, false)]));
         let input_batches = vec![
@@ -5149,12 +5160,8 @@ mod tests {
         ];
         let group_by =
             PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]);
-        let task_ctx = Arc::new(
-            TaskContext::default().with_session_config(
-                SessionConfig::new()
-                    .set_bool("datafusion.execution.enable_migration_aggregate", true),
-            ),
-        );
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(SessionConfig::new()));
 
         let partial_input = TestMemoryExec::try_new_exec(
             std::slice::from_ref(&input_batches),
@@ -5284,12 +5291,11 @@ mod tests {
         )
     }
 
-    /// For single aggregation, ensures `SingleHashAggregateStream` is used when
-    /// enabled by migration config.
+    /// Unclustered single-stage aggregation uses [`SingleHashAggregateStream`].
     #[tokio::test]
     async fn single_aggregate_planning() -> Result<()> {
         let single = single_test_aggregate()?;
-        let task_ctx = new_migrated_hash_ctx(2);
+        let task_ctx = new_hash_ctx(2);
 
         let stream = single.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::SingleHash(_)));
@@ -5323,7 +5329,7 @@ mod tests {
     #[tokio::test]
     async fn single_aggregate_with_memory_limit_planning() -> Result<()> {
         let single = single_test_aggregate()?;
-        let task_ctx = new_finite_memory_migrated_hash_ctx(2, 1024 * 1024)?;
+        let task_ctx = new_finite_memory_hash_ctx(2, 1024 * 1024)?;
 
         let stream = single.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::SingleHash(_)));
@@ -5362,6 +5368,62 @@ mod tests {
         let properties = aggregate.properties().equivalence_properties();
         assert!(properties.geq_class().is_empty());
         assert!(!properties.grouping_satisfy([col("group_a", &aggregate.schema())?])?);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn clustered_aggregate_clears_explicit_grouping(
+        #[values(AggregateMode::Partial, AggregateMode::Single)] mode: AggregateMode,
+    ) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true),
+            Field::new("value", DataType::Int64, true),
+        ]));
+        let a = col("a", &schema)?;
+        let c = col("c", &schema)?;
+        let input = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![
+                [PhysicalSortExpr::new_default(Arc::clone(&a))].into(),
+            ])?
+            .try_with_grouping_information(vec![vec![Arc::clone(&c)]])?;
+        assert!(
+            input
+                .properties()
+                .equivalence_properties()
+                .grouping_satisfy([Arc::clone(&c)])?
+        );
+        let aggregate = AggregateExec::try_new(
+            mode,
+            PhysicalGroupBy::new_single(vec![
+                (a, "group_a".to_string()),
+                (c, "group_c".to_string()),
+            ]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("SUM(value)")
+                    .build()?,
+            )],
+            vec![None],
+            Arc::new(input),
+            schema,
+        )?;
+
+        assert_eq!(
+            aggregate.group_clustering_mode(),
+            &GroupClusteringMode::Partial(vec![0])
+        );
+        let properties = aggregate.properties().equivalence_properties();
+        // Preserving the ordering on a does not preserve the grouping on c.
+        assert!(
+            properties.ordering_satisfy([PhysicalSortExpr::new_default(col(
+                "group_a",
+                &aggregate.schema(),
+            )?)])?
+        );
+        assert!(properties.geq_class().is_empty());
+        assert!(!properties.grouping_satisfy([col("group_c", &aggregate.schema())?])?);
         Ok(())
     }
 
@@ -5541,7 +5603,7 @@ mod tests {
             &GroupClusteringMode::Partial(vec![0])
         );
 
-        let task_ctx = new_migrated_hash_ctx(2);
+        let task_ctx = new_hash_ctx(2);
         let stream = aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredSingleAggregate(_)));
         let stream: SendableRecordBatchStream = stream.into();
@@ -5557,7 +5619,7 @@ mod tests {
 +----------+-----------+----------------+
 ");
 
-        let finite_memory_task_ctx = new_finite_memory_migrated_hash_ctx(2, 1024 * 1024)?;
+        let finite_memory_task_ctx = new_finite_memory_hash_ctx(2, 1024 * 1024)?;
         let stream = aggregate.execute_typed(0, &finite_memory_task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredSingleAggregate(_)));
 
@@ -5565,7 +5627,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_reduce_does_not_advertise_input_ordering() -> Result<()> {
+    fn partial_reduce_does_not_use_group_clustering() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::UInt32, false),
             Field::new("b", DataType::Float64, false),
@@ -5574,39 +5636,249 @@ mod tests {
             Column::new("a", 0),
         ))])
         .unwrap();
-        let input = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
-            .try_with_sort_information(vec![ordering])?;
-        let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
-        assert!(
-            input.properties().output_ordering().is_some(),
-            "test setup: the input is ordered by the group key"
-        );
+        let ordered_input =
+            TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![ordering])?;
+        let grouped_input =
+            TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+                .try_with_grouping_information(vec![vec![col("a", &schema)?]])?;
 
-        let partial_reduce = AggregateExec::try_new(
-            AggregateMode::PartialReduce,
-            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]),
-            vec![Arc::new(
-                AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
-                    .schema(Arc::clone(&schema))
-                    .alias("SUM(b)")
-                    .build()?,
-            )],
-            vec![None],
-            input,
+        for input in [ordered_input, grouped_input] {
+            assert!(
+                input
+                    .properties()
+                    .equivalence_properties()
+                    .grouping_satisfy([col("a", &schema)?])?
+            );
+            let partial_reduce = AggregateExec::try_new(
+                AggregateMode::PartialReduce,
+                PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]),
+                vec![Arc::new(
+                    AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
+                        .schema(Arc::clone(&schema))
+                        .alias("SUM(b)")
+                        .build()?,
+                )],
+                vec![None],
+                Arc::new(input),
+                Arc::clone(&schema),
+            )?;
+
+            assert_eq!(
+                partial_reduce.group_clustering_mode(),
+                &GroupClusteringMode::None
+            );
+            assert_eq!(partial_reduce.maintains_input_order(), vec![false]);
+            assert!(
+                partial_reduce.properties().output_ordering().is_none(),
+                "partial reduce advertised an ordering it does not maintain: {:?}",
+                partial_reduce.properties().output_ordering()
+            );
+
+            let stream = partial_reduce.execute_typed(0, &new_hash_ctx(1024))?;
+            assert!(matches!(stream, StreamType::PartialReduceHash(_)));
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multiple_group_masks_do_not_use_group_clustering() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let a = col("a", &schema)?;
+        let b = col("b", &schema)?;
+        let batch = RecordBatch::try_new(
             Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 2, 1])),
+                Arc::new(Int32Array::from(vec![20, 20, 10])),
+                Arc::new(Int64Array::from(vec![10, 20, 40])),
+            ],
         )?;
-
-        assert_eq!(
-            partial_reduce.group_clustering_mode(),
-            &GroupClusteringMode::None
+        let input = TestMemoryExec::try_new(&[vec![batch]], Arc::clone(&schema), None)?;
+        let grouped_input = input
+            .clone()
+            .try_with_grouping_information(vec![vec![Arc::clone(&a), Arc::clone(&b)]])?;
+        // Repeating a mask repeats the keys, so input grouping does not prove
+        // contiguity after the masks are expanded.
+        let group_by = PhysicalGroupBy::new(
+            vec![(a, "a".to_string()), (b, "b".to_string())],
+            vec![],
+            vec![vec![false, false]; 2],
+            false,
         );
-        assert_eq!(partial_reduce.maintains_input_order(), vec![false]);
-        assert!(
-            partial_reduce.properties().output_ordering().is_none(),
-            "partial reduce advertised an ordering it does not maintain: {:?}",
-            partial_reduce.properties().output_ordering()
+        let aggr_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("SUM(value)")
+                .build()?,
         );
 
+        for input in [input, grouped_input] {
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by.clone(),
+                vec![Arc::clone(&aggr_expr)],
+                vec![None],
+                Arc::new(input),
+                Arc::clone(&schema),
+            )?;
+            let output = collect(aggregate.execute(0, new_hash_ctx(1024))?).await?;
+            allow_duplicates! {
+            assert_snapshot!(batches_to_sort_string(&output), @r"
+            +---+----+------------+
+            | a | b  | SUM(value) |
+            +---+----+------------+
+            | 1 | 10 | 80         |
+            | 2 | 20 | 60         |
+            +---+----+------------+
+            ");
+            }
+            assert_eq!(
+                aggregate.group_clustering_mode(),
+                &GroupClusteringMode::None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nulling_group_mask_does_not_use_group_clustering() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let a = col("a", &schema)?;
+        let b = col("b", &schema)?;
+        let batches = [(1, 1, 10), (2, 2, 20), (3, 1, 30)]
+            .into_iter()
+            .map(|(a, b, value)| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(vec![a])),
+                        Arc::new(Int32Array::from(vec![b])),
+                        Arc::new(Int64Array::from(vec![value])),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input = TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?;
+        let grouped_input = input
+            .clone()
+            .try_with_grouping_information(vec![vec![Arc::clone(&a), Arc::clone(&b)]])?;
+        // Nulling a turns distinct input tuples into (NULL, 1), (NULL, 2),
+        // (NULL, 1), which are no longer contiguous.
+        let group_by = PhysicalGroupBy::new(
+            vec![(a, "a".to_string()), (b, "b".to_string())],
+            vec![
+                (lit(ScalarValue::Int32(None)), "a".to_string()),
+                (lit(ScalarValue::Int32(None)), "b".to_string()),
+            ],
+            vec![vec![true, false]],
+            false,
+        );
+        let aggr_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("SUM(value)")
+                .build()?,
+        );
+
+        for input in [input, grouped_input] {
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by.clone(),
+                vec![Arc::clone(&aggr_expr)],
+                vec![None],
+                Arc::new(input),
+                Arc::clone(&schema),
+            )?;
+            let output = collect(aggregate.execute(0, new_hash_ctx(1024))?).await?;
+            allow_duplicates! {
+            assert_snapshot!(batches_to_sort_string(&output), @r"
+            +---+---+------------+
+            | a | b | SUM(value) |
+            +---+---+------------+
+            |   | 1 | 40         |
+            |   | 2 | 20         |
+            +---+---+------------+
+            ");
+            }
+            assert_eq!(
+                aggregate.group_clustering_mode(),
+                &GroupClusteringMode::None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn constant_only_grouping_uses_final_emission() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+            ],
+        )?;
+        let input = TestMemoryExec::try_new_exec(
+            &[vec![batch.clone(), batch]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let predicate = binary(col("key", &schema)?, Operator::Eq, lit(1i32), &schema)?;
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExecBuilder::new(predicate, input).build()?);
+
+        // Cover both a literal and a column known to be constant after filtering.
+        for key in [lit(1i32), col("key", &schema)?] {
+            assert!(
+                input
+                    .equivalence_properties()
+                    .grouping_satisfy([Arc::clone(&key)])?
+            );
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![(key, "key".to_string())]),
+                vec![Arc::new(
+                    AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+                        .schema(Arc::clone(&schema))
+                        .alias("SUM(value)")
+                        .build()?,
+                )],
+                vec![None],
+                Arc::clone(&input),
+                Arc::clone(&schema),
+            )?;
+            assert_eq!(
+                aggregate.group_clustering_mode(),
+                &GroupClusteringMode::None
+            );
+            assert_eq!(aggregate.cache().emission_type, EmissionType::Final);
+
+            let stream = aggregate.execute_typed(0, &new_hash_ctx(1024))?;
+            assert!(matches!(stream, StreamType::SingleHash(_)));
+            let output = collect(stream.into()).await?;
+            allow_duplicates! {
+            assert_snapshot!(batches_to_string(&output), @r"
+            +-----+------------+
+            | key | SUM(value) |
+            +-----+------------+
+            | 1   | 60         |
+            +-----+------------+
+            ");
+            }
+        }
         Ok(())
     }
 
@@ -5761,17 +6033,12 @@ mod tests {
         )
     }
 
-    /// For partial-reduce aggregation, ensures `PartialReduceHashAggregateStream`
-    /// is used when enabled by migration config.
+    /// Partial-reduce aggregation uses [`PartialReduceHashAggregateStream`].
     #[tokio::test]
     async fn partial_reduce_aggregate_planning() -> Result<()> {
         let partial_reduce = partial_reduce_test_aggregate()?;
-        let task_ctx = Arc::new(
-            TaskContext::default().with_session_config(
-                SessionConfig::new()
-                    .set_bool("datafusion.execution.enable_migration_aggregate", true),
-            ),
-        );
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(SessionConfig::new()));
 
         let stream = partial_reduce.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::PartialReduceHash(_)));
@@ -5805,7 +6072,7 @@ mod tests {
         let batch_size = 100;
         let task_ctx = Arc::new(
             TaskContext::default()
-                .with_session_config(migrated_hash_session_config(batch_size))
+                .with_session_config(hash_session_config(batch_size))
                 .with_runtime(runtime),
         );
 
@@ -5927,7 +6194,7 @@ mod tests {
         let batch_size = 2;
         let task_ctx = Arc::new(
             TaskContext::default()
-                .with_session_config(migrated_hash_session_config(batch_size))
+                .with_session_config(hash_session_config(batch_size))
                 .with_runtime(runtime),
         );
 
@@ -5961,37 +6228,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsorted_contiguous_groups_use_final_emission() -> Result<()> {
+    async fn unsorted_contiguous_groups_use_incremental_emission() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Int32, false),
             Field::new("time_bin", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
-        // Two sorted logical runs are emitted as batches in one DataFusion
-        // partition. Every distinct grouping tuple occupies one contiguous range,
-        // but tuple order resets at the batch boundary, so (key, time_bin) is not
-        // globally sorted.
+        // Every grouping tuple occupies one contiguous range in a single
+        // partition, with (2, 20) spanning both batches. Tuple order resets
+        // within the second batch, so (key, time_bin) is not globally sorted.
         let input_batches = vec![
             RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Int32Array::from(vec![1, 1, 2, 2])),
-                    Arc::new(Int64Array::from(vec![20, 20, 20, 20])),
-                    Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                    Arc::new(Int32Array::from(vec![1, 1, 2])),
+                    Arc::new(Int64Array::from(vec![20, 20, 20])),
+                    Arc::new(Int64Array::from(vec![10, 20, 30])),
                 ],
             )?,
             RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Int32Array::from(vec![1, 1, 2, 2])),
-                    Arc::new(Int64Array::from(vec![0, 0, 0, 0])),
-                    Arc::new(Int64Array::from(vec![50, 60, 70, 80])),
+                    Arc::new(Int32Array::from(vec![2, 1, 1, 2, 2])),
+                    Arc::new(Int64Array::from(vec![20, 0, 0, 0, 0])),
+                    Arc::new(Int64Array::from(vec![40, 50, 60, 70, 80])),
                 ],
             )?,
         ];
+        let key = col("key", &schema)?;
+        let time_bin = col("time_bin", &schema)?;
         let group_by = PhysicalGroupBy::new_single(vec![
-            (col("key", &schema)?, "key".to_string()),
-            (col("time_bin", &schema)?, "time_bin".to_string()),
+            (Arc::clone(&key), "key".to_string()),
+            (Arc::clone(&time_bin), "time_bin".to_string()),
         ]);
         let aggr_expr = Arc::new(
             AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
@@ -5999,33 +6267,65 @@ mod tests {
                 .alias("SUM(value)")
                 .build()?,
         );
-        let input: Arc<dyn ExecutionPlan> =
-            TestMemoryExec::try_new_exec(&[input_batches], Arc::clone(&schema), None)?;
-        assert_eq!(input.output_partitioning().partition_count(), 1);
+        let mut eq_properties = EquivalenceProperties::new(Arc::clone(&schema));
+        eq_properties.add_groupings([vec![key, time_bin]]);
+        let input = Arc::new(
+            BarrierExec::new(vec![input_batches], Arc::clone(&schema))
+                .without_start_barrier()
+                .with_batch_barrier()
+                .with_equivalence_properties(eq_properties)
+                .with_log(false),
+        );
+        assert_eq!(
+            input.properties().output_partitioning().partition_count(),
+            1
+        );
 
         let aggregate = AggregateExec::try_new(
             AggregateMode::Single,
             group_by,
             vec![aggr_expr],
             vec![None],
-            input,
+            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
             schema,
         )?;
 
         assert_eq!(
             aggregate.group_clustering_mode(),
-            &GroupClusteringMode::None
+            &GroupClusteringMode::Full
         );
-        // This captures the behavior before #24438. When the source can declare
-        // `(key, time_bin)` group-contiguous, the corresponding case can use
-        // `EmissionType::Incremental`.
-        assert_eq!(aggregate.cache().emission_type, EmissionType::Final);
+        assert_eq!(aggregate.cache().emission_type, EmissionType::Incremental);
+        assert!(
+            aggregate
+                .cache()
+                .equivalence_properties()
+                .geq_class()
+                .is_empty()
+        );
+        assert!(aggregate.cache().output_ordering().is_none());
 
-        let task_ctx = new_migrated_hash_ctx(1024);
+        let task_ctx = new_hash_ctx(1024);
         let stream = aggregate.execute_typed(0, &task_ctx)?;
-        assert!(matches!(stream, StreamType::SingleHash(_)));
-        let stream: SendableRecordBatchStream = stream.into();
-        let output = collect(stream).await?;
+        assert!(matches!(stream, StreamType::ClusteredSingleAggregate(_)));
+        let mut stream: SendableRecordBatchStream = stream.into();
+        input.wait_batch().await;
+        // The second batch and EOF remain blocked until the first completed
+        // group has been emitted.
+        let first =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("completed group was not emitted before the next input batch")
+                .expect("stream ended before the next input batch")?;
+        assert_snapshot!(batches_to_string(std::slice::from_ref(&first)), @r"
++-----+----------+------------+
+| key | time_bin | SUM(value) |
++-----+----------+------------+
+| 1   | 20       | 30         |
++-----+----------+------------+
+");
+        input.wait_batch().await;
+        let mut output = vec![first];
+        output.extend(collect(stream).await?);
         assert_snapshot!(batches_to_sort_string(&output), @r"
 +-----+----------+------------+
 | key | time_bin | SUM(value) |
@@ -6037,6 +6337,158 @@ mod tests {
 +-----+----------+------------+
 ");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grouped_input_uses_clustered_partial_and_single_partitioned() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = |keys: Vec<i32>, values: Vec<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(keys)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )
+        };
+        // Groups are contiguous within each partition but not sorted. Key 1 spans
+        // a batch boundary, and keys 2 and 3 occur in both partitions.
+        let partitions = vec![
+            vec![
+                batch(vec![2, 1], vec![1, 2])?,
+                batch(vec![1, 3], vec![3, 4])?,
+            ],
+            vec![batch(vec![3, 3, 2], vec![5, 6, 7])?],
+        ];
+        let key = col("key", &schema)?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            TestMemoryExec::try_new(&partitions, Arc::clone(&schema), None)?
+                .try_with_grouping_information(vec![vec![Arc::clone(&key)]])?,
+        );
+        let group_by = PhysicalGroupBy::new_single(vec![(key, "key".to_string())]);
+        let aggr_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("SUM(value)")
+                .build()?,
+        );
+        let task_ctx = new_hash_ctx(1024);
+
+        let single_partitioned = AggregateExec::try_new(
+            AggregateMode::SinglePartitioned,
+            group_by.clone(),
+            vec![Arc::clone(&aggr_expr)],
+            vec![None],
+            Arc::clone(&input),
+            Arc::clone(&schema),
+        )?;
+        assert_eq!(
+            single_partitioned.group_clustering_mode(),
+            &GroupClusteringMode::Full
+        );
+        assert!(matches!(
+            single_partitioned.execute_typed(0, &task_ctx)?,
+            StreamType::ClusteredSingleAggregate(_)
+        ));
+
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggr_expr)],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?);
+        assert_eq!(partial.group_clustering_mode(), &GroupClusteringMode::Full);
+        assert!(matches!(
+            partial.execute_typed(0, &task_ctx)?,
+            StreamType::ClusteredPartialAggregate(_)
+        ));
+
+        let final_aggregate = AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![aggr_expr],
+            vec![None],
+            Arc::new(CoalescePartitionsExec::new(partial)),
+            schema,
+        )?;
+        let output = collect(final_aggregate.execute(0, task_ctx)?).await?;
+        assert_snapshot!(batches_to_sort_string(&output), @r"
+        +-----+------------+
+        | key | SUM(value) |
+        +-----+------------+
+        | 1   | 5          |
+        | 2   | 8          |
+        | 3   | 15         |
+        +-----+------------+
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_date_bin_projects_to_aggregate() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("time", DataType::Timestamp(TimeUnit::Second, None), false),
+        ]));
+        let time_bin_expr = || -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(ScalarFunctionExpr::try_new(
+                date_bin(),
+                vec![
+                    lit(ScalarValue::new_interval_dt(0, 10_000)),
+                    col("time", &schema)?,
+                ],
+                &schema,
+                Arc::new(ConfigOptions::default()),
+            )?))
+        };
+        let input = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+            .try_with_grouping_information(vec![vec![
+                col("key", &schema)?,
+                time_bin_expr()?,
+            ]])?;
+        let projection = ProjectionExec::try_new(
+            [
+                ProjectionExpr::new(col("key", &schema)?, "key"),
+                // Build this expression independently from the source
+                // assertion so the test exercises semantic expression matching.
+                ProjectionExpr::new(time_bin_expr()?, "time_bin"),
+            ],
+            Arc::new(input),
+        )?;
+
+        let projected_schema = projection.schema();
+        let key = col("key", &projected_schema)?;
+        let time_bin = col("time_bin", &projected_schema)?;
+        assert!(
+            projection
+                .properties()
+                .equivalence_properties()
+                .grouping_satisfy([Arc::clone(&key), Arc::clone(&time_bin)])?
+        );
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![
+                (key, "key".to_string()),
+                (time_bin, "time_bin".to_string()),
+            ]),
+            vec![],
+            vec![],
+            Arc::new(projection),
+            projected_schema,
+        )?;
+
+        assert!(aggregate.input().output_ordering().is_none());
+        assert_eq!(
+            aggregate.group_clustering_mode(),
+            &GroupClusteringMode::Full
+        );
+        assert_eq!(aggregate.cache().emission_type, EmissionType::Incremental);
         Ok(())
     }
 
@@ -6098,7 +6550,7 @@ mod tests {
             GroupClusteringMode::Partial(_)
         ));
 
-        let task_ctx = new_migrated_hash_ctx(2);
+        let task_ctx = new_hash_ctx(2);
         let stream = aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredPartialAggregate(_)));
 
@@ -6117,7 +6569,7 @@ mod tests {
 ");
 
         // Clustered partial aggregation supports finite memory.
-        let finite_memory_task_ctx = new_finite_memory_migrated_hash_ctx(2, 1024 * 1024)?;
+        let finite_memory_task_ctx = new_finite_memory_hash_ctx(2, 1024 * 1024)?;
         let stream = aggregate.execute_typed(0, &finite_memory_task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredPartialAggregate(_)));
 
@@ -6180,7 +6632,7 @@ mod tests {
             &GroupClusteringMode::Full
         );
 
-        let task_ctx = new_migrated_hash_ctx(2);
+        let task_ctx = new_hash_ctx(2);
         let stream = final_aggregate.execute_typed(0, &task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredFinalAggregate(_)));
 
@@ -6198,7 +6650,7 @@ mod tests {
 ");
 
         // Clustered final aggregation supports finite memory.
-        let finite_memory_task_ctx = new_finite_memory_migrated_hash_ctx(2, 1024 * 1024)?;
+        let finite_memory_task_ctx = new_finite_memory_hash_ctx(2, 1024 * 1024)?;
         let stream = final_aggregate.execute_typed(0, &finite_memory_task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredFinalAggregate(_)));
 
@@ -6955,183 +7407,6 @@ mod tests {
         Ok(())
     }
 
-    // Migrated to PartialHashAggregateStream coverage below;
-    // kept here for the legacy GroupedHashAggregateStream implementation.
-    #[tokio::test]
-    async fn test_skip_aggregation_after_first_batch() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Int32, true),
-            Field::new("val", DataType::Int32, true),
-        ]));
-
-        let group_by =
-            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]);
-
-        let aggr_expr = vec![
-            AggregateExprBuilder::new(count_udaf(), vec![col("val", &schema)?])
-                .schema(Arc::clone(&schema))
-                .alias(String::from("COUNT(val)"))
-                .build()
-                .map(Arc::new)?,
-        ];
-
-        let input_data = vec![
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(vec![1, 2, 3])),
-                    Arc::new(Int32Array::from(vec![0, 0, 0])),
-                ],
-            )
-            .unwrap(),
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(vec![2, 3, 4])),
-                    Arc::new(Int32Array::from(vec![0, 0, 0])),
-                ],
-            )
-            .unwrap(),
-        ];
-
-        let input =
-            TestMemoryExec::try_new_exec(&[input_data], Arc::clone(&schema), None)?;
-        let aggregate_exec = Arc::new(AggregateExec::try_new(
-            AggregateMode::Partial,
-            group_by,
-            aggr_expr,
-            vec![None],
-            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
-            schema,
-        )?);
-
-        let mut session_config = SessionConfig::default();
-        session_config = session_config.set(
-            "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
-            &ScalarValue::Int64(Some(2)),
-        );
-        session_config = session_config.set(
-            "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
-            &ScalarValue::Float64(Some(0.1)),
-        );
-
-        let ctx = Arc::new(TaskContext::default().with_session_config(session_config));
-        let stream: SendableRecordBatchStream = Box::pin(
-            GroupedHashAggregateStream::new(aggregate_exec.as_ref(), &ctx, 0)?,
-        );
-        let output = collect(stream).await?;
-
-        allow_duplicates! {
-            assert_snapshot!(batches_to_string(&output), @r"
-            +-----+-------------------+
-            | key | COUNT(val)[count] |
-            +-----+-------------------+
-            | 1   | 1                 |
-            | 2   | 1                 |
-            | 3   | 1                 |
-            | 2   | 1                 |
-            | 3   | 1                 |
-            | 4   | 1                 |
-            +-----+-------------------+
-            ");
-        }
-
-        Ok(())
-    }
-
-    // Migrated to PartialHashAggregateStream coverage below;
-    // kept here for the legacy GroupedHashAggregateStream implementation.
-    #[tokio::test]
-    async fn test_skip_aggregation_after_threshold() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Int32, true),
-            Field::new("val", DataType::Int32, true),
-        ]));
-
-        let group_by =
-            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]);
-
-        let aggr_expr = vec![
-            AggregateExprBuilder::new(count_udaf(), vec![col("val", &schema)?])
-                .schema(Arc::clone(&schema))
-                .alias(String::from("COUNT(val)"))
-                .build()
-                .map(Arc::new)?,
-        ];
-
-        let input_data = vec![
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(vec![1, 2, 3])),
-                    Arc::new(Int32Array::from(vec![0, 0, 0])),
-                ],
-            )
-            .unwrap(),
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(vec![2, 3, 4])),
-                    Arc::new(Int32Array::from(vec![0, 0, 0])),
-                ],
-            )
-            .unwrap(),
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(vec![2, 3, 4])),
-                    Arc::new(Int32Array::from(vec![0, 0, 0])),
-                ],
-            )
-            .unwrap(),
-        ];
-
-        let input =
-            TestMemoryExec::try_new_exec(&[input_data], Arc::clone(&schema), None)?;
-        let aggregate_exec = Arc::new(AggregateExec::try_new(
-            AggregateMode::Partial,
-            group_by,
-            aggr_expr,
-            vec![None],
-            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
-            schema,
-        )?);
-
-        let mut session_config = SessionConfig::default();
-        session_config = session_config.set(
-            "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
-            &ScalarValue::Int64(Some(5)),
-        );
-        session_config = session_config.set(
-            "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
-            &ScalarValue::Float64(Some(0.1)),
-        );
-
-        let ctx = Arc::new(TaskContext::default().with_session_config(session_config));
-        let stream: SendableRecordBatchStream = Box::pin(
-            GroupedHashAggregateStream::new(aggregate_exec.as_ref(), &ctx, 0)?,
-        );
-        let output = collect(stream).await?;
-
-        allow_duplicates! {
-            assert_snapshot!(batches_to_string(&output), @r"
-            +-----+-------------------+
-            | key | COUNT(val)[count] |
-            +-----+-------------------+
-            | 1   | 1                 |
-            | 2   | 2                 |
-            | 3   | 2                 |
-            | 4   | 1                 |
-            | 2   | 1                 |
-            | 3   | 1                 |
-            | 4   | 1                 |
-            +-----+-------------------+
-            ");
-        }
-
-        Ok(())
-    }
-
     #[tokio::test]
     async fn test_partial_hash_stream_skip_aggregation_after_first_batch() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
@@ -7181,7 +7456,6 @@ mod tests {
         )?);
 
         let session_config = SessionConfig::default()
-            .set_bool("datafusion.execution.enable_migration_aggregate", true)
             .set(
                 "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
                 &ScalarValue::Int64(Some(2)),
@@ -7216,6 +7490,247 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(skipped_rows, 3);
         assert_accumulator_phase_times(&aggregate_exec, &["convert_to_state"]);
+
+        Ok(())
+    }
+
+    /// Aggregate argument that reads `column` and records the data types of
+    /// the columns of every batch it is evaluated against.
+    #[derive(Debug)]
+    struct RecordingArgument {
+        column: Arc<dyn PhysicalExpr>,
+        batch_types: Arc<Mutex<Vec<Vec<DataType>>>>,
+    }
+
+    impl PartialEq for RecordingArgument {
+        fn eq(&self, other: &Self) -> bool {
+            self.column.eq(&other.column)
+        }
+    }
+
+    impl Eq for RecordingArgument {}
+
+    impl std::hash::Hash for RecordingArgument {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.column.hash(state);
+        }
+    }
+
+    impl std::fmt::Display for RecordingArgument {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "recording({})", self.column)
+        }
+    }
+
+    impl PhysicalExpr for RecordingArgument {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.column.data_type(input_schema)
+        }
+
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.column.nullable(input_schema)
+        }
+
+        fn evaluate(
+            &self,
+            batch: &RecordBatch,
+        ) -> Result<datafusion_expr::ColumnarValue> {
+            self.batch_types.lock().push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| column.data_type().clone())
+                    .collect(),
+            );
+            self.column.evaluate(batch)
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.column]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Self {
+                column: children.swap_remove(0),
+                batch_types: Arc::clone(&self.batch_types),
+            }))
+        }
+
+        fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "recording({})", self.column)
+        }
+    }
+
+    /// An aggregate `FILTER` must copy only the input columns that the
+    /// aggregate's arguments read: the other columns reach the arguments as
+    /// `Null` placeholders. Covers the ungrouped stream, both compacting hash
+    /// aggregation paths, and skip-partial state conversion.
+    #[tokio::test]
+    async fn aggregate_filter_copies_only_argument_columns() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, true),
+            Field::new("val", DataType::Int64, true),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]));
+        // Every batch keeps some rows and rejects others, so each path filters.
+        let batch = |keys: [i32; 4], vals: [i64; 4], keep: [Option<bool>; 4]| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(keys.to_vec())),
+                    Arc::new(Int64Array::from(vals.to_vec())),
+                    Arc::new(StringArray::from(vec!["unused"; 4])),
+                    Arc::new(BooleanArray::from(keep.to_vec())),
+                ],
+            )
+        };
+        let input_data = vec![
+            batch(
+                [1, 2, 3, 4],
+                [10, 20, 30, 40],
+                [Some(true), Some(false), None, Some(true)],
+            )?,
+            batch(
+                [5, 6, 7, 8],
+                [50, 60, 70, 80],
+                [Some(false), Some(true), Some(false), Some(true)],
+            )?,
+        ];
+        let argument_columns_only = vec![
+            DataType::Null,
+            DataType::Int64,
+            DataType::Null,
+            DataType::Null,
+        ];
+
+        let skip_partial_config = SessionConfig::default()
+            .set(
+                "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
+                &ScalarValue::Int64(Some(2)),
+            )
+            .set(
+                "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+                &ScalarValue::Float64(Some(0.1)),
+            );
+        // (mode, grouped, session config, rows converted to state by skip-partial)
+        let cases = [
+            (AggregateMode::Single, false, SessionConfig::default(), 0),
+            (AggregateMode::Single, true, SessionConfig::default(), 0),
+            (AggregateMode::Partial, true, SessionConfig::default(), 0),
+            (AggregateMode::Partial, true, skip_partial_config, 4),
+        ];
+        // Every case evaluates the argument once per input batch, against the
+        // selected rows of the argument column only.
+        let expected_batch_types = cases
+            .iter()
+            .map(|(mode, grouped, _, skipped_rows)| {
+                let batch_types = vec![argument_columns_only.clone(); input_data.len()];
+                (*mode, *grouped, *skipped_rows, batch_types)
+            })
+            .collect::<Vec<_>>();
+        let mut outputs = vec![];
+        let mut batch_types_per_case = vec![];
+        for (mode, grouped, session_config, skipped_rows) in cases {
+            let batch_types = Arc::new(Mutex::new(vec![]));
+            let argument: Arc<dyn PhysicalExpr> = Arc::new(RecordingArgument {
+                column: col("val", &schema)?,
+                batch_types: Arc::clone(&batch_types),
+            });
+            let aggr_expr = vec![
+                AggregateExprBuilder::new(sum_udaf(), vec![argument])
+                    .schema(Arc::clone(&schema))
+                    .alias("SUM(val)")
+                    .build()
+                    .map(Arc::new)?,
+            ];
+            let group_by = if grouped {
+                PhysicalGroupBy::new_single(vec![(
+                    col("key", &schema)?,
+                    "key".to_string(),
+                )])
+            } else {
+                PhysicalGroupBy::default()
+            };
+            let input = TestMemoryExec::try_new_exec(
+                std::slice::from_ref(&input_data),
+                Arc::clone(&schema),
+                None,
+            )?;
+            let aggregate_exec = Arc::new(AggregateExec::try_new(
+                mode,
+                group_by,
+                aggr_expr,
+                vec![Some(col("keep", &schema)?)],
+                input,
+                Arc::clone(&schema),
+            )?);
+
+            let ctx =
+                Arc::new(TaskContext::default().with_session_config(session_config));
+            let output = collect(aggregate_exec.execute(0, ctx)?).await?;
+            outputs.push(batches_to_sort_string(&output));
+
+            let metrics = aggregate_exec.metrics().unwrap();
+            assert_eq!(
+                metrics
+                    .sum_by_name("skipped_aggregation_rows")
+                    .map_or(0, |rows| rows.as_usize()),
+                skipped_rows,
+                "{mode:?}"
+            );
+            let batch_types = batch_types.lock().clone();
+            batch_types_per_case.push((mode, grouped, skipped_rows, batch_types));
+        }
+
+        assert_eq!(batch_types_per_case, expected_batch_types);
+
+        assert_snapshot!(outputs.join("\n"), @r"
+        +----------+
+        | SUM(val) |
+        +----------+
+        | 190      |
+        +----------+
+        +-----+----------+
+        | key | SUM(val) |
+        +-----+----------+
+        | 1   | 10       |
+        | 2   |          |
+        | 3   |          |
+        | 4   | 40       |
+        | 5   |          |
+        | 6   | 60       |
+        | 7   |          |
+        | 8   | 80       |
+        +-----+----------+
+        +-----+---------------+
+        | key | SUM(val)[sum] |
+        +-----+---------------+
+        | 1   | 10            |
+        | 2   |               |
+        | 3   |               |
+        | 4   | 40            |
+        | 5   |               |
+        | 6   | 60            |
+        | 7   |               |
+        | 8   | 80            |
+        +-----+---------------+
+        +-----+---------------+
+        | key | SUM(val)[sum] |
+        +-----+---------------+
+        | 1   | 10            |
+        | 2   |               |
+        | 3   |               |
+        | 4   | 40            |
+        | 5   |               |
+        | 6   | 60            |
+        | 7   |               |
+        | 8   | 80            |
+        +-----+---------------+
+        ");
 
         Ok(())
     }
@@ -7277,7 +7792,6 @@ mod tests {
         )?);
 
         let session_config = SessionConfig::default()
-            .set_bool("datafusion.execution.enable_migration_aggregate", true)
             .set(
                 "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
                 &ScalarValue::Int64(Some(5)),
@@ -8510,6 +9024,153 @@ mod tests {
         Ok(())
     }
 
+    fn int_bounds(min: i32, max: i32) -> ColumnStatistics {
+        ColumnStatistics::new_unknown()
+            .with_min_value(Precision::Inexact(ScalarValue::Int32(Some(min))))
+            .with_max_value(Precision::Inexact(ScalarValue::Int32(Some(max))))
+    }
+
+    /// Statistics of `GROUP BY a` in `mode` over nullable columns `a` and `b`.
+    fn group_by_a_statistics(
+        mode: AggregateMode,
+        num_rows: Precision<usize>,
+        a: ColumnStatistics,
+    ) -> Result<Arc<Statistics>> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let input_stats = Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![a, ColumnStatistics::new_unknown()],
+        };
+        let agg = build_test_aggregate_with_mode(
+            &schema,
+            input_stats,
+            simple_group_by(&schema, &["a"]),
+            None,
+            mode,
+        )?;
+        StatisticsContext::new().compute(&agg, &StatisticsArgs::new())
+    }
+
+    #[test]
+    fn test_aggregate_stats_range_caps_ndv() -> Result<()> {
+        let a = int_bounds(1, 7).with_distinct_count(Precision::Inexact(1_000));
+        let stats = group_by_a_statistics(AggregateMode::Final, Precision::Absent, a)?;
+        assert_eq!(stats.num_rows, Precision::Inexact(7));
+        Ok(())
+    }
+
+    #[test]
+    fn test_aggregate_stats_range_without_input_rows() -> Result<()> {
+        let a = int_bounds(1, i32::MAX);
+        let stats = group_by_a_statistics(AggregateMode::Final, Precision::Absent, a)?;
+        assert_eq!(stats.num_rows, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn test_aggregate_stats_grouping_sets_ignore_range() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let grouping_set = PhysicalGroupBy::new(
+            vec![(col("a", &schema)?, "a".to_string())],
+            vec![(lit(ScalarValue::Int32(None)), "a".to_string())],
+            vec![vec![false], vec![true]],
+            true,
+        );
+        let input_stats = Statistics {
+            num_rows: Precision::Exact(1_000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![int_bounds(1, 10)],
+        };
+        let agg = build_test_aggregate(&schema, input_stats, grouping_set, None)?;
+        let stats = StatisticsContext::new().compute(&agg, &StatisticsArgs::new())?;
+        assert_eq!(stats.num_rows, Precision::Inexact(1_000));
+        Ok(())
+    }
+
+    /// The final aggregate reads the nullability of `b + 1` from its child,
+    /// the partial aggregate, where the key is at index 0. In the first-phase
+    /// input, index 0 is the nullable column `a`.
+    #[test]
+    fn test_aggregate_stats_expression_bounds_through_partial() -> Result<()> {
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let input_stats = Statistics {
+            num_rows: Precision::Exact(1_000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics::new_unknown(), int_bounds(1, 10)],
+        };
+        let b_plus_one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("b", &schema)?,
+            Operator::Plus,
+            lit(ScalarValue::Int32(Some(1))),
+        ));
+        let group_by = PhysicalGroupBy::new_single(vec![(b_plus_one, "b+1".into())]);
+        let partial = Arc::new(build_test_aggregate_with_mode(
+            &schema,
+            input_stats,
+            group_by.clone(),
+            None,
+            AggregateMode::Partial,
+        )?);
+        let last = AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![count_a_aggregate(&schema)?],
+            vec![None],
+            partial,
+            Arc::clone(&schema),
+        )?;
+        let stats = StatisticsContext::new().compute(&last, &StatisticsArgs::new())?;
+        assert_eq!(stats.num_rows, Precision::Inexact(10));
+        Ok(())
+    }
+
+    #[test]
+    fn test_aggregate_stats_null_count_of_single_key() -> Result<()> {
+        let a = int_bounds(1, 10).with_null_count(Precision::Exact(5));
+        let stats =
+            group_by_a_statistics(AggregateMode::Single, Precision::Exact(1_000), a)?;
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Inexact(1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_aggregate_stats_null_count_of_multiple_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let input_stats = Statistics {
+            num_rows: Precision::Exact(200),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics::new_unknown().with_null_count(Precision::Exact(100)),
+                ColumnStatistics::new_unknown().with_null_count(Precision::Exact(0)),
+            ],
+        };
+        let aggregate = build_test_aggregate_with_mode(
+            &schema,
+            input_stats,
+            simple_group_by(&schema, &["a", "b"]),
+            None,
+            AggregateMode::Single,
+        )?;
+        let stats =
+            StatisticsContext::new().compute(&aggregate, &StatisticsArgs::new())?;
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
+        assert_eq!(stats.column_statistics[1].null_count, Precision::Exact(0));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_order_is_retained_when_spilling() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
@@ -8565,9 +9226,9 @@ mod tests {
             Arc::clone(&schema),
         )?);
 
-        // The merge input and replay aggregate now share one allowance. Keep
+        // The merge input and replay aggregate share one allowance. Keep
         // enough space for both while the additional groups still force spilling.
-        let task_ctx = new_migrated_spill_ctx(1, 1024);
+        let task_ctx = new_hash_spill_ctx(1, 1024);
         let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await?;
         assert_eq!(task_ctx.memory_pool().reserved(), 0);
         assert_spill_count_metric(true, Arc::clone(&aggr));

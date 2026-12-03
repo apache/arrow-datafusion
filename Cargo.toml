@@ -41,7 +41,6 @@ members = [
     "datafusion/proto-models",
     "datafusion/proto-models/gen",
     "datafusion/session",
-    "datafusion/spark",
     "datafusion/sql",
     "datafusion/sqllogictest",
     "datafusion/substrait",
@@ -78,31 +77,31 @@ version = "57.0.0-dev"
 #
 # See for more details: https://github.com/rust-lang/cargo/issues/11329
 apache-avro = { version = "0.21", default-features = false }
-arrow = { version = "60.1.0", features = [
+arrow = { version = "60.2.0", features = [
     "prettyprint",
     "chrono-tz",
 ] }
-arrow-avro = { version = "60.1.0", default-features = false, features = [
+arrow-avro = { version = "60.2.0", default-features = false, features = [
     "deflate",
     "snappy",
     "zstd",
     "bzip2",
     "xz",
 ] }
-arrow-buffer = { version = "60.1.0", default-features = false }
-arrow-data = { version = "60.1.0", default-features = false }
-arrow-flight = { version = "60.1.0", features = [
+arrow-buffer = { version = "60.2.0", default-features = false }
+arrow-data = { version = "60.2.0", default-features = false }
+arrow-flight = { version = "60.2.0", features = [
     "flight-sql",
 ] }
 # Both codecs are required here to make sure that code paths like
 # file-spilling have access to all compression codecs.
-arrow-ipc = { version = "60.1.0", default-features = false, features = [
+arrow-ipc = { version = "60.2.0", default-features = false, features = [
     "lz4",
     "zstd",
 ] }
-arrow-ord = { version = "60.1.0", default-features = false }
-arrow-schema = { version = "60.1.0", default-features = false }
-arrow-select = { version = "60.1.0", default-features = false }
+arrow-ord = { version = "60.2.0", default-features = false }
+arrow-schema = { version = "60.2.0", default-features = false }
+arrow-select = { version = "60.2.0", default-features = false }
 async-trait = "0.1.89"
 bigdecimal = "0.4.8"
 bytes = "1.11"
@@ -146,7 +145,6 @@ datafusion-proto-common = { path = "datafusion/proto-common", version = "57.0.0-
 datafusion-proto-models = { path = "datafusion/proto-models", version = "57.0.0-dev" }
 datafusion-pruning = { path = "datafusion/pruning", version = "57.0.0-dev" }
 datafusion-session = { path = "datafusion/session", version = "57.0.0-dev" }
-datafusion-spark = { path = "datafusion/spark", version = "57.0.0-dev" }
 datafusion-sql = { path = "datafusion/sql", version = "57.0.0-dev" }
 datafusion-substrait = { path = "datafusion/substrait", version = "57.0.0-dev" }
 
@@ -169,7 +167,7 @@ memchr = "2.8.1"
 num-traits = { version = "0.2" }
 object_store = { version = "0.14.2", default-features = false }
 parking_lot = "0.13"
-parquet = { version = "60.1.0", default-features = false, features = [
+parquet = { version = "60.2.0", default-features = false, features = [
     "arrow",
     "async",
     "object_store",
@@ -335,9 +333,10 @@ unused_qualifications = "deny"
 # Profiles available:
 # - dev: default debug build; fastest to compile, slowest to run. Carries line
 #     tables only, so panics and backtraces still name a file and line but a
-#     debugger cannot inspect variables; build with `CARGO_PROFILE_DEV_DEBUG=2`
-#     when you need that. For everyday development; default for
-#     "cargo [ build | test | run ]".
+#     debugger cannot inspect variables; use the `dbg` profile when you need
+#     that. For everyday development; default for "cargo [ build | test | run ]".
+# - dbg: like dev, but with full debug info for stepping through code and
+#     inspecting variables in a debugger.
 # - release: fully optimized build; slowest to compile, fastest to run, smallest
 #     binaries. For public releases; default for "cargo [ bench | install ]".
 # - release-nonlto: skips LTO, so it builds much faster while staying close to
@@ -351,15 +350,13 @@ unused_qualifications = "deny"
 #     tasks.
 #
 # If you want to optimize compilation, the `compile_profile` benchmark can be useful.
-# See `benchmarks/README.md` for more details.
-# `dev` is the profile every `cargo build`/`cargo test` uses, so its debug info
-# is generated over and over. `line-tables-only` keeps file and line numbers --
-# so panics and `RUST_BACKTRACE` output stay useful -- while dropping the
-# variable-level DWARF that only an interactive debugger consumes. Build with
-# `CARGO_PROFILE_DEV_DEBUG=2 cargo build` when you need to step through code in a
-# debugger.
 [profile.dev]
-#debug = "line-tables-only"
+debug = "line-tables-only"
+
+# Full debug info for interactive debugging ("debug" is a reserved profile name).
+[profile.dbg]
+inherits = "dev"
+debug = true
 
 [profile.release]
 codegen-units = 1

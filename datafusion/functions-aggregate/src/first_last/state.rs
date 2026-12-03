@@ -12,6 +12,7 @@ use arrow::array::{
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::datatypes::DataType;
+use datafusion_common::utils::{compact_view_buffers, has_view_types};
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::EmitTo;
 
@@ -35,6 +36,16 @@ pub(crate) trait ValueState: Send + Sync {
     /// group by t.id1, t.v1;
     /// ```
     fn update(&mut self, group_idx: usize, array: &ArrayRef, idx: usize) -> Result<()>;
+    /// Calls [`Self::update`] for each `(group_idx, idx)` in order.
+    fn update_rows(
+        &mut self,
+        array: &ArrayRef,
+        updates: &[(usize, usize)],
+    ) -> Result<()> {
+        updates
+            .iter()
+            .try_for_each(|&(group_idx, idx)| self.update(group_idx, array, idx))
+    }
     /// Takes the accumulated state and returns it as an [`ArrayRef`], respecting the `emit_to` strategy.
     fn take(&mut self, emit_to: EmitTo) -> Result<ArrayRef>;
     /// Returns the estimated memory size of the state in bytes.
@@ -68,6 +79,19 @@ impl<T: ArrowPrimitiveType + Send> ValueState for PrimitiveValueState<T> {
         let array = array.as_primitive::<T>();
         self.vals[group_idx] = array.value(idx);
         self.nulls.set_bit(group_idx, !array.is_null(idx));
+        Ok(())
+    }
+
+    fn update_rows(
+        &mut self,
+        array: &ArrayRef,
+        updates: &[(usize, usize)],
+    ) -> Result<()> {
+        let array = array.as_primitive::<T>();
+        for &(group_idx, idx) in updates {
+            self.vals[group_idx] = array.value(idx);
+            self.nulls.set_bit(group_idx, array.is_valid(idx));
+        }
         Ok(())
     }
 
@@ -291,12 +315,16 @@ pub(crate) struct GenericValueState {
     /// Cached total heap size of `vals`, updated on each mutation to avoid
     /// walking the vector on every `size()` call.
     total_size: usize,
+    /// Whether `data_type` has a `Utf8View` or `BinaryView` array that
+    /// `take` must compact.
+    has_view_types: bool,
 }
 
 impl GenericValueState {
     pub(crate) fn new(data_type: DataType) -> Self {
         Self {
             vals: vec![],
+            has_view_types: has_view_types(&data_type),
             data_type,
             total_size: 0,
         }
@@ -341,7 +369,16 @@ impl ValueState for GenericValueState {
         if scalars.is_empty() {
             return Ok(arrow::array::new_empty_array(&self.data_type));
         }
-        ScalarValue::iter_to_array(scalars)
+        let array = ScalarValue::iter_to_array(scalars)?;
+        if !self.has_view_types {
+            return Ok(array);
+        }
+        // `update` compacted each value into its own data buffer, and
+        // `iter_to_array` keeps all of them: one buffer per group. A later
+        // merge that copies a row out of this array clones every buffer, so
+        // merging N groups costs O(N^2). Each value owns its bytes, so the
+        // compacted array is no larger than the values were.
+        Ok(compact_view_buffers(array))
     }
 
     fn size(&self) -> usize {
@@ -632,6 +669,34 @@ mod tests {
         assert_eq!(out_id.value(1), 3);
         assert_eq!(out_name.value(0), "a");
         assert_eq!(out_name.value(1), "c");
+        Ok(())
+    }
+
+    #[test]
+    fn test_generic_value_state_struct_utf8view_take_has_one_buffer() -> Result<()> {
+        const N: usize = 50;
+        let fields = Fields::from(vec![Field::new("name", DataType::Utf8View, true)]);
+        let names: StringViewArray = (0..N)
+            .map(|i| Some(format!("a value longer than 12 bytes {i:02}")))
+            .collect();
+        let struct_array = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(names.clone()) as ArrayRef],
+            None,
+        )) as ArrayRef;
+
+        let mut state = GenericValueState::new(DataType::Struct(fields));
+        state.resize(N);
+        for i in 0..N {
+            state.update(i, &struct_array, i)?;
+        }
+
+        let out = state.take(EmitTo::All)?;
+        let out_names = out.as_struct().column(0).as_string_view();
+        assert_eq!(out_names, &names);
+        assert_eq!(out_names.data_buffers().len(), 1);
+        let value_bytes: usize = names.iter().flatten().map(str::len).sum();
+        assert_eq!(out_names.data_buffers()[0].len(), value_bytes);
         Ok(())
     }
 

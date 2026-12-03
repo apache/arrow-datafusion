@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::cmp::Ordering;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
@@ -89,13 +90,17 @@ enum State {
 impl State {
     fn heap_size(&self) -> usize {
         match self {
-            State::Taken => 0,
-            State::Start => 0,
-            State::InProgress { group_key, .. } => group_key
-                .iter()
-                .map(|scalar_value| scalar_value.size())
-                .sum(),
-            State::Complete => 0,
+            State::Taken | State::Start | State::Complete => 0,
+            State::InProgress { group_key, .. } => {
+                // Charge every slot (including spare capacity) and the extra
+                // heap each scalar owns. ScalarValue::size_of_vec already
+                // accounts for capacity * size_of::<ScalarValue>() plus the
+                // per-scalar payload, but it also adds size_of::<Vec<_>>()
+                // for the Vec descriptor; that descriptor is already counted
+                // by the containing enum variant, so subtract it here.
+                // TODO: switch to DFHeapSize once #27885 is fixed.
+                ScalarValue::size_of_vec(group_key) - size_of::<Vec<ScalarValue>>()
+            }
         }
     }
 }
@@ -343,6 +348,83 @@ mod tests {
             }
         );
         assert_eq!(group_clustering.emit_to(), Some(EmitTo::First(6)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn heap_size_counts_retained_sort_key_capacity() -> Result<()> {
+        // An in-progress sort key with spare capacity and a heap-owning scalar.
+        let mut group_key = Vec::with_capacity(4);
+        let key = String::from("retained sort key");
+        let key_capacity = key.capacity();
+        group_key.push(ScalarValue::Utf8(Some(key)));
+        let group_key_capacity = group_key.capacity();
+        assert!(group_key_capacity > group_key.len());
+
+        let mut grouping_indices = Vec::with_capacity(8);
+        grouping_indices.push(0);
+        let grouping_indices_capacity = grouping_indices.capacity();
+
+        let mut partial = GroupClusteringPartial::try_new(grouping_indices)?;
+        partial.state = State::InProgress {
+            current_run_start: 0,
+            group_key,
+            current: 0,
+        };
+
+        // Every scalar slot (live + spare) is charged; the scalar's own heap
+        // payload is charged on top of its slot.
+        let expected = grouping_indices_capacity * size_of::<usize>()
+            + group_key_capacity * size_of::<ScalarValue>()
+            + key_capacity;
+        assert_eq!(partial.heap_size(), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn heap_size_no_double_count_for_struct_key() -> Result<()> {
+        use arrow::array::{Array, Int32Array, StructArray};
+        use arrow::datatypes::{DataType, Field};
+
+        // Build a struct-typed group key: ScalarValue::Struct(Arc<StructArray>).
+        // Verifies that the outer array object is not counted twice — once via
+        // size_of::<ScalarValue>() (the Arc pointer slot) and again via
+        // StructArray::get_array_memory_size() (which includes the object header).
+        let field = Arc::new(Field::new("x", DataType::Int32, false));
+        let col = Arc::new(Int32Array::from(vec![42])) as ArrayRef;
+        let arr = StructArray::from(vec![(field, col)]);
+        let arr_mem = arr.get_array_memory_size();
+        let sv = ScalarValue::Struct(Arc::new(arr));
+
+        let group_key = vec![sv];
+        let group_key_cap = group_key.capacity();
+
+        let mut partial = GroupClusteringPartial::try_new(vec![0])?;
+        partial.state = State::InProgress {
+            current_run_start: 0,
+            group_key,
+            current: 0,
+        };
+
+        // Expected: the scalar slots (capacity * size_of::<ScalarValue>()) plus the
+        // array's own heap footprint — no double-counting of the array object header.
+        let slot_bytes = group_key_cap * size_of::<ScalarValue>();
+        // size_of::<ScalarValue>() already includes the Arc<StructArray> pointer
+        // inline in the enum.  size() - size_of_val() gives only the extra heap.
+        let sv_ref = match &partial.state {
+            State::InProgress { group_key, .. } => &group_key[0],
+            _ => panic!(),
+        };
+        let extra_heap = sv_ref.size() - size_of::<ScalarValue>();
+        // extra_heap must equal arr_mem (get_array_memory_size), not arr_mem doubled.
+        assert_eq!(extra_heap, arr_mem);
+
+        let expected = partial.grouping_indices.capacity() * size_of::<usize>()
+            + slot_bytes
+            + extra_heap;
+        assert_eq!(partial.heap_size(), expected);
 
         Ok(())
     }
