@@ -44,8 +44,8 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, MapArray, StructArray, UInt64Array, make_array,
-    new_empty_array,
+    Array, ArrayRef, AsArray, MapArray, MutableArrayData, StructArray, UInt64Array,
+    make_array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, concat, take};
@@ -62,7 +62,7 @@ use datafusion_common::{
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
-    Accumulator, AggregateUDFImpl, Documentation, Signature, Volatility,
+    Accumulator, AggregateUDFImpl, DistinctHandling, Documentation, Signature, Volatility,
 };
 use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
 use datafusion_functions_aggregate_common::utils::ordering_fields;
@@ -188,6 +188,10 @@ impl AggregateUDFImpl for MapAgg {
         );
 
         Ok(fields)
+    }
+
+    fn distinct_handling(&self) -> DistinctHandling {
+        DistinctHandling::Unsupported
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -590,6 +594,16 @@ fn map_row_to_arrays(map: &MapArray, row: usize) -> [ArrayRef; 2] {
 }
 
 fn compact_array(array: ArrayRef) -> Result<ArrayRef> {
+    // Arrow's take copies the list views but still shares the entire child array.
+    if matches!(
+        array.data_type(),
+        DataType::ListView(_) | DataType::LargeListView(_)
+    ) {
+        let data = array.to_data();
+        let mut copy = MutableArrayData::new(vec![&data], false, data.len());
+        copy.try_extend(0, 0, data.len())?;
+        return compact_payload(make_array(copy.freeze()));
+    }
     compact_payload(array)
 }
 
@@ -629,7 +643,7 @@ fn batches_size(batches: &Vec<Vec<ArrayRef>>) -> usize {
 mod tests {
     use super::*;
 
-    use arrow::array::{Int32Array, RecordBatch, StringArray};
+    use arrow::array::{Int32Array, ListViewArray, RecordBatch, StringArray};
     use arrow::datatypes::Schema;
 
     fn map_agg_accumulator() -> Result<MapAggAccumulator> {
@@ -922,7 +936,7 @@ mod tests {
         let mut acc = ordered_accumulator(is_input_pre_ordered, false)?;
         let declared_field = Arc::new(Field::new("n", DataType::Int32, true));
         acc.ordering_dtypes[0] =
-            DataType::Struct(Fields::from(vec![declared_field.clone()]));
+            DataType::Struct(Fields::from(vec![Arc::clone(&declared_field)]));
         let (keys, values, order) = if is_input_pre_ordered {
             (["a", "b"], [10, 20], [1, 2])
         } else {
@@ -1199,6 +1213,36 @@ mod tests {
         acc.update_batch(&ordered_batch(&["a"], &[1], &[1]))?;
         acc.merge_batch(&state)?;
         assert_eq!(acc.evaluate()?, acc.state()?[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_compacts_list_view_payloads() -> Result<()> {
+        let values = ListViewArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            vec![0, 9_998].into(),
+            vec![9_998, 2].into(),
+            Arc::new(Int32Array::from_iter_values(0..10_000)),
+            None,
+        )?;
+        let mut acc =
+            MapAggAccumulator::try_new(DataType::Int32, values.data_type().clone())?;
+        acc.update_batch(&[
+            Arc::new(Int32Array::from(vec![42])),
+            Arc::new(values.slice(1, 1)),
+        ])?;
+
+        let size = acc.size();
+        assert!(size < 4_000, "one retained row uses {size} bytes");
+        let ScalarValue::Map(map) = acc.evaluate()? else {
+            panic!("expected map scalar");
+        };
+        let lists = map.values().as_list_view::<i32>();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            lists.value(0).as_primitive(),
+            &Int32Array::from(vec![9_998, 9_999])
+        );
         Ok(())
     }
 
