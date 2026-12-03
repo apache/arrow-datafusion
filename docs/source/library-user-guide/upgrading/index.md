@@ -14,6 +14,24 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `target_partitions` defaults to physical cores on Linux
+
+On Linux machines with simultaneous multithreading (SMT, also called
+hyper-threading), `datafusion.execution.target_partitions` now defaults to the
+number of physical cores the process may run on, instead of the number of
+hardware threads. On a 16-core machine with two threads per core, the default
+is now 16 rather than 32. Partitions on sibling threads share one core's caches,
+which slowed down CPU-bound queries.
+
+On other platforms, without SMT, or when the process is limited by a CPU quota,
+the default is unchanged. To restore the previous default, set
+`target_partitions_physical_cores` to `false`, or set `target_partitions`
+explicitly:
+
+```sql
+SET datafusion.execution.target_partitions_physical_cores = false;
+```
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary
