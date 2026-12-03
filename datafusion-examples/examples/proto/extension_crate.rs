@@ -4,41 +4,50 @@
 
 //! See `main.rs` for how to run it.
 //!
-//! How a crate outside DataFusion makes its physical plans serializable. The
-//! [`numbers_crate`] module stands in for that crate. It ships one of each
-//! kind of extension, and one function that registers all of them:
+//! This example shows how to write an extension crate whose extensions can be
+//! serialized and sent across the network in a distributed system.
+//!
+//! The [`numbers_crate`] module stands in for that crate. It provides:
+//!
+//! 1. A custom `PhysicalExpr`: [`numbers_crate::ScaleExpr`]
+//! 2. A custom `ExecutionPlan`: [`numbers_crate::RepeatExec`]
+//! 3. A custom `FileSource`: [`numbers_crate::NumbersSource`]
+//! 4. A scalar UDF: `numbers_square`
+//! 5. One function, [`numbers_crate::register_all`], that registers all of
+//!    the above in a session
+//!
+//! The coordinator builds this plan, serializes it, and sends the bytes to a
+//! worker:
 //!
 //! ```text
-//! RepeatExec: times=2                     <- custom ExecutionPlan
-//!   ProjectionExec: [ScaleExpr(value)]    <- custom PhysicalExpr in a built-in plan
-//!     DataSourceExec                      <- built-in, written by DataFusion
-//!       FileScanConfig                    <- built-in, written by DataFusion
-//!         NumbersSource                   <- custom FileSource
+//! RepeatExec: times=2                  <- custom ExecutionPlan
+//!   ProjectionExec                     <- built-in plan
+//!     ScaleExpr(value)                 <- custom PhysicalExpr
+//!     numbers_square(value)            <- scalar UDF
+//!     DataSourceExec, FileScanConfig   <- built-in, DataFusion serializes them
+//!       NumbersSource                  <- custom FileSource
 //! ```
 //!
-//! Each custom type does two things:
+//! | Kind                                           | Encode                              | Decode                                        |
+//! |------------------------------------------------|-------------------------------------|-----------------------------------------------|
+//! | `PhysicalExpr`, `ExecutionPlan`, `FileSource`  | The type writes its name and state  | The decoder registered under that name        |
+//! | Scalar UDF                                     | DataFusion writes the function name | The function registered under that name       |
 //!
-//! | Step   | Where                        | What                                       |
-//! |--------|------------------------------|--------------------------------------------|
-//! | Encode | its `try_to_proto*` hook     | Writes its name and its own state          |
-//! | Decode | its `Extension*FromProto`    | Rebuilds itself from that state            |
+//! Only the decoding side registers anything, so the worker calls
+//! `register_all` and the coordinator does not have to.
 //!
-//! An application that uses the crate calls `numbers_crate::register_all` on
-//! each session that decodes plans. It needs no `PhysicalExtensionCodec`, and
-//! it does not need to know which types the crate contains.
+//! This example covers physical plans. It does not cover logical plans, or
+//! functions that carry state of their own beyond their name.
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{Result, assert_batches_eq};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
-use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_proto::bytes::{
-    physical_plan_from_bytes_with_extension_codec,
-    physical_plan_to_bytes_with_extension_codec,
-};
-use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+use datafusion::prelude::SessionContext;
+use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 
 pub async fn extension_crate() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -46,73 +55,53 @@ pub async fn extension_crate() -> Result<()> {
     std::fs::write(&path, "1\n2\n3\n")?;
     let file_size = std::fs::metadata(&path)?.len();
 
-    // The coordinator builds the plan and serializes it.
-    // `DefaultPhysicalExtensionCodec` encodes and decodes nothing, so every
-    // custom type below goes through its own hook.
-    let codec = DefaultPhysicalExtensionCodec {};
-    let plan = numbers_crate::scaled_and_repeated(path.to_str().unwrap(), file_size)?;
-    let bytes = physical_plan_to_bytes_with_extension_codec(Arc::clone(&plan), &codec)?;
-    println!(
-        "Serialized this plan to {} bytes:\n{}",
-        bytes.len(),
-        plan_text(&plan)
-    );
+    // The bytes are the only thing that the coordinator and the worker share.
+    let bytes = coordinator(path.to_str().unwrap(), file_size)?;
+    let batches = worker(&bytes).await?;
 
-    // The worker registers the crate once, when it builds its session.
-    let mut config = SessionConfig::new();
-    numbers_crate::register_all(&mut config)?;
-    let worker = SessionContext::new_with_config(config);
-
-    let decoded = physical_plan_from_bytes_with_extension_codec(
-        &bytes,
-        worker.task_ctx().as_ref(),
-        &codec,
-    )?;
-    assert_eq!(plan_text(&decoded), plan_text(&plan));
-
-    let batches = collect(decoded, worker.task_ctx()).await?;
     assert_batches_eq!(
         [
-            "+--------+",
-            "| scaled |",
-            "+--------+",
-            "| 10     |",
-            "| 20     |",
-            "| 30     |",
-            "| 10     |",
-            "| 20     |",
-            "| 30     |",
-            "+--------+",
+            "+--------+---------+",
+            "| scaled | squared |",
+            "+--------+---------+",
+            "| 10     | 1       |",
+            "| 20     | 4       |",
+            "| 30     | 9       |",
+            "| 10     | 1       |",
+            "| 20     | 4       |",
+            "| 30     | 9       |",
+            "+--------+---------+",
         ],
         &batches
     );
-
-    // The same function works on a session that already exists.
-    let existing = SessionContext::new();
-    numbers_crate::register_all(existing.state_ref().write().config_mut())?;
-    let decoded = physical_plan_from_bytes_with_extension_codec(
-        &bytes,
-        existing.task_ctx().as_ref(),
-        &codec,
-    )?;
-    assert_eq!(plan_text(&decoded), plan_text(&plan));
-
-    // A session that did not register the crate reports the first type it
-    // cannot decode, by name.
-    let bare = SessionContext::new();
-    let err = physical_plan_from_bytes_with_extension_codec(
-        &bytes,
-        bare.task_ctx().as_ref(),
-        &codec,
-    )
-    .expect_err("an unregistered type must not decode");
-    assert!(err.to_string().contains("No decoder is registered"));
-
     Ok(())
 }
 
-fn plan_text(plan: &Arc<dyn ExecutionPlan>) -> String {
-    displayable(plan.as_ref()).indent(true).to_string()
+/// Builds a plan from the crate's types and serializes it.
+///
+/// Each type encodes itself through its own `try_to_proto*` method, so the
+/// coordinator registers nothing.
+fn coordinator(path: &str, file_size: u64) -> Result<Bytes> {
+    let plan = numbers_crate::scaled_squared_and_repeated(path, file_size)?;
+    let bytes = physical_plan_to_bytes(Arc::clone(&plan))?;
+    println!(
+        "Serialized this plan to {} bytes:\n{}",
+        bytes.len(),
+        displayable(plan.as_ref()).indent(true)
+    );
+    Ok(bytes)
+}
+
+/// Decodes the plan and runs it.
+///
+/// `register_all` is the only thing that the worker has to know about the
+/// crate.
+async fn worker(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+    let ctx = SessionContext::new();
+    numbers_crate::register_all(&ctx)?;
+
+    let plan = physical_plan_from_bytes(bytes, ctx.task_ctx().as_ref())?;
+    collect(plan, ctx.task_ctx()).await
 }
 
 fn numbers_schema() -> SchemaRef {
@@ -129,6 +118,7 @@ mod numbers_crate {
     use std::hash::{Hash, Hasher};
 
     use datafusion::arrow::compute::kernels::numeric::mul;
+    use datafusion::common::config::ConfigOptions;
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::common::{exec_datafusion_err, internal_err};
     use datafusion::datasource::file::ExtensionFileSourceFromProto;
@@ -141,8 +131,10 @@ mod numbers_crate {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::datasource::table_schema::TableSchema;
     use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-    use datafusion::logical_expr::ColumnarValue;
-    use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+    use datafusion::logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
+    use datafusion::physical_expr::{
+        EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr,
+    };
     use datafusion::physical_plan::expressions::col;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::projection::ProjectionExec;
@@ -167,23 +159,28 @@ mod numbers_crate {
 
     use super::*;
 
-    /// Registers every type in this crate that can appear in a serialized
-    /// plan. Call it on each session that decodes plans.
+    /// Registers everything in this crate that a serialized plan can refer
+    /// to. Call it on each session that decodes plans.
     ///
-    /// It takes the [`SessionConfig`] because that is where the decoders live,
-    /// and because every way to build a session has one. It adds to the
-    /// decoders that other crates registered, in any order.
-    pub fn register_all(config: &mut SessionConfig) -> Result<()> {
-        config.update_extension(|registry: &mut ProtoDecoderRegistry| {
-            ScaleExpr::register_proto(registry)?;
-            RepeatExec::register_proto(registry)?;
-            NumbersSource::register_proto(registry)
-        })
+    /// It adds to what other crates registered, in any order.
+    pub fn register_all(ctx: &SessionContext) -> Result<()> {
+        // A scalar UDF is decoded by name from the session's functions.
+        ctx.register_udf(square_udf());
+
+        // The other types are decoded by name from the session's
+        // `ProtoDecoderRegistry`. One registry holds every kind.
+        ctx.state_ref().write().config_mut().update_extension(
+            |registry: &mut ProtoDecoderRegistry| {
+                ScaleExpr::register_proto(registry)?;
+                RepeatExec::register_proto(registry)?;
+                NumbersSource::register_proto(registry)
+            },
+        )
     }
 
-    /// Scans a numbers file, multiplies each value by 10, and emits the
-    /// result twice.
-    pub fn scaled_and_repeated(
+    /// Scans a numbers file, computes `value * 10` and `value * value`, and
+    /// emits the result twice.
+    pub fn scaled_squared_and_repeated(
         path: &str,
         file_size: u64,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -201,9 +198,41 @@ mod numbers_crate {
             child: col("value", &schema)?,
             factor: 10,
         });
-        let projection =
-            ProjectionExec::try_new(vec![(scaled, "scaled".to_string())], scan)?;
+        let squared: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(square_udf()),
+            vec![col("value", &schema)?],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let projection = ProjectionExec::try_new(
+            vec![
+                (scaled, "scaled".to_string()),
+                (squared, "squared".to_string()),
+            ],
+            scan,
+        )?;
         Ok(Arc::new(RepeatExec::new(Arc::new(projection), 2)))
+    }
+
+    // ---------------------------------------------------------------------
+    // A scalar UDF
+    // ---------------------------------------------------------------------
+
+    /// `numbers_square(x)` returns `x * x`.
+    ///
+    /// It has no serialization code. DataFusion writes the function name, and
+    /// the decoding session looks the name up.
+    pub fn square_udf() -> ScalarUDF {
+        create_udf(
+            "numbers_square",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args: &[ColumnarValue]| {
+                let values = ColumnarValue::values_to_arrays(args)?;
+                Ok(ColumnarValue::Array(mul(&values[0], &values[0])?))
+            }),
+        )
     }
 
     // ---------------------------------------------------------------------

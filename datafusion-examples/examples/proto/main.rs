@@ -4,7 +4,14 @@
 
 //! # Examples demonstrating DataFusion's plan serialization via the `datafusion-proto` crate
 //!
-//! These examples show how to use multiple extension codecs for serialization / deserialization.
+//! These examples show how to serialize plans that contain types DataFusion does not define.
+//!
+//! Start with `extension_crate`. It shows the recommended path: each type
+//! serializes itself, and a crate registers all of its types with one function.
+//! `extension_plan_registry` uses the same path for plans from two independent
+//! crates. `composed_extension_codec` and `expression_deduplication` use a
+//! `PhysicalExtensionCodec`, the older path, which also serves types that
+//! cannot serialize themselves.
 //!
 //! ## Usage
 //! ```bash
@@ -21,7 +28,7 @@
 //!   (file: expression_deduplication.rs, desc: Example of expression caching/deduplication using the codec decorator pattern)
 //!
 //! - `extension_crate`
-//!   (file: extension_crate.rs, desc: A crate that ships a custom expression, plan and file source, and one function that registers them)
+//!   (file: extension_crate.rs, desc: Recommended path. A crate whose custom expression, plan, file source and UDF serialize, with one function that registers them)
 //!
 //! - `extension_plan_registry`
 //!   (file: extension_plan_registry.rs, desc: Decode two crates' extension plans by name, with no composed codec)
