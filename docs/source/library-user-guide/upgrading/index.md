@@ -573,9 +573,16 @@ let mut config = SessionConfig::new();
 config.update_extension(MySource::register_proto)?;
 ```
 
-DataFusion does not decode the `DataSink` `extension` arm yet. Until it does,
-leave `DataSink::try_to_proto_sink` at its default (`Ok(None)`) and keep
-encoding and decoding the whole `DataSinkExec` in your `PhysicalExtensionCodec`.
+To decode the `DataSink` `extension` arm, implement
+`datafusion_datasource::sink::ExtensionDataSinkFromProto` and register it in
+the decoding session's `ProtoDecoderRegistry`. DataFusion rebuilds
+`DataSinkExec` around the decoded sink:
+
+```rust,ignore
+let mut config = SessionConfig::new();
+config.update_extension(MySink::register_proto)?;
+```
+
 [Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
 decoder work.
 

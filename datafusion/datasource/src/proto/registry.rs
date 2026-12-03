@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Name-keyed decoding for extension [`DataSource`]s and [`FileSource`]s.
+//! Name-keyed decoding for extension [`DataSource`]s, [`FileSource`]s and
+//! [`DataSink`]s.
 //!
 //! A data source or file source that DataFusion does not define encodes the
 //! `extension` arm of its node: a name and an opaque payload. The decoder
@@ -10,9 +11,14 @@
 //! DataFusion rebuilds the [`DataSourceExec`](crate::source::DataSourceExec)
 //! and [`FileScanConfig`](crate::file_scan_config::FileScanConfig) wrappers.
 //!
+//! A sink that DataFusion does not define encodes the `extension` arm of its
+//! `DataSinkNode` the same way. Its decoder rebuilds the sink, and DataFusion
+//! rebuilds the [`DataSinkExec`](crate::sink::DataSinkExec) wrapper with its
+//! input and sort order.
+//!
 //! The registry is the session's shared [`ProtoDecoderRegistry`]. Each kind
-//! has its own name scope, so a plan, a data source and a file source can use
-//! the same name.
+//! has its own name scope, so a plan, a data source, a file source and a sink
+//! can use the same name.
 
 use std::sync::Arc;
 
@@ -21,6 +27,7 @@ use datafusion_physical_plan::proto::ExecutionPlanDecodeCtx;
 use datafusion_proto_models::ProtoDecoderRegistry;
 
 use crate::file::FileSource;
+use crate::sink::DataSink;
 use crate::source::DataSource;
 use crate::table_schema::TableSchema;
 
@@ -170,10 +177,85 @@ pub trait ExtensionFileSourceFromProto: FileSource + Sized {
     }
 }
 
+/// The wire name of an extension [`DataSink`], and the constructor that
+/// rebuilds it.
+///
+/// [`DataSink::try_to_proto_sink`] writes the `extension` arm of a
+/// `DataSinkNode` with [`Self::NAME`] and the sink's payload.
+/// [`DataSinkExec`](crate::sink::DataSinkExec) writes and rebuilds its input
+/// plan and sort order, so the sink handles only its own state:
+///
+/// ```ignore
+/// impl DataSink for MySink {
+///     fn try_to_proto_sink(
+///         &self,
+///         _ctx: &ExecutionPlanEncodeCtx<'_>,
+///     ) -> Result<Option<DataSinkNode>> {
+///         Ok(Some(DataSinkNode {
+///             sink_type: Some(SinkType::Extension(ExtensionDataSinkNode {
+///                 name: Self::NAME.to_string(),
+///                 payload: self.table_id.to_le_bytes().to_vec(),
+///             })),
+///         }))
+///     }
+///     // ...
+/// }
+///
+/// impl ExtensionDataSinkFromProto for MySink {
+///     const NAME: &'static str = "my_crate.MySink";
+///
+///     fn try_from_proto(
+///         payload: &[u8],
+///         ctx: &ExecutionPlanDecodeCtx<'_>,
+///     ) -> Result<Arc<dyn DataSink>> {
+///         Ok(Arc::new(MySink::from_bytes(payload, ctx.task_ctx())?))
+///     }
+/// }
+///
+/// let mut config = SessionConfig::new();
+/// config.update_extension(MySink::register_proto)?;
+/// ```
+pub trait ExtensionDataSinkFromProto: DataSink + Sized {
+    /// The name this sink type is written and registered under.
+    ///
+    /// Namespace it with the owning crate (`"my_crate.MySink"`), so that a
+    /// collision between two independent crates is a registration error and
+    /// not a wrong decode.
+    const NAME: &'static str;
+
+    /// Rebuild the sink from the payload of its `extension` arm.
+    ///
+    /// `ctx` carries the decoding session. Rebuild runtime dependencies from
+    /// that session instead of serializing them.
+    fn try_from_proto(
+        payload: &[u8],
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn DataSink>>;
+
+    /// Register this sink's decoder in `registry`, under [`Self::NAME`].
+    ///
+    /// Registering the same type twice is a no-op. A different type under a
+    /// name that is already taken is an error, and so is an empty name. The
+    /// name is scoped to `dyn DataSink`.
+    ///
+    /// Add it to the session's registry with
+    /// `config.update_extension(MySink::register_proto)?`, which keeps the
+    /// decoders that other libraries added.
+    fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
+        registry.register_decoder::<dyn DataSink, Self, DataSinkDecoder>(
+            Self::NAME,
+            Self::try_from_proto,
+        )
+    }
+}
+
 // Private, so the stored decoder representation can change without a breaking
 // change. `register_proto` and the hidden `decode_*` functions use the same type.
 type DataSourceDecoder =
     fn(&[u8], &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn DataSource>>;
+
+type DataSinkDecoder =
+    fn(&[u8], &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn DataSink>>;
 
 type FileSourceDecoder =
     fn(&[u8], &TableSchema, &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn FileSource>>;
@@ -213,6 +295,24 @@ pub fn decode_extension_file_source(
 ) -> Option<Result<Arc<dyn FileSource>>> {
     let decoder = registry.decoder::<dyn FileSource, FileSourceDecoder>(name)?;
     Some(decoder(payload, table_schema, ctx))
+}
+
+/// Decode `payload` with the extension [`DataSink`] decoder registered under
+/// `name`.
+///
+/// `None` means that no decoder is registered under `name`.
+///
+/// Not intended as public API: `datafusion-proto` is the only intended
+/// caller. It is `pub` only because that call crosses a crate boundary.
+#[doc(hidden)]
+pub fn decode_extension_data_sink(
+    registry: &ProtoDecoderRegistry,
+    name: &str,
+    payload: &[u8],
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Option<Result<Arc<dyn DataSink>>> {
+    let decoder = registry.decoder::<dyn DataSink, DataSinkDecoder>(name)?;
+    Some(decoder(payload, ctx))
 }
 
 #[cfg(test)]
@@ -386,6 +486,58 @@ mod tests {
         assert_eq!(
             registry.names::<dyn FileSource>().collect::<Vec<_>>(),
             [MockSource::NAME]
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct RegisteredSink(arrow::datatypes::SchemaRef);
+
+    impl datafusion_physical_plan::DisplayAs for RegisteredSink {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+            write!(f, "RegisteredSink")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DataSink for RegisteredSink {
+        fn schema(&self) -> &arrow::datatypes::SchemaRef {
+            &self.0
+        }
+        async fn write_all(
+            &self,
+            _data: SendableRecordBatchStream,
+            _context: &Arc<TaskContext>,
+        ) -> Result<u64> {
+            internal_err!("registration-only test sink")
+        }
+    }
+
+    impl ExtensionDataSinkFromProto for RegisteredSink {
+        const NAME: &'static str = "test.RegisteredSink";
+
+        fn try_from_proto(
+            _payload: &[u8],
+            _ctx: &ExecutionPlanDecodeCtx<'_>,
+        ) -> Result<Arc<dyn DataSink>> {
+            internal_err!("registration-only test sink")
+        }
+    }
+
+    #[test]
+    fn sink_registration_is_idempotent_and_scoped_apart() -> Result<()> {
+        trait OtherKind {}
+        let mut registry = ProtoDecoderRegistry::new();
+        registry.register_decoder::<dyn OtherKind, u8, u32>(RegisteredSink::NAME, 7)?;
+        RegisteredSink::register_proto(&mut registry)?;
+        RegisteredSink::register_proto(&mut registry)?;
+        assert_eq!(
+            registry.names::<dyn DataSink>().collect::<Vec<_>>(),
+            [RegisteredSink::NAME]
+        );
+        assert_eq!(
+            registry.names::<dyn OtherKind>().collect::<Vec<_>>(),
+            [RegisteredSink::NAME]
         );
         Ok(())
     }
