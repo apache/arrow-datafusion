@@ -72,6 +72,18 @@ impl QueryBuilder {
     pub fn is_distinct_union(&self) -> bool {
         self.distinct_union
     }
+    /// Whether the query has clauses besides its body, such as `ORDER BY` or
+    /// `LIMIT`.
+    pub(super) fn has_modifiers(&self) -> bool {
+        self.with.is_some()
+            || self.order_by_kind.is_some()
+            || self.limit.is_some()
+            || !self.limit_by.is_empty()
+            || self.offset.is_some()
+            || self.fetch.is_some()
+            || !self.locks.is_empty()
+            || self.for_clause.is_some()
+    }
     pub fn build(&self) -> Result<ast::Query, BuilderError> {
         let order_by = self
             .order_by_kind

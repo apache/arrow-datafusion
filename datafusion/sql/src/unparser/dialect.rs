@@ -325,6 +325,25 @@ pub trait Dialect: Send + Sync {
         false
     }
 
+    /// Whether an operand of a set operation such as `UNION` can be a
+    /// parenthesized query, which the unparser emits for an operand that has
+    /// its own `ORDER BY` or `LIMIT`.
+    ///
+    /// When `false`, such an operand is wrapped in a derived table instead.
+    ///
+    /// # Example SQL Output
+    ///
+    /// ```sql
+    /// -- When supported:
+    /// SELECT a FROM t UNION ALL (SELECT b FROM u ORDER BY b LIMIT 1);
+    ///
+    /// -- Fallback when unsupported:
+    /// SELECT a FROM t UNION ALL SELECT * FROM (SELECT b FROM u ORDER BY b LIMIT 1);
+    /// ```
+    fn supports_parenthesized_set_operands(&self) -> bool {
+        true
+    }
+
     /// Override the default string literal unparsing.
     ///
     /// Returns `Some(ast::Expr)` to replace the default single-quoted string,
@@ -746,6 +765,10 @@ pub struct SqliteDialect {}
 
 impl Dialect for SqliteDialect {
     fn supports_qualify(&self) -> bool {
+        false
+    }
+
+    fn supports_parenthesized_set_operands(&self) -> bool {
         false
     }
 
