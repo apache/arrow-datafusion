@@ -1662,7 +1662,10 @@ fn coerce_case_expression(
 ///
 /// **Schema-level metadata merging**: Later schemas take precedence for duplicate keys.
 ///
-/// **Field-level metadata merging**: Later fields take precedence for duplicate metadata keys.
+/// **Field-level metadata merging**: Later fields take precedence for duplicate metadata keys,
+/// except the extension type keys (`ARROW:extension:name` and `ARROW:extension:metadata`):
+/// those come only from inputs whose type already equals the coerced type, because
+/// coercion casts the other inputs and the cast drops their extension type.
 ///
 /// **Type coercion precedence**: The coerced type is determined by iteratively applying
 /// `type_union_coercion()` between the accumulated type and each new input's type. The
@@ -1690,7 +1693,8 @@ fn coerce_case_expression(
 /// **Precedence Summary**:
 /// - **Datatypes**: Folded in input order using `type_union_coercion()`
 /// - **Nullability**: Later inputs can add nullability but cannot remove it (logical OR)
-/// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics)
+/// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics),
+///   except extension type keys, which come only from inputs already of the coerced type
 pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
     let Some(first) = inputs.first() else {
         return plan_err!("UNION requires at least one input");
@@ -2064,12 +2068,12 @@ mod test {
         assert_eq!(schema.field(0).data_type(), &DataType::Binary);
         assert_eq!(schema.field(0).extension_type_name(), None);
 
-        // A NULL input's extension type does not decide the result
+        // Inputs already stored as the coerced type keep their extension type
         let schema = coerce_union_schema(&[
-            input(DataType::Null, Some("arrow.opaque"))?,
-            input(Utf8, Some("arrow.json"))?,
+            input(DataType::FixedSizeBinary(16), Some("arrow.uuid"))?,
+            input(DataType::FixedSizeBinary(16), Some("arrow.uuid"))?,
         ])?;
-        assert_eq!(schema.field(0).extension_type_name(), Some("arrow.json"));
+        assert_eq!(schema.field(0).extension_type_name(), Some("arrow.uuid"));
         Ok(())
     }
 

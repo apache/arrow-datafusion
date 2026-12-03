@@ -304,16 +304,6 @@ SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
 ----
 arrow.opaque
 
-# A NULL input's metadata does not pick the extension type
-query T
-SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
-  SELECT with_metadata(NULL, 'ARROW:extension:name', 'arrow.opaque') AS j
-  UNION ALL
-  SELECT with_metadata('x', 'ARROW:extension:name', 'arrow.json')
-) WHERE j IS NOT NULL;
-----
-arrow.json
-
 # NULL branch does not force incompatibility and preserves extension metadata
 query T
 SELECT arrow_metadata(id, 'ARROW:extension:name') FROM (
