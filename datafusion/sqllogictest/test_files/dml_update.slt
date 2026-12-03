@@ -458,6 +458,29 @@ SELECT * FROM test_update_cse;
 statement ok
 DROP TABLE test_update_cse;
 
+statement ok
+CREATE TABLE test_update_cse_alias(c0 INT, c1 BIGINT, c2 BIGINT);
+
+statement ok
+INSERT INTO test_update_cse_alias VALUES (NULL, 10, 100), (2, 20, 200), (8, 30, 300);
+
+query I
+UPDATE test_update_cse_alias AS x
+SET c1 = COALESCE(x.c0, 0) + 1, c2 = COALESCE(x.c0, 0) * 10
+WHERE COALESCE(x.c0, 0) < 5;
+----
+2
+
+query III rowsort
+SELECT * FROM test_update_cse_alias;
+----
+2 3 20
+8 30 300
+NULL 1 0
+
+statement ok
+DROP TABLE test_update_cse_alias;
+
 # Test the same statements with the optimizer switched off
 # With `max_passes = 0` no rule rewrites the subquery into a semi join and no
 # rule folds an always-false predicate, so the whole WHERE clause reaches the

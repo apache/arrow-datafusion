@@ -2671,15 +2671,29 @@ fn collect_dml_target_refs(
     let mut allowed_refs = vec![target.clone()];
     input.apply(|node| {
         if let LogicalPlan::SubqueryAlias(alias) = node
-            // Check if this alias points to the target table
-            && let LogicalPlan::TableScan(scan) = alias.input.as_ref()
-            && scan.table_name.resolved_eq(target)
+            // Check if this alias resolves to the target table through
+            // non-branching projections, filters, sorts, limits, or nested aliases
+            && resolves_to_target_scan(alias.input.as_ref(), target)
         {
             allowed_refs.push(TableReference::bare(alias.alias.to_string()));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(allowed_refs)
+}
+
+fn resolves_to_target_scan(mut plan: &LogicalPlan, target: &TableReference) -> bool {
+    loop {
+        plan = match plan {
+            LogicalPlan::TableScan(scan) => return scan.table_name.resolved_eq(target),
+            LogicalPlan::Projection(p) => p.input.as_ref(),
+            LogicalPlan::Filter(f) => f.input.as_ref(),
+            LogicalPlan::Sort(s) => s.input.as_ref(),
+            LogicalPlan::Limit(l) => l.input.as_ref(),
+            LogicalPlan::SubqueryAlias(a) => a.input.as_ref(),
+            _ => return false,
+        };
+    }
 }
 
 /// Check that the input plan of a DELETE or an UPDATE can reach the table
@@ -2728,9 +2742,13 @@ fn classify_dml_input(
             }
             LogicalPlan::Filter(filter) => {
                 // A predicate on another table restricts the rows of the target
-                // table, and the provider cannot evaluate it.
+                // table, and the provider cannot evaluate it. Inline projected
+                // columns first so an alias or projection cannot hide a
+                // non-target column reference from validation.
                 for predicate in split_conjunction(&filter.predicate) {
-                    if !predicate_is_on_target_multi(predicate, allowed_refs)? {
+                    let predicate =
+                        inline_projected_columns(predicate.clone(), &filter.input)?;
+                    if !predicate_is_on_target_multi(&predicate, allowed_refs)? {
                         return not_impl_err!(
                             "{op} on table '{target}' with a WHERE clause that \
                              references another table is not supported"
@@ -2820,9 +2838,13 @@ fn extract_dml_filters(
                 for predicate in split_conjunction(&filter.predicate) {
                     let predicate =
                         inline_projected_columns(predicate.clone(), &filter.input)?;
-                    if predicate_is_on_target_multi(&predicate, allowed_refs)? {
-                        filters.push(predicate);
+                    if !predicate_is_on_target_multi(&predicate, allowed_refs)? {
+                        return not_impl_err!(
+                            "DML on table '{target}' with a WHERE clause that \
+                             references another table is not supported"
+                        );
                     }
+                    filters.push(predicate);
                 }
             }
             LogicalPlan::TableScan(TableScan {
@@ -3017,8 +3039,12 @@ fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<E
                     .into_iter()
                     .zip(projection.expr.iter().map(|e| e.clone().unalias()))
                     .collect();
+                // Use `transform_up` explicitly so newly inserted replacement
+                // expressions are not revisited in this pass: their column
+                // references belong to `projection.input` rather than its
+                // output, and will be resolved when the loop advances below.
                 expr = expr
-                    .transform(|e| match &e {
+                    .transform_up(|e| match &e {
                         Expr::Column(col) => match replacements.get(col) {
                             Some(replacement) => {
                                 Ok(Transformed::yes(replacement.clone()))
@@ -3033,6 +3059,7 @@ fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<E
             LogicalPlan::Filter(filter) => filter.input.as_ref(),
             LogicalPlan::Sort(sort) => sort.input.as_ref(),
             LogicalPlan::Limit(limit) => limit.input.as_ref(),
+            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
             _ => return Ok(expr),
         };
     }

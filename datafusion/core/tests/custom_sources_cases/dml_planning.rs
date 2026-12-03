@@ -1087,3 +1087,65 @@ async fn test_delete_aggregate_input_is_rejected() -> Result<()> {
     assert!(err.to_string().contains("Aggregate"), "{err}");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_delete_resolves_filter_through_alias_and_projection() -> Result<()> {
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![col("t.id").alias("id")])?
+        .alias("s")?
+        .project(vec![col("s.id").alias("id")])?
+        .filter(col("id").eq(lit(1)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+    DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await?;
+
+    assert_eq!(
+        provider.captured_filters(),
+        Some(vec![col("id").eq(lit(1))]),
+        "alias over projection must resolve to target and preserve the filter"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rejects_projected_foreign_restriction_before_provider() -> Result<()>
+{
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let foreign =
+        provider_as_source(Arc::new(MemTable::try_new(test_schema(), vec![vec![]])?));
+    let input = LogicalPlanBuilder::scan("s", foreign, None)?
+        .project(vec![col("s.id").alias("id")])?
+        .filter(col("id").eq(lit(1)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+    let result = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await;
+
+    assert!(
+        provider.captured_filters().is_none(),
+        "unresolved restriction must be rejected before invoking delete_from()"
+    );
+    let err = result.expect_err("inlined foreign column must be rejected");
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(
+        err.to_string().contains("references another table"),
+        "{err}"
+    );
+    Ok(())
+}
