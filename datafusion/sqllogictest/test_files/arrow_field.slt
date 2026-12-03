@@ -280,3 +280,10 @@ WHERE arrow_field((SELECT max(u.id) FROM arrow_field_merge u WHERE u.id = t.id A
 
 statement ok
 DROP TABLE arrow_field_merge;
+
+# Boolean lowering clones expressions and changes the physical tree shape.
+query TT
+SELECT concat(CAST((arrow_field(upper(x))['name'] = 'upper') IS TRUE AS TEXT), '!'), upper(x)
+FROM (VALUES ('Ab')) AS t(x);
+----
+true! AB

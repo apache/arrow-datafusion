@@ -2880,15 +2880,15 @@ FROM leaf_split ORDER BY v;
 
 # A field-sensitive function inside a lambda retains the original leaf field.
 query ?ITI
-SELECT array_transform(tags, label -> concat(label, arrow_field(s['value'])['name'])) AS a,
+SELECT array_transform(tags, label -> concat(label, arrow_field(s['value'])['name'], arrow_field(s['label'])['name'])) AS a,
        s['value'] AS v, s['label'] AS l, id
 FROM leaf_split ORDER BY v;
 ----
-[avalue, bvalue] 100 alpha 1
-[dvalue, evalue, fvalue] 150 gamma 3
-[cvalue] 200 beta 2
-[hvalue, ivalue] 250 epsilon 5
-[gvalue] 300 delta 4
+[avaluelabel, bvaluelabel] 100 alpha 1
+[dvaluelabel, evaluelabel, fvaluelabel] 150 gamma 3
+[cvaluelabel] 200 beta 2
+[hvaluelabel, ivaluelabel] 250 epsilon 5
+[gvaluelabel] 300 delta 4
 
 # A leaf expression inside the lambda body, rather than beside it: the split has
 # to find it through `LambdaExpr` before the parameter rebase even applies.
