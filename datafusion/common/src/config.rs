@@ -888,10 +888,8 @@ config_namespace! {
         /// Number of partitions for query execution. Increasing partitions can increase
         /// concurrency.
         ///
-        /// Defaults to the number of physical CPU cores on the system. On Linux with
-        /// simultaneous multithreading (SMT), this is fewer than the number of
-        /// hardware threads, as partitions on sibling threads compete for one
-        /// core's caches. Elsewhere it is the number of available CPUs.
+        /// Defaults to the number of physical CPU cores on Linux and the number of
+        /// available CPUs elsewhere. See `target_partitions_physical_cores`.
         pub target_partitions: usize, transform = ExecutionOptions::normalized_parallelism, default = get_physical_parallelism()
 
         /// Whether the default `target_partitions` counts physical CPU cores
@@ -2030,13 +2028,34 @@ impl ExecutionOptions {
             value.to_owned()
         }
     }
-}
 
-fn default_target_partitions(physical_cores: bool) -> usize {
-    if physical_cores {
-        get_physical_parallelism()
-    } else {
-        get_available_parallelism()
+    fn default_target_partitions(&self) -> usize {
+        if self.target_partitions_physical_cores {
+            get_physical_parallelism()
+        } else {
+            get_available_parallelism()
+        }
+    }
+
+    /// Sets `key`, or resets it when `value` is `None`, keeping
+    /// `target_partitions` in step with `target_partitions_physical_cores`
+    /// while it has its default value. An explicit value equal to the default
+    /// is treated as the default.
+    fn set_or_reset(&mut self, key: &str, value: Option<&str>) -> Result<()> {
+        let was_default = self.target_partitions == self.default_target_partitions();
+        match value {
+            Some(value) => self.set(key, value)?,
+            None => self.reset(key)?,
+        }
+        let to_default = match key {
+            "target_partitions" => value.is_none_or(|v| v.parse::<usize>() == Ok(0)),
+            "target_partitions_physical_cores" => was_default,
+            _ => false,
+        };
+        if to_default {
+            self.target_partitions = self.default_target_partitions();
+        }
+        Ok(())
     }
 }
 
@@ -2315,7 +2334,7 @@ impl ConfigField for ConfigOptions {
         let (key, rem) = key.split_once('.').unwrap_or((key, ""));
         match key {
             "catalog" => self.catalog.set(rem, value),
-            "execution" => self.execution.set(rem, value),
+            "execution" => self.execution.set_or_reset(rem, Some(value)),
             "optimizer" => self.optimizer.set(rem, value),
             "explain" => self.explain.set(rem, value),
             "sql_parser" => self.sql_parser.set(rem, value),
@@ -2341,7 +2360,7 @@ impl ConfigField for ConfigOptions {
 
         match section {
             "catalog" => self.catalog.reset(rem),
-            "execution" => self.execution.reset(rem),
+            "execution" => self.execution.set_or_reset(rem, None),
             "optimizer" => {
                 if rem == "enable_dynamic_filter_pushdown" {
                     let defaults = OptimizerOptions::default();
@@ -2387,24 +2406,6 @@ impl ConfigOptions {
         };
 
         if prefix == "datafusion" {
-            if inner_key == "execution.target_partitions_physical_cores" {
-                let physical_cores = value.parse::<bool>().map_err(|e| {
-                    DataFusionError::Configuration(format!(
-                        "Failed to parse '{value}' as bool: {e}",
-                    ))
-                })?;
-                let execution = &mut self.execution;
-                if execution.target_partitions
-                    == default_target_partitions(
-                        execution.target_partitions_physical_cores,
-                    )
-                {
-                    execution.target_partitions =
-                        default_target_partitions(physical_cores);
-                }
-                execution.target_partitions_physical_cores = physical_cores;
-                return Ok(());
-            }
             if inner_key == "optimizer.enable_dynamic_filter_pushdown" {
                 let bool_value = value.parse::<bool>().map_err(|e| {
                     DataFusionError::Configuration(format!(
@@ -4407,8 +4408,13 @@ mod tests {
         config
             .set(
                 "datafusion.execution.target_partitions_physical_cores",
-                "true",
+                "TRUE",
             )
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, physical);
+
+        config
+            .set("datafusion.execution.target_partitions", "0")
             .unwrap();
         assert_eq!(config.execution.target_partitions, physical);
 
@@ -4428,6 +4434,16 @@ mod tests {
             .unwrap();
         assert_eq!(config.execution.target_partitions, explicit);
         assert!(!config.execution.target_partitions_physical_cores);
+
+        config
+            .reset("datafusion.execution.target_partitions")
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, available);
+        config
+            .reset("datafusion.execution.target_partitions_physical_cores")
+            .unwrap();
+        assert!(config.execution.target_partitions_physical_cores);
+        assert_eq!(config.execution.target_partitions, physical);
 
         assert!(
             config

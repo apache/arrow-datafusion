@@ -1394,33 +1394,29 @@ pub fn get_available_parallelism() -> usize {
 /// Returns the number of physical CPU cores the process may run on, or
 /// [`get_available_parallelism`] when that cannot be determined.
 ///
-/// With simultaneous multithreading (SMT), two partitions running on sibling
-/// hardware threads share one core's caches, which slows cache-sensitive
-/// operators such as hash aggregation and hash join.
-///
 /// Physical cores are only counted on Linux, and only when the process is not
 /// limited by a CPU quota, as `available_parallelism` then counts the quota
 /// rather than the CPUs.
 pub(crate) fn get_physical_parallelism() -> usize {
     static PARALLELISM: LazyLock<usize> = LazyLock::new(|| {
         let available = get_available_parallelism();
-        match allowed_cpus_and_cores() {
-            Some((cpus, cores)) if cpus == available && cores > 0 => cores,
-            _ => available,
-        }
+        physical_cores(available).unwrap_or(available)
     });
     *PARALLELISM
 }
 
-/// Returns the number of CPUs in this process's affinity mask and the number
-/// of distinct physical cores they belong to.
+/// Returns the number of distinct physical cores in this process's affinity
+/// mask, or `None` if the mask does not hold exactly `available` CPUs.
 #[cfg(target_os = "linux")]
-fn allowed_cpus_and_cores() -> Option<(usize, usize)> {
+fn physical_cores(available: usize) -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let allowed = status
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
     let cpus = parse_cpu_list(allowed)?;
+    if cpus.len() != available {
+        return None;
+    }
     let mut cores = HashSet::new();
     for cpu in &cpus {
         let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
@@ -1431,11 +1427,11 @@ fn allowed_cpus_and_cores() -> Option<(usize, usize)> {
         };
         cores.insert((read("physical_package_id")?, read("core_id")?));
     }
-    Some((cpus.len(), cores.len()))
+    Some(cores.len())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn allowed_cpus_and_cores() -> Option<(usize, usize)> {
+fn physical_cores(_available: usize) -> Option<usize> {
     None
 }
 
@@ -1446,8 +1442,8 @@ fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
     for part in list.trim().split(',') {
         match part.split_once('-') {
             Some((start, end)) => {
-                let (start, end): (usize, usize) =
-                    (start.parse().ok()?, end.parse().ok()?);
+                let start: usize = start.parse().ok()?;
+                let end: usize = end.parse().ok()?;
                 if start > end {
                     return None;
                 }
