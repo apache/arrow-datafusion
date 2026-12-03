@@ -129,9 +129,6 @@ where
 
     fn evaluate(&mut self, emit_to: EmitTo) -> datafusion_common::Result<ArrayRef> {
         let counts = emit_to.take_needed(&mut self.counts);
-        if let Some(first_values) = &mut self.first_values {
-            let _ = emit_to.take_needed(first_values);
-        }
 
         match emit_to {
             EmitTo::All => {
@@ -142,6 +139,14 @@ where
                 self.first_values = Some(Vec::new());
             }
             EmitTo::First(n) => {
+                if let Some(first_values) = &mut self.first_values {
+                    // The emitted counts no longer need their inline values.
+                    if n <= first_values.len() / 2 {
+                        drop(first_values.drain(..n));
+                    } else {
+                        *first_values = first_values.split_off(n);
+                    }
+                }
                 let mut remaining = HashSet::default();
                 for (group_idx, value) in self.seen.drain() {
                     if group_idx >= n {
