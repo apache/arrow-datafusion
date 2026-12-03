@@ -41,6 +41,56 @@ use datafusion_physical_plan::{
 /// Furthermore, tries to push down projections from nested loop join filters that only depend on
 /// one side of the join. By pushing these projections down, functions that only depend on one side
 /// of the join must be evaluated for the cartesian product of the two sides.
+///
+/// # Example: splitting a projection that cannot descend as a whole
+///
+/// A few expressions can only be evaluated by the scan that reads the file, such
+/// as `file_row_index()`, which returns a row's position in its file. A
+/// [`ProjectionExec`] left holding one fails at execution. For
+///
+/// ```sql
+/// SELECT file_row_index() AS r, column1 + 1 AS w FROM t OFFSET 1 LIMIT 3
+/// ```
+///
+/// the scan takes the `LIMIT` as a fetch of `skip + fetch` rows but cannot apply
+/// the `OFFSET` itself, so the planner leaves a [`GlobalLimitExec`] above it for
+/// the skip. That node has no [`ExecutionPlan::try_swapping_with_projection`]
+/// override, so no projection descends past it. Reduced to the nodes that
+/// matter, the rule meets:
+///
+/// ```text
+/// ProjectionExec: expr=[file_row_index() as r, column1@0 + 1 as w]
+///   GlobalLimitExec: skip=1, fetch=3
+///     DataSourceExec: projection=[column1], limit=4
+/// ```
+///
+/// `column1 + 1` has to stay above the limit, so the projection cannot descend
+/// as a whole. This rule splits it instead: the expressions the scan can
+/// evaluate move below the limit under generated names, and the ones that stay
+/// are rewritten to read those columns.
+///
+/// ```text
+/// ProjectionExec: expr=[__datafusion_leaf_0@1 as r, column1@0 + 1 as w]
+///   GlobalLimitExec: skip=1, fetch=3
+///     ProjectionExec: expr=[column1@0 as column1, file_row_index() as __datafusion_leaf_0]
+///       DataSourceExec: projection=[column1], limit=4
+/// ```
+///
+/// The lower projection is one the scan accepts, which leaves the expression to
+/// be evaluated where its value is known:
+///
+/// ```text
+/// ProjectionExec: expr=[__datafusion_leaf_0@1 as r, column1@0 + 1 as w]
+///   GlobalLimitExec: skip=1, fetch=3
+///     DataSourceExec: projection=[column1, file_row_index() as __datafusion_leaf_0], limit=4
+/// ```
+///
+/// The split descends only past **transparent** nodes: ones that neither read
+/// nor reorder their input's columns, so handing them an input that gained a
+/// column leaves what they do unchanged. The [`GlobalLimitExec`] above is one,
+/// and with more than one file group a [`CoalescePartitionsExec`] sits between
+/// it and the scan, so there can be a chain of them. Each is rebuilt holding
+/// the numbers it went in with.
 #[derive(Default, Debug)]
 pub struct ProjectionPushdown {}
 
@@ -72,7 +122,7 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // Push what can already descend, then split the projections that are
         // stuck above a node that will not take a whole projection. The split
         // runs no cleanup pass: an outer projection it leaves narrowing is
-        // pushed below the host on this rule's second run.
+        // pushed below that node on this rule's second run.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         plan.transform_down(|plan| {
             Ok(match try_split_leaf_projection(&plan)? {
@@ -507,17 +557,17 @@ fn leaf_column_name(index: usize) -> String {
     format!("{LEAF_COLUMN_PREFIX}_{index}")
 }
 
-/// Returns the input of `node` if the split may place the leaf projection
-/// below it.
+/// Returns the input of `node` if `node` is transparent to the split, in the
+/// sense [`ProjectionPushdown`] defines.
 ///
 /// The split gives `node` an input with different columns, so `node` must not
 /// reference its input's columns and must output them unchanged, or the outer
 /// projection's column indices would point at the wrong columns. The arms are
-/// an allowlist: satisfying that is necessary, not sufficient.
-/// `LocalLimitExec` satisfies it too but is deliberately not an arm: it is only
-/// there before `LimitPushdown` folds its fetch into the scan, and no query in
-/// the suite leaves a leaf above one by then.
-fn split_host_child(node: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
+/// an allowlist: being transparent is necessary, not sufficient.
+/// `LocalLimitExec` is transparent too but is deliberately not an arm: it is
+/// only there before `LimitPushdown` folds its fetch into the scan, and no
+/// query in the suite leaves a leaf above one by then.
+fn transparent_child(node: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
     if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
         // Hash and Range partitioning reference columns by index, which would
         // have to be remapped against the rewritten child schema. Round robin
@@ -537,25 +587,25 @@ fn split_host_child(node: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionP
     }
 }
 
-/// The hosts between a projection and the child the split places the leaf
-/// projection on.
-struct SplitHostChain<'a> {
+/// The transparent nodes between a projection and the child the split places
+/// the leaf projection on.
+struct TransparentChain<'a> {
     /// Outermost first, so the rebuild walks this in reverse.
-    hosts: Vec<&'a Arc<dyn ExecutionPlan>>,
+    intermediates: Vec<&'a Arc<dyn ExecutionPlan>>,
     child: &'a Arc<dyn ExecutionPlan>,
 }
 
-/// Walks down from `node` for as long as [`split_host_child`] allows, so that
-/// stacked hosts are descended in one go rather than one per pass.
-fn split_host_chain(node: &Arc<dyn ExecutionPlan>) -> Option<SplitHostChain<'_>> {
-    let mut hosts = vec![];
+/// Walks down from `node` for as long as [`transparent_child`] allows, so that
+/// stacked transparent nodes are descended in one go rather than one per pass.
+fn transparent_chain(node: &Arc<dyn ExecutionPlan>) -> Option<TransparentChain<'_>> {
+    let mut intermediates = vec![];
     let mut current = node;
-    while let Some(child) = split_host_child(current) {
-        hosts.push(current);
+    while let Some(child) = transparent_child(current) {
+        intermediates.push(current);
         current = child;
     }
-    (!hosts.is_empty()).then_some(SplitHostChain {
-        hosts,
+    (!intermediates.is_empty()).then_some(TransparentChain {
+        intermediates,
         child: current,
     })
 }
@@ -569,19 +619,18 @@ fn split_host_chain(node: &Arc<dyn ExecutionPlan>) -> Option<SplitHostChain<'_>>
 /// expression sharing it never reaches the source. Splitting leaves the
 /// computation above the repartition, still parallelised.
 ///
-/// A source that pushes a skip down strands those leaves the same way: it wraps
-/// its scan in a `GlobalLimitExec` for the skip, which has no
-/// `try_swapping_with_projection` override, so no projection descends past it.
-/// With more than one file group a `CoalescePartitionsExec` sits under that
-/// limit too, so the split walks a chain of such nodes rather than a single
-/// one.
+/// A source that pushes a skip down strands those leaves the same way, which is
+/// the shape [`ProjectionPushdown`] works through.
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(None);
     };
-    let Some(SplitHostChain { hosts, child }) = split_host_chain(projection.input())
+    let Some(TransparentChain {
+        intermediates,
+        child,
+    }) = transparent_chain(projection.input())
     else {
         return Ok(None);
     };
@@ -638,12 +687,12 @@ fn try_split_leaf_projection(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // The child gained the leaf columns, so every host's properties have to be
-    // recomputed rather than carried over. Innermost host first.
-    let mut new_host = new_child;
-    for host in hosts.iter().rev() {
-        new_host = Arc::clone(host).replace_children(
-            vec![new_host],
+    // The child gained the leaf columns, so every intermediate's properties
+    // have to be recomputed rather than carried over. Innermost first.
+    let mut new_input = new_child;
+    for node in intermediates.iter().rev() {
+        new_input = Arc::clone(node).replace_children(
+            vec![new_input],
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
     }
@@ -652,7 +701,7 @@ fn try_split_leaf_projection(
     Ok(Some(Arc::new(
         ProjectionExec::try_new_with_schema_metadata(
             new_exprs,
-            new_host,
+            new_input,
             projection.schema().as_ref(),
         )?,
     )))

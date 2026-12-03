@@ -2167,13 +2167,13 @@ async fn split_keeps_each_chain_node_fetch() -> Result<()> {
     Ok(())
 }
 
-/// A `BufferExec` is not a chain node, but as the *bottom* of the chain it
-/// delegates the swap to its own input, so the leaf still reaches the scan in
-/// one pass. Both of its inserters run after this rule's first pass —
+/// A `BufferExec` is not a transparent node, but as the *bottom* of the chain
+/// it delegates the swap to its own input, so the leaf still reaches the scan
+/// in one pass. Both of its inserters run after this rule's first pass —
 /// `HashJoinBuffering` before the second, `PushdownSort` after it — and no
 /// query in the suite leaves a leaf above one.
 #[tokio::test]
-async fn leaf_reaches_the_scan_below_a_pass_through_node() -> Result<()> {
+async fn leaf_reaches_the_scan_below_a_buffer() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (ctx, scan) = five_row_parquet(&dir).await?;
     let buffer: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(scan, 4));
