@@ -112,6 +112,53 @@ statement ok
 DROP TABLE test_json;
 
 #######
+# Parquet Variant Extension Type
+#######
+
+# VARIANT maps to unshredded storage with non-nullable metadata and value fields
+statement ok
+CREATE TABLE test_variant (v VARIANT);
+
+query TTT
+DESCRIBE test_variant;
+----
+v VARIANT YES
+
+statement ok
+INSERT INTO test_variant VALUES (NULL);
+
+query ?T
+SELECT v, arrow_metadata(v, 'ARROW:extension:name') FROM test_variant;
+----
+NULL arrow.parquet.variant
+
+statement ok
+DROP TABLE test_variant;
+
+# SQL has no Variant constructor, so attach the extension metadata to an encoded {"a": 1}
+statement ok
+CREATE TABLE test_variant AS
+SELECT
+    with_metadata(
+        named_struct('metadata', X'1101000161', 'value', X'02010000020C01'),
+        'ARROW:extension:name', 'arrow.parquet.variant',
+        'ARROW:extension:metadata', ''
+    ) AS v;
+
+query TTT
+DESCRIBE test_variant;
+----
+v VARIANT NO
+
+query ?T
+SELECT v, arrow_metadata(v, 'ARROW:extension:name') FROM test_variant;
+----
+{metadata: 1101000161, value: 02010000020c01} arrow.parquet.variant
+
+statement ok
+DROP TABLE test_variant;
+
+#######
 # Schema introspection
 #######
 
@@ -177,6 +224,17 @@ SELECT CAST(12345 AS UUID);
 # Error: Cannot cast a short string to UUID
 statement error Unsupported CAST from Utf8 to FixedSizeBinary\(16\)
 SELECT CAST('too-short' AS UUID);
+
+# Error: Converting JSON text to VARIANT needs a Variant kernel, not a storage cast
+statement error Unsupported CAST from Utf8 to Struct
+SELECT CAST('{"a": 1}' AS VARIANT);
+
+# Error: named_struct fields are nullable, VARIANT storage fields are not
+statement error Unsupported CAST from Struct
+SELECT CAST(named_struct('metadata', X'1101000161', 'value', X'02010000020C01') AS VARIANT);
+
+statement error VARIANT does not accept type parameters
+SELECT CAST(NULL AS VARIANT(1));
 
 # This should trigger cast plan_err: "Types don't match and no valid cast exists"
 # Because 'not-a-uuid' is Utf8, and it's being compared to a UUID target in a VALUES list.
