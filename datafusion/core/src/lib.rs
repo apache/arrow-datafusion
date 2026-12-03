@@ -1200,6 +1200,12 @@ doc_comment::doctest!(
 
 #[cfg(doctest)]
 doc_comment::doctest!(
+    "../../../docs/source/library-user-guide/upgrading/index.md",
+    library_user_guide_upgrading
+);
+
+#[cfg(doctest)]
+doc_comment::doctest!(
     "../../../docs/source/contributor-guide/api-health.md",
     contributor_guide_api_health
 );
