@@ -382,6 +382,22 @@ impl ExecutionPlan for CoalescePartitionsExec {
             })
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.input
+            .try_pushdown_sort_inexact(order)?
+            .try_map(|new_input| {
+                Ok(
+                    Arc::new(
+                        CoalescePartitionsExec::new(new_input).with_fetch(self.fetch),
+                    ) as Arc<dyn ExecutionPlan>,
+                )
+            })
+            .map(SortOrderPushdownResult::into_inexact)
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,

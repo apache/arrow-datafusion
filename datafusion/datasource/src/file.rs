@@ -287,6 +287,20 @@ pub trait FileSource: Any + Send + Sync {
         self.try_reverse_output(order, eq_properties)
     }
 
+    /// Push down an approximate sort order hint without requesting exact row-level ordering.
+    ///
+    /// See [`ExecutionPlan::try_pushdown_sort_inexact`] for details.
+    ///
+    /// [`ExecutionPlan::try_pushdown_sort_inexact`]: datafusion_physical_plan::ExecutionPlan::try_pushdown_sort_inexact
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+        eq_properties: &EquivalenceProperties,
+    ) -> Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
+        self.try_pushdown_sort(order, eq_properties)
+            .map(SortOrderPushdownResult::into_inexact)
+    }
+
     /// Deprecated: Renamed to [`Self::try_pushdown_sort`].
     #[deprecated(
         since = "53.0.0",

@@ -2055,6 +2055,26 @@ impl ExecutionPlan for RepartitionExec {
         })
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        if !self.maintains_input_order()[0] {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        self.input
+            .try_pushdown_sort_inexact(order)?
+            .try_map(|new_input| {
+                let mut new_repartition =
+                    RepartitionExec::try_new(new_input, self.partitioning().clone())?;
+                if self.preserve_order {
+                    new_repartition = new_repartition.with_preserve_order();
+                }
+                Ok(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
+            })
+    }
+
     fn repartitioned(
         &self,
         target_partitions: usize,

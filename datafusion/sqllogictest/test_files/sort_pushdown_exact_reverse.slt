@@ -482,6 +482,49 @@ SELECT ts FROM days ORDER BY date_trunc('day', ts) DESC LIMIT 4;
 1970-01-03T12:00:00
 1970-01-03T18:00:00
 
+# Ungrouped MAX over a non-null ASC column with `enable_exact_reverse_scan = true`
+# reverses row groups without buffering rows (`reverse_rows` is not set).
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+statement ok
+CREATE EXTERNAL TABLE single_not_null(id INT NOT NULL, category VARCHAR)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown_exact_reverse/single/'
+WITH ORDER (id ASC);
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+query TT
+EXPLAIN SELECT MAX(id) FROM single_not_null WHERE category = 'a';
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(single_not_null.id)]]
+02)--Projection: single_not_null.id
+03)----Filter: single_not_null.category = Utf8View("a")
+04)------TableScan: single_not_null projection=[id, category], partial_filters=[single_not_null.category = Utf8View("a")]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[max(single_not_null.id)]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[max(single_not_null.id)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id], file_type=parquet, predicate=category@1 = a AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC NULLS LAST], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=category_null_count@2 != row_count@3 AND category_min@0 <= a AND a <= category_max@1, required_guarantees=[category in (a)]
+
+query I
+SELECT MAX(id) FROM single_not_null WHERE category = 'a';
+----
+9
+
+statement ok
+DROP TABLE single_not_null;
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
 # Test 16: #27194, with the option off (the default). A subquery's
 # `ORDER BY ... LIMIT` over a sorted file leaves the scan holding the limit;
 # neither a reversing sort pushdown nor a pushed-down filter may change which

@@ -539,6 +539,164 @@ impl ParquetSource {
     pub(crate) fn reverse_rows(&self) -> bool {
         self.reverse_rows
     }
+
+    fn pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+        eq_properties: &EquivalenceProperties,
+        allow_exact: bool,
+    ) -> datafusion_common::Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
+        if order.is_empty() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        // Check if the natural (non-reversed) ordering already satisfies the request.
+        // Parquet metadata guarantees within-file ordering, so if the ordering matches
+        // we can return Exact. FileScanConfig will verify that files within each group
+        // are non-overlapping before declaring the entire scan as Exact.
+        if eq_properties.ordering_satisfy(order.iter().cloned())? {
+            let inner = Arc::new(self.clone()) as Arc<dyn FileSource>;
+            return Ok(if allow_exact {
+                SortOrderPushdownResult::Exact { inner }
+            } else {
+                SortOrderPushdownResult::Inexact { inner }
+            });
+        }
+
+        // If the source's declared ordering is a non-empty *proper* prefix
+        // of the request (e.g. source `[a DESC, b ASC]`, request
+        // `[a DESC, b ASC, c DESC]`), decline pushdown so the outer
+        // `SortExec`'s `sort_prefix` optimisation — prefix-aware early
+        // termination in `TopK` — can still fire. Firing the Inexact
+        // pipeline below would invalidate the source's `output_ordering`
+        // (the runtime row-group reorder is approximate, so we can't
+        // honour the declared ordering anymore), which is exactly what
+        // `EnforceSorting` needs to derive `sort_prefix`. On data that
+        // is already in prefix order the stats-based reorder is mostly
+        // a no-op anyway, so the trade-off is plainly bad.
+        for prefix_len in 1..order.len() {
+            if eq_properties.ordering_satisfy(order[..prefix_len].iter().cloned())? {
+                return Ok(SortOrderPushdownResult::Unsupported);
+            }
+        }
+
+        // Inexact pushdown. Two independent signals; either is enough
+        // to produce an approximate ordering, and they compose when
+        // both apply:
+        //
+        // 1. `column_in_file_schema`: the request's leading sort key is
+        //    a plain `Column` present in the file schema. The opener
+        //    can sort row groups by that column's `min` via parquet
+        //    statistics. Drives `sort_order_for_reorder`'s actual use.
+        //
+        // 2. `reversed_satisfies`: the source's declared ordering,
+        //    when reversed, satisfies the request. This is strictly
+        //    more powerful than the column-in-schema check because it
+        //    runs the request through `EquivalenceProperties`'s full
+        //    reasoning machinery:
+        //
+        //    - Function monotonicity: e.g. file declares
+        //      `[extract_year_month(ws) DESC, ws DESC]`, request is
+        //      `[ws ASC]`; the reversed ordering still satisfies the
+        //      request via `extract_year_month`'s monotonicity even
+        //      though parquet has no stats keyed by the function
+        //      expression itself.
+        //    - Constant columns from filters: equivalence classes can
+        //      mark columns as constant under a predicate, allowing
+        //      requested orderings on those columns to be trivially
+        //      satisfied.
+        //    - Other equivalence relationships (e.g. `a = b` transfers
+        //      ordering between `a` and `b`).
+        //
+        //    `reorder_by_statistics` can't substitute for any of the
+        //    above because it can only look up min/max for a plain
+        //    physical column.
+        //
+        // `sort_order_for_reorder` is set in both cases so EXPLAIN
+        // shows what the source was asked to approximate; the opener
+        // skips stats-based reorder when the leading expression isn't
+        // a plain `Column`.
+        //
+        // The reversal flips each `PhysicalSortExpr` (both descending
+        // and nulls_first) and rebuilds an `EquivalenceProperties` so
+        // the request can be tested against the reversed orderings
+        // via the same `ordering_satisfy` API.
+        let reversed_eq_properties = {
+            let mut new = eq_properties.clone();
+            new.clear_orderings();
+            let reversed_orderings = eq_properties
+                .oeq_class()
+                .iter()
+                .map(|ordering| {
+                    ordering
+                        .iter()
+                        .map(|expr| expr.reverse())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            new.add_orderings(reversed_orderings);
+            new
+        };
+        let reversed_satisfies =
+            reversed_eq_properties.ordering_satisfy(order.iter().cloned())?;
+        let sort_order = LexOrdering::new(order.iter().cloned());
+        let column_in_file_schema = sort_order.as_ref().is_some_and(|s| {
+            s.first().expr.downcast_ref::<Column>().is_some_and(|col| {
+                self.table_schema
+                    .file_schema()
+                    .field_with_name(col.name())
+                    .is_ok()
+            })
+        });
+
+        // Exact reverse: when the reversed declared ordering satisfies the
+        // request and `enable_exact_reverse_scan` is set, read every file
+        // exactly back to front, row groups and the rows inside them, so
+        // the scan itself produces the requested order. Row groups keep
+        // their on-disk order before the flip: reordering them by
+        // statistics is not order-preserving when two row groups share a
+        // `min`. `FileScanConfig` reverses the files of each group and
+        // re-validates the ordering, falling back to `Inexact` if it does
+        // not hold.
+        if allow_exact
+            && reversed_satisfies
+            && self.table_parquet_options.global.enable_exact_reverse_scan
+        {
+            // Toggled, not set: pushing a reverse onto a scan that already
+            // reads back to front turns it forward again.
+            let mut new_source = self.clone();
+            new_source.sort_order_for_reorder = None;
+            new_source.reverse_row_groups = !self.reverse_rows;
+            new_source.reverse_rows = !self.reverse_rows;
+            return Ok(SortOrderPushdownResult::Exact {
+                inner: Arc::new(new_source) as Arc<dyn FileSource>,
+            });
+        }
+
+        if !column_in_file_schema && !reversed_satisfies {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        // `reverse_row_groups` has different starting points in the
+        // two cases:
+        // - With stats reorder (column-in-schema): the reorder produces
+        //   ASC-by-min, so reverse iff the request is DESC.
+        // - Without stats reorder (reversed-eq fallback): we flip the
+        //   file's natural order, so always reverse.
+        let is_descending = sort_order
+            .as_ref()
+            .is_some_and(|s| s.first().options.descending);
+        let mut new_source = self.clone();
+        new_source.sort_order_for_reorder = sort_order;
+        new_source.reverse_row_groups = if column_in_file_schema {
+            is_descending
+        } else {
+            true
+        };
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: Arc::new(new_source) as Arc<dyn FileSource>,
+        })
+    }
 }
 
 /// Allows easy conversion from ParquetSource to Arc&lt;dyn FileSource&gt;
@@ -969,152 +1127,15 @@ impl FileSource for ParquetSource {
         order: &[PhysicalSortExpr],
         eq_properties: &EquivalenceProperties,
     ) -> datafusion_common::Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
-        if order.is_empty() {
-            return Ok(SortOrderPushdownResult::Unsupported);
-        }
+        self.pushdown_sort(order, eq_properties, true)
+    }
 
-        // Check if the natural (non-reversed) ordering already satisfies the request.
-        // Parquet metadata guarantees within-file ordering, so if the ordering matches
-        // we can return Exact. FileScanConfig will verify that files within each group
-        // are non-overlapping before declaring the entire scan as Exact.
-        if eq_properties.ordering_satisfy(order.iter().cloned())? {
-            return Ok(SortOrderPushdownResult::Exact {
-                inner: Arc::new(self.clone()) as Arc<dyn FileSource>,
-            });
-        }
-
-        // If the source's declared ordering is a non-empty *proper* prefix
-        // of the request (e.g. source `[a DESC, b ASC]`, request
-        // `[a DESC, b ASC, c DESC]`), decline pushdown so the outer
-        // `SortExec`'s `sort_prefix` optimisation — prefix-aware early
-        // termination in `TopK` — can still fire. Firing the Inexact
-        // pipeline below would invalidate the source's `output_ordering`
-        // (the runtime row-group reorder is approximate, so we can't
-        // honour the declared ordering anymore), which is exactly what
-        // `EnforceSorting` needs to derive `sort_prefix`. On data that
-        // is already in prefix order the stats-based reorder is mostly
-        // a no-op anyway, so the trade-off is plainly bad.
-        for prefix_len in 1..order.len() {
-            if eq_properties.ordering_satisfy(order[..prefix_len].iter().cloned())? {
-                return Ok(SortOrderPushdownResult::Unsupported);
-            }
-        }
-
-        // Inexact pushdown. Two independent signals; either is enough
-        // to produce an approximate ordering, and they compose when
-        // both apply:
-        //
-        // 1. `column_in_file_schema`: the request's leading sort key is
-        //    a plain `Column` present in the file schema. The opener
-        //    can sort row groups by that column's `min` via parquet
-        //    statistics. Drives `sort_order_for_reorder`'s actual use.
-        //
-        // 2. `reversed_satisfies`: the source's declared ordering,
-        //    when reversed, satisfies the request. This is strictly
-        //    more powerful than the column-in-schema check because it
-        //    runs the request through `EquivalenceProperties`'s full
-        //    reasoning machinery:
-        //
-        //    - Function monotonicity: e.g. file declares
-        //      `[extract_year_month(ws) DESC, ws DESC]`, request is
-        //      `[ws ASC]`; the reversed ordering still satisfies the
-        //      request via `extract_year_month`'s monotonicity even
-        //      though parquet has no stats keyed by the function
-        //      expression itself.
-        //    - Constant columns from filters: equivalence classes can
-        //      mark columns as constant under a predicate, allowing
-        //      requested orderings on those columns to be trivially
-        //      satisfied.
-        //    - Other equivalence relationships (e.g. `a = b` transfers
-        //      ordering between `a` and `b`).
-        //
-        //    `reorder_by_statistics` can't substitute for any of the
-        //    above because it can only look up min/max for a plain
-        //    physical column.
-        //
-        // `sort_order_for_reorder` is set in both cases so EXPLAIN
-        // shows what the source was asked to approximate; the opener
-        // skips stats-based reorder when the leading expression isn't
-        // a plain `Column`.
-        //
-        // The reversal flips each `PhysicalSortExpr` (both descending
-        // and nulls_first) and rebuilds an `EquivalenceProperties` so
-        // the request can be tested against the reversed orderings
-        // via the same `ordering_satisfy` API.
-        let reversed_eq_properties = {
-            let mut new = eq_properties.clone();
-            new.clear_orderings();
-            let reversed_orderings = eq_properties
-                .oeq_class()
-                .iter()
-                .map(|ordering| {
-                    ordering
-                        .iter()
-                        .map(|expr| expr.reverse())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            new.add_orderings(reversed_orderings);
-            new
-        };
-        let reversed_satisfies =
-            reversed_eq_properties.ordering_satisfy(order.iter().cloned())?;
-        let sort_order = LexOrdering::new(order.iter().cloned());
-        let column_in_file_schema = sort_order.as_ref().is_some_and(|s| {
-            s.first().expr.downcast_ref::<Column>().is_some_and(|col| {
-                self.table_schema
-                    .file_schema()
-                    .field_with_name(col.name())
-                    .is_ok()
-            })
-        });
-
-        // Exact reverse: when the reversed declared ordering satisfies the
-        // request and `enable_exact_reverse_scan` is set, read every file
-        // exactly back to front, row groups and the rows inside them, so
-        // the scan itself produces the requested order. Row groups keep
-        // their on-disk order before the flip: reordering them by
-        // statistics is not order-preserving when two row groups share a
-        // `min`. `FileScanConfig` reverses the files of each group and
-        // re-validates the ordering, falling back to `Inexact` if it does
-        // not hold.
-        if reversed_satisfies
-            && self.table_parquet_options.global.enable_exact_reverse_scan
-        {
-            // Toggled, not set: pushing a reverse onto a scan that already
-            // reads back to front turns it forward again.
-            let mut new_source = self.clone();
-            new_source.sort_order_for_reorder = None;
-            new_source.reverse_row_groups = !self.reverse_rows;
-            new_source.reverse_rows = !self.reverse_rows;
-            return Ok(SortOrderPushdownResult::Exact {
-                inner: Arc::new(new_source) as Arc<dyn FileSource>,
-            });
-        }
-
-        if !column_in_file_schema && !reversed_satisfies {
-            return Ok(SortOrderPushdownResult::Unsupported);
-        }
-
-        // `reverse_row_groups` has different starting points in the
-        // two cases:
-        // - With stats reorder (column-in-schema): the reorder produces
-        //   ASC-by-min, so reverse iff the request is DESC.
-        // - Without stats reorder (reversed-eq fallback): we flip the
-        //   file's natural order, so always reverse.
-        let is_descending = sort_order
-            .as_ref()
-            .is_some_and(|s| s.first().options.descending);
-        let mut new_source = self.clone();
-        new_source.sort_order_for_reorder = sort_order;
-        new_source.reverse_row_groups = if column_in_file_schema {
-            is_descending
-        } else {
-            true
-        };
-        Ok(SortOrderPushdownResult::Inexact {
-            inner: Arc::new(new_source) as Arc<dyn FileSource>,
-        })
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+        eq_properties: &EquivalenceProperties,
+    ) -> datafusion_common::Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
+        self.pushdown_sort(order, eq_properties, false)
     }
 
     fn apply_expressions(
@@ -1890,6 +1911,32 @@ mod tests {
         assert!(inner_parquet.reverse_row_groups());
         assert!(inner_parquet.reverse_rows());
         assert!(inner_parquet.sort_order_for_reorder.is_none());
+    }
+
+    #[test]
+    fn try_pushdown_sort_inexact_skips_exact_reverse_when_enabled() {
+        let (schema, eq, order) = exact_reverse_case();
+        let mut options = TableParquetOptions::default();
+        options.global.enable_exact_reverse_scan = true;
+        let source = ParquetSource::new(schema).with_table_parquet_options(options);
+
+        let result = source.try_pushdown_sort_inexact(&order, &eq).unwrap();
+
+        let SortOrderPushdownResult::Inexact { inner } = result else {
+            panic!("expected Inexact, got a different variant");
+        };
+        let inner_parquet = inner
+            .downcast_ref::<ParquetSource>()
+            .expect("inner is ParquetSource");
+        assert!(inner_parquet.reverse_row_groups());
+        assert!(!inner_parquet.reverse_rows());
+        assert!(inner_parquet.sort_order_for_reorder.is_some());
+        assert!(
+            inner_parquet
+                .table_parquet_options
+                .global
+                .enable_exact_reverse_scan
+        );
     }
 
     /// Pushing a reverse onto a scan that already reads back to front turns

@@ -388,6 +388,17 @@ impl ExecutionPlan for CooperativeExec {
         }
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.input()
+            .try_pushdown_sort_inexact(order)?
+            .try_map(|inner| {
+                replace_children_if_necessary(Arc::new(self.clone()), vec![inner])
+            })
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,

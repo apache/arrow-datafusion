@@ -1056,6 +1056,27 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         Ok(SortOrderPushdownResult::Unsupported)
     }
 
+    /// Push down an approximate sort order hint without requesting exact row-level ordering.
+    ///
+    /// Callers that keep their own operator above the input (such as ungrouped
+    /// `MIN`/`MAX` aggregation) only benefit from coarse file or row-group
+    /// reordering, not from buffering rows to emit an [`Exact`] stream.
+    ///
+    /// Transparent nodes should forward this to [`Self::try_pushdown_sort_inexact`]
+    /// on their children; data sources may skip work that only pays off when
+    /// replacing a sort. The default delegates to [`Self::try_pushdown_sort`]
+    /// and downgrades [`Exact`] to [`Inexact`].
+    ///
+    /// [`Exact`]: SortOrderPushdownResult::Exact
+    /// [`Inexact`]: SortOrderPushdownResult::Inexact
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.try_pushdown_sort(order)
+            .map(SortOrderPushdownResult::into_inexact)
+    }
+
     /// Returns a variant of this `ExecutionPlan` that is aware of order-sensitivity.
     ///
     /// No longer called by DataFusion: a data source that advertises an output
