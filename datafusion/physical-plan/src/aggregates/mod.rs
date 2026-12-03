@@ -10515,15 +10515,44 @@ mod tests {
     /// consumer retains or drops batches, nor on how many slices an emit is
     /// cut into.
     ///
-    /// Sorted partial aggregation emits one materialization per completed key
-    /// range, giving many independently allocated emits. `batch_size` 8192
-    /// leaves them whole; `batch_size` 100 slices each 512-row emit into 6.
+    /// Sorted input makes every mode take its clustered stream, which emits
+    /// one materialization per completed key range, giving many independently
+    /// allocated emits. `batch_size` 8192 leaves them whole; `batch_size` 100
+    /// slices each 512-row emit into 6. The unclustered streams are covered by
+    /// [`hash_stream_output_bytes_metric_is_exact`].
+    #[rstest::rstest]
+    #[case::clustered_partial(AggregateMode::Partial)]
+    #[case::clustered_final(AggregateMode::Final)]
+    #[case::clustered_single(AggregateMode::Single)]
     #[tokio::test]
-    async fn output_bytes_metric_is_exact_for_sliced_and_dropped_batches() -> Result<()> {
+    async fn output_bytes_metric_is_exact_for_sliced_and_dropped_batches(
+        #[case] mode: AggregateMode,
+    ) -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Int32, false),
             Field::new("value", DataType::Int64, false),
         ]));
+
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("COUNT(value)")
+                .build()?,
+        )];
+        // The stages that consume partial state take `count`'s state, a
+        // non-null `Int64` like the raw input column.
+        let input_schema = if mode.input_mode() == AggregateInputMode::Partial {
+            Arc::new(create_schema(
+                &schema,
+                &group_by,
+                &aggr_expr,
+                AggregateMode::Partial,
+            )?)
+        } else {
+            Arc::clone(&schema)
+        };
 
         // 200 input batches, each with 512 distinct, strictly increasing keys.
         let keys_per_batch = 512;
@@ -10531,7 +10560,7 @@ mod tests {
             .map(|i| {
                 let start = i * keys_per_batch;
                 RecordBatch::try_new(
-                    Arc::clone(&schema),
+                    Arc::clone(&input_schema),
                     vec![
                         Arc::new(Int32Array::from(
                             (start..start + keys_per_batch).collect::<Vec<_>>(),
@@ -10546,22 +10575,15 @@ mod tests {
             Column::new("key", 0),
         ))])
         .unwrap();
-        let input = TestMemoryExec::try_new(&[input_batches], Arc::clone(&schema), None)?
-            .try_with_sort_information(vec![ordering])?;
+        let input =
+            TestMemoryExec::try_new(&[input_batches], Arc::clone(&input_schema), None)?
+                .try_with_sort_information(vec![ordering])?;
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
 
-        let group_by =
-            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]);
-        let aggr_expr = vec![Arc::new(
-            AggregateExprBuilder::new(count_udaf(), vec![col("value", &schema)?])
-                .schema(Arc::clone(&schema))
-                .alias("COUNT(value)")
-                .build()?,
-        )];
         let new_aggregate = || -> Result<Arc<AggregateExec>> {
             Ok(Arc::new(AggregateExec::try_new(
-                AggregateMode::Partial,
+                mode,
                 group_by.clone(),
                 aggr_expr.clone(),
                 vec![None],
@@ -10575,18 +10597,31 @@ mod tests {
         );
 
         for (batch_size, expect_sliced) in [(8192, false), (100, true)] {
-            let output_batches = assert_exact_output_metrics(
-                &new_aggregate,
-                |stream| {
-                    assert!(matches!(stream, StreamType::ClusteredPartialAggregate(_)))
-                },
-                &new_hash_ctx(batch_size),
-                batch_size,
-                200 * keys_per_batch as usize,
-                expect_sliced,
-                &format!("batch_size={batch_size}"),
-            )
-            .await?;
+            let output_batches =
+                assert_exact_output_metrics(
+                    &new_aggregate,
+                    |stream| match (mode, stream) {
+                        (
+                            AggregateMode::Partial,
+                            StreamType::ClusteredPartialAggregate(_),
+                        )
+                        | (
+                            AggregateMode::Final,
+                            StreamType::ClusteredFinalAggregate(_),
+                        )
+                        | (
+                            AggregateMode::Single,
+                            StreamType::ClusteredSingleAggregate(_),
+                        ) => {}
+                        _ => panic!("unexpected stream for {mode:?}"),
+                    },
+                    &new_hash_ctx(batch_size),
+                    batch_size,
+                    200 * keys_per_batch as usize,
+                    expect_sliced,
+                    &format!("{mode:?}, batch_size={batch_size}"),
+                )
+                .await?;
             assert!(output_batches > 1, "test needs many separate emits");
         }
         Ok(())
