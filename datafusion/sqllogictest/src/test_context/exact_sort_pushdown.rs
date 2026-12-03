@@ -23,6 +23,10 @@ use datafusion::prelude::SessionContext;
 
 pub(super) fn register_exact_sort_source(ctx: &SessionContext) -> Result<()> {
     ctx.register_table("exact_sort_source", Arc::new(exact_sort_source(4)?))?;
+    ctx.register_table(
+        "exact_sort_fetch_source",
+        Arc::new(exact_sort_source(4)?.with_fetch_support()),
+    )?;
     Ok(())
 }
 
@@ -36,7 +40,10 @@ fn exact_sort_source(partition_count: i32) -> Result<ExactSortSource> {
         })
         .collect::<Result<Vec<_>>>()?;
     let input = TestMemoryExec::try_new(&partitions, partitions[0][0].schema(), None)?;
-    Ok(ExactSortSource(input))
+    Ok(ExactSortSource {
+        input,
+        supports_fetch: false,
+    })
 }
 
 fn ordering() -> LexOrdering {
@@ -47,15 +54,28 @@ fn ordering() -> LexOrdering {
     .into()
 }
 
-/// Accepts exact sort pushdown without supporting fetch pushdown. Its rows are
-/// already sorted within each partition; the hook makes that ordering explicit.
+/// Accepts exact sort pushdown, and a fetch only when `supports_fetch` is set.
+/// Its rows are already sorted within each partition; the hook makes that
+/// ordering explicit.
 #[derive(Debug, Clone)]
-struct ExactSortSource(TestMemoryExec);
+struct ExactSortSource {
+    input: TestMemoryExec,
+    supports_fetch: bool,
+}
+
+impl ExactSortSource {
+    fn with_fetch_support(self) -> Self {
+        Self {
+            supports_fetch: true,
+            ..self
+        }
+    }
+}
 
 #[async_trait]
 impl TableProvider for ExactSortSource {
     fn schema(&self) -> SchemaRef {
-        self.0.schema()
+        self.input.schema()
     }
 
     fn table_type(&self) -> TableType {
@@ -76,7 +96,11 @@ impl TableProvider for ExactSortSource {
 
 impl DisplayAs for ExactSortSource {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "ExactSortSource")
+        write!(f, "ExactSortSource")?;
+        if let Some(fetch) = self.fetch() {
+            write!(f, ": fetch={fetch}")?;
+        }
+        Ok(())
     }
 }
 
@@ -86,7 +110,7 @@ impl ExecutionPlan for ExactSortSource {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.0.properties()
+        self.input.properties()
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -113,7 +137,20 @@ impl ExecutionPlan for ExactSortSource {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.0.execute(partition, context)
+        self.input.execute(partition, context)
+    }
+
+    fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        self.supports_fetch.then(|| {
+            Arc::new(Self {
+                input: self.input.clone().with_limit(fetch),
+                supports_fetch: true,
+            }) as _
+        })
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.input.fetch()
     }
 
     fn try_pushdown_sort(
@@ -124,9 +161,13 @@ impl ExecutionPlan for ExactSortSource {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
         Ok(SortOrderPushdownResult::Exact {
-            inner: Arc::new(Self(
-                self.0.clone().try_with_sort_information(vec![ordering()])?,
-            )),
+            inner: Arc::new(Self {
+                input: self
+                    .input
+                    .clone()
+                    .try_with_sort_information(vec![ordering()])?,
+                supports_fetch: self.supports_fetch,
+            }),
         })
     }
 }

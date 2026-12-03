@@ -493,6 +493,43 @@ SET datafusion.explain.show_statistics = false;
 statement ok
 DROP TABLE nullable_key;
 
+# Parquet has bounds for size but no distinct count. The LIKE conjunct
+# uses the default selectivity without discarding the size estimate.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.explain.show_statistics = true;
+
+statement ok
+COPY (
+    SELECT CAST(value % 50 + 1 AS INT) AS size,
+           CASE WHEN value % 250 >= 200 THEN 'POLISHED BRASS' ELSE 'STEEL' END AS kind
+    FROM range(1000)
+)
+TO 'test_files/scratch/parquet_statistics/part.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE part STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/part.parquet';
+
+query TT
+EXPLAIN SELECT size FROM part WHERE size = 15;
+----
+physical_plan
+01)FilterExec: size@0 = 15, statistics=[Rows=Inexact(20), Bytes=Inexact(80), [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(80))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size], file_type=parquet, predicate=size@0 = 15, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Inexact(4000), [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000))]]
+
+query TT
+EXPLAIN SELECT size FROM part WHERE size = 15 AND kind LIKE '%BRASS%';
+----
+physical_plan
+01)FilterExec: size@0 = 15 AND kind@1 LIKE %BRASS%, projection=[size@0], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(16))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size, kind], file_type=parquet, predicate=size@0 = 15 AND kind@1 LIKE %BRASS%, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Absent, [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000)),(Col[1]: Min=Inexact(Utf8View("POLISHED BRASS")) Max=Inexact(Utf8View("STEEL")) Null=Inexact(0) ScanBytes=Inexact(80))]]
+
+statement ok
+DROP TABLE part;
+
 statement ok
 SET datafusion.execution.target_partitions = 4;
 

@@ -65,6 +65,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_execution::{RecordBatchStream, TaskContext};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
+use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 
 use futures::{Stream, StreamExt, ready};
 use log::trace;
@@ -356,6 +357,11 @@ impl ExecutionPlan for PartialSortExec {
         } else {
             vec![Distribution::SinglePartition]
         })
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        let prefix = self.expr[..self.common_prefix_length].to_vec();
+        vec![LexOrdering::new(prefix).map(OrderingRequirements::from)]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -1186,6 +1192,21 @@ mod tests {
             None,
         )
         .unwrap() as Arc<dyn ExecutionPlan>
+    }
+
+    #[test]
+    fn requires_common_prefix_ordering() {
+        let expr = [("a", 0), ("b", 1)].map(|(name, i)| {
+            PhysicalSortExpr::new_default(Arc::new(crate::expressions::Column::new(
+                name, i,
+            )) as _)
+        });
+        let first = LexOrdering::from([expr[0].clone()]);
+        let plan = PartialSortExec::new(expr.into(), prepare_partitioned_input(), 1);
+        assert_eq!(
+            plan.required_input_ordering(),
+            vec![Some(OrderingRequirements::from(first))]
+        );
     }
 
     #[tokio::test]
