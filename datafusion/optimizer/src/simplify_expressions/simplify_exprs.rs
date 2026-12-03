@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, Result};
 use datafusion_expr::Expr;
 use datafusion_expr::logical_plan::{Aggregate, LogicalPlan, Projection};
@@ -60,10 +60,21 @@ impl SimplifyExpressions {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        let mut has_simplifiable_expr = false;
+        plan.apply_expressions(|expr| {
+            if !matches!(expr, Expr::Column(_) | Expr::Literal(_, _)) {
+                has_simplifiable_expr = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })?;
+        if !has_simplifiable_expr {
+            return Ok(Transformed::no(plan));
+        }
+
         let schema = if let Some(merge_schema) = merge_into_schema(&plan)? {
             DFSchemaRef::new(merge_schema)
-        } else if !plan.inputs().is_empty() {
-            DFSchemaRef::new(merge_schema(&plan.inputs()))
         } else if let LogicalPlan::TableScan(scan) = &plan {
             // When predicates are pushed into a table scan, there is no input
             // schema to resolve predicates against, so it must be handled specially
@@ -80,7 +91,11 @@ impl SimplifyExpressions {
                 &scan.source.schema(),
             )?)
         } else {
-            Arc::new(DFSchema::empty())
+            match plan.inputs().as_slice() {
+                [] => Arc::new(DFSchema::empty()),
+                [input] => Arc::clone(input.schema()),
+                inputs => DFSchemaRef::new(merge_schema(inputs)),
+            }
         };
 
         let info = SimplifyContext::builder()
@@ -110,6 +125,9 @@ impl SimplifyExpressions {
         // Preserve expression names to avoid changing the schema of the plan.
         let name_preserver = NamePreserver::new(&plan);
         let mut rewrite_expr = |expr: Expr| {
+            if matches!(expr, Expr::Column(_) | Expr::Literal(_, _)) {
+                return Ok(Transformed::no(expr));
+            }
             let name = name_preserver.save(&expr);
             let expr = simplifier.simplify_with_cycle_count_transformed(expr)?.0;
             Ok(Transformed::new_transformed(

@@ -188,6 +188,12 @@ impl ExprSimplifier {
         &self,
         mut expr: Expr,
     ) -> Result<(Transformed<Expr>, u32)> {
+        if self.guarantees.is_empty()
+            && matches!(expr, Expr::Column(_) | Expr::Literal(_, _))
+        {
+            return Ok((Transformed::no(expr), 1));
+        }
+
         let mut simplifier = Simplifier::new(&self.info);
         let config_options = Some(Arc::clone(self.info.config_options()));
         let mut const_evaluator = ConstEvaluator::try_new(config_options)?;
@@ -212,7 +218,11 @@ impl ExprSimplifier {
                 .rewrite(&mut const_evaluator)?
                 .transform_data(|expr| expr.rewrite(&mut simplifier))?
                 .transform_data(|expr| {
-                    rewrite_with_guarantees_map(expr, &guarantees_map)
+                    if guarantees_map.is_empty() {
+                        Ok(Transformed::no(expr))
+                    } else {
+                        rewrite_with_guarantees_map(expr, &guarantees_map)
+                    }
                 })?;
             expr = data;
             num_cycles += 1;
