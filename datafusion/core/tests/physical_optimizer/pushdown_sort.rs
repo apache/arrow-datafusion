@@ -1555,3 +1555,144 @@ async fn test_sort_pushdown_exact_partitioned_fetch_through_projection_returns_t
     assert_batches_eq!(expected, &batches);
     Ok(())
 }
+
+// ============================================================================
+// EXACT WITH MORE PARTITIONS
+// ============================================================================
+
+/// A scan with one partition that answers `Exact` for any ordering by splitting into
+/// `partitions` partitions, each in the requested order.
+fn splitting_scan(exact: bool, partitions: usize) -> Arc<dyn ExecutionPlan> {
+    Arc::new(
+        TestScan::new(schema(), vec![])
+            .with_exact_pushdown(exact)
+            .with_pushdown_partition_count(partitions),
+    )
+}
+
+#[test]
+fn test_sort_pushdown_exact_more_partitions_becomes_merge() {
+    // The sort needed one partition; the source now has three sorted ones, so the
+    // sort becomes a merge with the fetch applied per partition and to the merge.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let plan = sort_exec_with_fetch(ordering, Some(10), splitting_scan(true, 3));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[false]
+        -   TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC], fetch=10
+          -   BufferExec: capacity=357913941
+          -     LocalLimitExec: fetch=10
+          -       TestScan: requested_ordering=[a@0 ASC]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_more_partitions_without_fetch() {
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let plan = sort_exec(ordering, splitting_scan(true, 3));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+        -   TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC]
+          -   BufferExec: capacity=357913941
+          -     TestScan: requested_ordering=[a@0 ASC]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_more_partitions_under_merge() {
+    // A per-partition sort under a merge: the merge already combines every
+    // partition, so the extra partitions need nothing new.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        splitting_scan(true, 3),
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 ASC], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+        -     TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC], fetch=10
+          -   BufferExec: capacity=1073741824
+          -     LocalLimitExec: fetch=10
+          -       TestScan: requested_ordering=[a@0 ASC]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_more_partitions_keeps_partition_local_sort() {
+    // A per-partition sort without a merge above: its parent relies on the
+    // partitioning, so the plan is left alone.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let plan = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering,
+        None,
+        splitting_scan(true, 3),
+    );
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+        -   TestScan
+      output:
+        Ok:
+          - SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+          -   TestScan
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_inexact_more_partitions_unchanged() {
+    // `Inexact` must keep the partitioning; an answer that does not is ignored.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let plan = sort_exec_with_fetch(ordering, Some(10), splitting_scan(false, 3));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[false]
+        -   TestScan
+      output:
+        Ok:
+          - SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[false]
+          -   TestScan
+    "
+    );
+}

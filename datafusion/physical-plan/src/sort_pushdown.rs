@@ -18,7 +18,9 @@ pub enum SortOrderPushdownResult<T> {
     /// The source can guarantee exact ordering (data is perfectly sorted).
     ///
     /// When this is returned, the optimizer can safely remove the Sort operator
-    /// entirely since the data source guarantees the requested ordering.
+    /// entirely since the data source guarantees the requested ordering. `inner` may
+    /// have more partitions than the node it replaces, each in the requested order; a
+    /// sort that needed a single partition then becomes a merge of them.
     Exact {
         /// The optimized node that provides exact ordering
         inner: T,
@@ -28,7 +30,8 @@ pub enum SortOrderPushdownResult<T> {
     /// This indicates the data source has been optimized (e.g., reordered files/row groups
     /// based on statistics, enabled reverse scanning) but the data may not be perfectly
     /// sorted. The optimizer should keep the Sort operator but benefits from the
-    /// optimization (e.g., faster TopK queries due to early termination).
+    /// optimization (e.g., faster TopK queries due to early termination). `inner`
+    /// keeps the partitioning of the node it replaces.
     Inexact {
         /// The optimized node that provides approximate ordering
         inner: T,

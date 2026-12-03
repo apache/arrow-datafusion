@@ -943,6 +943,9 @@ pub struct TestScan {
     supports_fetch: bool,
     /// The fetch (LIMIT) value pushed into this scan via `with_fetch()`.
     fetch: Option<usize>,
+    /// If set, the scan returned by `try_pushdown_sort` has this many partitions, as a
+    /// source that splits a group to serve the ordering would.
+    pushdown_partition_count: Option<usize>,
 }
 
 impl TestScan {
@@ -979,6 +982,7 @@ impl TestScan {
             exact_pushdown: false,
             supports_fetch: false,
             fetch: None,
+            pushdown_partition_count: None,
         }
     }
 
@@ -996,6 +1000,12 @@ impl TestScan {
     /// Set whether `with_fetch()` returns `Some` (true) or `None` (false).
     pub fn with_supports_fetch(mut self, supports: bool) -> Self {
         self.supports_fetch = supports;
+        self
+    }
+
+    /// Set the number of partitions the scan has after `try_pushdown_sort`.
+    pub fn with_pushdown_partition_count(mut self, partition_count: usize) -> Self {
+        self.pushdown_partition_count = Some(partition_count);
         self
     }
 
@@ -1128,6 +1138,9 @@ impl ExecutionPlan for TestScan {
 
         let mut new_scan = self.clone();
         new_scan.requested_ordering = requested_ordering;
+        if let Some(partition_count) = self.pushdown_partition_count {
+            new_scan = new_scan.with_partition_count(partition_count);
+        }
 
         if self.exact_pushdown {
             // Update plan properties to reflect the guaranteed ordering
@@ -1138,7 +1151,7 @@ impl ExecutionPlan for TestScan {
             );
             new_scan.plan_properties = Arc::new(PlanProperties::new(
                 eq_properties,
-                self.plan_properties.output_partitioning().clone(),
+                new_scan.plan_properties.output_partitioning().clone(),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             ));

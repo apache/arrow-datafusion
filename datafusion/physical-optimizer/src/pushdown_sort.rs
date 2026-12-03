@@ -190,7 +190,40 @@ fn pushdown_sorts(
 
         // Try to push the sort requirement down through the plan tree
         // Each node type defines its own pushdown behavior via try_pushdown_sort()
+        let input_partitions = sort_input.output_partitioning().partition_count();
         match sort_input.try_pushdown_sort(required_ordering)? {
+            SortOrderPushdownResult::Exact { inner }
+                if inner.output_partitioning().partition_count() != input_partitions =>
+            {
+                // The source split into more partitions, each in the requested order.
+                // A sort that needed a single partition becomes a merge of them, with
+                // the fetch applied to every partition and to the merge. A sort that
+                // kept its partitions has a parent that relies on them, so leave it.
+                if sort_exec.preserve_partitioning() {
+                    return Ok(Transformed::no(plan));
+                }
+                let inner = match sort_exec.fetch() {
+                    Some(fetch) => push_down_limits(
+                        Arc::new(LocalLimitExec::new(inner, fetch)),
+                        stats_ctx,
+                    )?,
+                    None => inner,
+                };
+                // As in the merge pattern above, a buffer takes over the sort's
+                // buffering so the merge does not stall on I/O. The source chose the
+                // partition count, which can be large, and a partition whose rows sort
+                // after another's keeps reading until its buffer is full, so the
+                // partitions share `buffer_capacity` instead of each taking all of it.
+                // A partition still buffers at least one batch.
+                let partitions = inner.output_partitioning().partition_count();
+                let per_partition = (buffer_capacity / partitions).max(1);
+                let buffered: Arc<dyn ExecutionPlan> =
+                    Arc::new(BufferExec::new(inner, per_partition));
+                let merge =
+                    SortPreservingMergeExec::new(required_ordering.clone(), buffered)
+                        .with_fetch(sort_exec.fetch());
+                Ok(Transformed::yes(Arc::new(merge)))
+            }
             SortOrderPushdownResult::Exact { inner } => {
                 // Data source guarantees perfect ordering - remove the Sort operator.
                 //
@@ -209,6 +242,12 @@ fn pushdown_sorts(
                 } else {
                     Ok(Transformed::yes(inner))
                 }
+            }
+            SortOrderPushdownResult::Inexact { inner }
+                if inner.output_partitioning().partition_count() != input_partitions =>
+            {
+                // `Inexact` must keep the partitioning; the sort above relies on it.
+                Ok(Transformed::no(plan))
             }
             SortOrderPushdownResult::Inexact { inner } => {
                 // Data source is optimized for the ordering but not perfectly sorted
