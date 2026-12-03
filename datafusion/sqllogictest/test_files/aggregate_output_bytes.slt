@@ -24,13 +24,12 @@
 # buffers (Arrow `.slice()` is zero-copy), so each buffer must only be
 # counted once in `output_bytes`, no matter how many slices reference it.
 #
-# Using `RecordBatch::record_output` (as the streams used to) recomputes
-# memory usage from scratch on every slice, with no memory of buffers
-# already counted -- so all N slices of one materialization each count the
-# shared buffers again, inflating `output_bytes` by ~Nx. `RecordBatchMemoryMetrics`
-# fixes this by tracking already-counted buffers across all the slices of one
-# materialization, so a shared buffer is only counted on the first slice
-# that references it.
+# Recording every slice with `RecordBatch::record_output` (as the streams
+# used to) measures each slice on its own, with no memory of buffers already
+# counted -- so all N slices of one materialization each count the shared
+# buffers again, inflating `output_bytes` by ~Nx. Instead, the streams call
+# `BaselineMetrics::record_output_bytes` once on the unsliced materialized
+# batch, and only bump `output_batches` for each slice they hand out.
 #
 # The two `output_bytes` values below (1264.0 B vs 1344.0 B) are close but
 # not bit-for-bit equal -- `batch_size` also affects how `DataSourceExec`
