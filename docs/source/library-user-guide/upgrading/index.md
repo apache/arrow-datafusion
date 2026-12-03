@@ -248,23 +248,75 @@ that no scan reads.
 
 A custom optimizer rule that changes the schema of the body of a
 `MaterializedCte` must also change the `projection` of every scan of that CTE,
-because a scan reads the columns of the body by position. Use
-`MaterializedCteScan::with_body_columns` to remap a scan, and
-`MaterializedCteScan::with_body_schema` to give a scan the new types of the
-columns that it reads.
+because a scan reads the columns of the body by position. Use the methods of
+`MaterializedCte` below, which change the body and the scans together.
 
 The `schema` and `projection` fields of `MaterializedCteScan` are private, so
 that the two always match. Read them with `MaterializedCteScan::schema` and
-`MaterializedCteScan::projection`. Build a scan with `MaterializedCteScan::new`
-and `MaterializedCteScan::with_projection`. To build a physical scan with a
+`MaterializedCteScan::projection`. Narrow a scan with
+`MaterializedCteScan::with_projection`. To build a physical scan with a
 projection, use `MaterializedCteScanExec::with_body_projection`. It returns an
 error if the projection does not have one index for each column of the scan
 schema.
 
-`LogicalPlan::check_invariants` checks that each scan of a `MaterializedCte`
-has the names and types of the columns that it reads from the body. The
-optimizer runs this check after each rule in debug builds, so a custom rule
-that does not remap the scans now fails with an error that names the rule.
+The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
+56.0.0, are private. Replace the 56.0.0 API as follows:
+
+| 56.0.0                                                                            | 57.0.0                                         |
+| --------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Read a field of `MaterializedCte`                                                 | `id()`, `name()`, `body()`, `continuation()`   |
+| Read a field of `MaterializedCteScan`                                             | `id()`, `name()`, `schema()`                   |
+| `MaterializedCteId::next`, `MaterializedCteScan::new`, `MaterializedCte::try_new` | `MaterializedCteBuilder::new`, `scan`, `build` |
+| `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
+
+`MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
+
+Build a node with
+`MaterializedCteBuilder`, which allocates the id that binds the scans to the
+node:
+
+```rust,ignore
+let builder = MaterializedCteBuilder::new("c", body);
+// One scan for each reference to the CTE.
+let continuation = LogicalPlan::from(builder.scan());
+let plan = LogicalPlan::from(builder.build(continuation)?);
+```
+
+Use these methods to change a node:
+
+| API                                   | What it does                                                                         |
+| ------------------------------------- | ------------------------------------------------------------------------------------ |
+| `MaterializedCte::map_continuation`   | Replaces the continuation with the result of a closure.                              |
+| `MaterializedCte::map_body`           | Replaces the body with the result of a closure. The scans do not change.             |
+| `MaterializedCte::coerce_inputs`      | Replaces the body, gives its new types to the scans, then replaces the continuation. |
+| `MaterializedCte::prune_body_columns` | Removes the body columns that no scan reads. The scans read the new positions.       |
+| `MaterializedCte::map_inputs_mut`     | Calls a closure that changes the body, then the continuation, in place.              |
+| `renumber_materialized_ctes`          | Gives each `MaterializedCte` in a plan, and its scans, a new id.                     |
+
+`map_continuation`, `map_body`, `coerce_inputs` and `prune_body_columns` check
+that the scans have the names and types of the columns that they read from the
+body. A new id does not change a schema.
+
+`map_inputs_mut`, `LogicalPlan::with_new_exprs` and `TreeNode::map_children`
+replace the inputs without this check. A bottom-up rule can change the body
+when it visits a child, and repair the scans when it visits the
+`MaterializedCte`. `LogicalPlan::check_invariants` checks the scans of every
+`MaterializedCte`. The optimizer runs it after each rule in debug builds and
+after all rules in release builds, so a rule that leaves the scans broken fails
+with an error.
+
+A rule that changes the body must keep the scans valid:
+
+| Change to the body                             | What the scans need                                                                                                                                            |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Removes columns that no scan reads             | Nothing if the removed columns come after every read column. Otherwise, remove them with `prune_body_columns`, which remaps the positions that the scans read. |
+| Reorders columns or removes a read column      | New positions. Rebuild the scans with `MaterializedCteBuilder`.                                                                                                |
+| Changes the type of a column that a scan reads | New schemas. Use `coerce_inputs`.                                                                                                                              |
+
+The closure of `coerce_inputs` runs on the body and then on the continuation.
+After the scans get new types, the closure must recompute the schemas of the
+continuation from its leaves, because the plans above a scan keep their old
+schemas until it does.
 
 ### Null-aware sort-merge joins add a protobuf field
 
@@ -440,6 +492,156 @@ simplify expressions such as `col IS NULL` on them.
 Row values are unchanged, but schema inspection can differ: code that compares
 the resulting schema against a hand-written one with `nullable: true` for
 every field needs to be updated.
+
+### `CatalogProvider` and `SchemaProvider` lookup methods now return `Result`
+
+The following methods could not report errors, so implementations backed by a
+remote catalog had to return an empty list, `None`, or `false` when a request
+failed. That was indistinguishable from "no schemas", "schema not found", or
+"table not found". They now return `Result`:
+
+| Trait             | Method           | 56.0.0                            | 57.0.0                                    |
+| ----------------- | ---------------- | --------------------------------- | ----------------------------------------- |
+| `CatalogProvider` | `schema_names()` | `Vec<String>`                     | `Result<Vec<String>>`                     |
+| `CatalogProvider` | `schema()`       | `Option<Arc<dyn SchemaProvider>>` | `Result<Option<Arc<dyn SchemaProvider>>>` |
+| `SchemaProvider`  | `table_names()`  | `Vec<String>`                     | `Result<Vec<String>>`                     |
+| `SchemaProvider`  | `table_exist()`  | `bool`                            | `Result<bool>`                            |
+
+Implementations that cannot fail can wrap their existing return value in `Ok`:
+
+```rust
+// 56.0.0
+fn table_exist(&self, name: &str) -> bool {
+    self.tables.contains_key(name)
+}
+
+// 57.0.0
+fn table_exist(&self, name: &str) -> Result<bool> {
+    Ok(self.tables.contains_key(name))
+}
+```
+
+Callers need to handle the error, typically with `?`:
+
+```rust
+// 56.0.0
+if let Some(schema) = catalog.schema("public") {
+    for table in schema.table_names() { /* ... */ }
+}
+
+// 57.0.0
+if let Some(schema) = catalog.schema("public")? {
+    for table in schema.table_names()? { /* ... */ }
+}
+```
+
+The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
+errors across the FFI boundary instead of dropping them.
+
+### `DataSource`, `FileSource` and `DataSink` serialize only their own state
+
+This change affects you if you serialize physical plans with `datafusion-proto`
+and you have your own `DataSource`, `FileSource` or `DataSink`. See
+[issue #27941](https://github.com/apache/datafusion/issues/27941) for the use
+case and the design.
+
+**Migration guide:** replace each whole-plan hook with the hook for its level,
+and return only your own state. DataFusion writes the wrappers
+(`DataSourceExec`, `FileScanConfig`, `DataSinkExec`). A type that DataFusion
+does not define uses the `extension` arm, which carries a name and an opaque
+payload.
+
+| Removed                                                    | Replacement                                                    |
+| ---------------------------------------------------------- | -------------------------------------------------------------- |
+| `DataSource::try_to_proto` → `PhysicalPlanNode`            | `DataSource::try_to_proto_source` → `DataSourceNode`           |
+| `FileSource::try_to_proto(base, ctx)` → `PhysicalPlanNode` | `FileSource::try_to_proto_file_source(ctx)` → `FileSourceNode` |
+| `DataSink::try_to_proto(exec, ctx)` → `PhysicalPlanNode`   | `DataSink::try_to_proto_sink(ctx)` → `DataSinkNode`            |
+
+Before:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto(
+        &self,
+        base: &FileScanConfig,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalPlanNode>> {
+        let my_msg = MyScan {
+            base_conf: Some(base.try_to_proto(ctx)?),
+            predicate: self.encode_predicate(ctx)?,
+        };
+        Ok(Some(PhysicalPlanNode { /* a plan-level extension node */ }))
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto_file_source(
+        &self,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<FileSourceNode>> {
+        Ok(Some(FileSourceNode {
+            file_source_type: Some(FileSourceType::Extension(
+                ExtensionFileSourceNode {
+                    name: "my_source".into(),
+                    payload: self.encode_predicate(ctx)?,
+                },
+            )),
+        }))
+    }
+}
+```
+
+To decode the `extension` arm, implement
+`datafusion_datasource::source::ExtensionDataSourceFromProto` (for a
+`DataSource`) or `datafusion_datasource::file::ExtensionFileSourceFromProto`
+(for a `FileSource`), and register it in the decoding session's
+`ProtoDecoderRegistry`. The decoder receives the payload. A file source decoder
+also receives the scan's `TableSchema`. DataFusion rebuilds `DataSourceExec`
+and `FileScanConfig` around the decoded source.
+
+```rust,ignore
+impl ExtensionFileSourceFromProto for MySource {
+    const NAME: &'static str = "my_crate.MySource";
+
+    fn try_from_proto(
+        payload: &[u8],
+        table_schema: &TableSchema,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn FileSource>> {
+        MySource::decode(payload, table_schema.clone(), ctx)
+    }
+}
+
+let mut config = SessionConfig::new();
+config.update_extension(MySource::register_proto)?;
+```
+
+To decode the `DataSink` `extension` arm, implement
+`datafusion_datasource::sink::ExtensionDataSinkFromProto` and register it in
+the decoding session's `ProtoDecoderRegistry`. DataFusion rebuilds
+`DataSinkExec` around the decoded sink:
+
+```rust,ignore
+let mut config = SessionConfig::new();
+config.update_extension(MySink::register_proto)?;
+```
+
+[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
+decoder work.
+
+### Missing Parquet null counts from older parquet-rs writers mean zero again
+
+DataFusion 56.0.0 started treating an omitted Parquet `null_count` as unknown.
+parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
+counts, so DataFusion now reads a missing count as zero for files whose
+`created_by` names one of those writers. `IS NULL` row-group pruning,
+`COUNT(column)` from metadata, sort elimination and `NULLS FIRST` TopK pruning
+return for these files without rewriting them. Files from other writers keep
+the 56.0.0 behavior.
 
 ## Past Upgrade Guides
 

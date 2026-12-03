@@ -24,6 +24,11 @@ use datafusion_physical_plan::{
     ReplaceChildrenOptions, SendableRecordBatchStream, execute_input_stream,
 };
 
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionDataSinkFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_data_sink;
 use async_trait::async_trait;
 use datafusion_physical_plan::execution_plan::{EvaluationType, SchedulingType};
 use futures::StreamExt;
@@ -60,18 +65,23 @@ pub trait DataSink: Any + DisplayAs + Debug + Send + Sync {
         context: &Arc<TaskContext>,
     ) -> Result<u64>;
 
-    /// Serialize this sink into a full protobuf plan node, if it knows how.
+    /// Serialize this sink into a [`DataSinkNode`], if it knows how.
+    /// [`DataSinkExec`] encodes its input and sort order alongside it.
     ///
-    /// Implementations can use `ctx` to encode the input plan, sink-specific
-    /// expressions, and [`DataSinkExec::encode_sort_order`].
+    /// A sink defined outside DataFusion returns the `extension` arm, which
+    /// carries a name and an opaque payload.
+    /// Implement [`ExtensionDataSinkFromProto`] and register it so that the
+    /// decoding session can rebuild the sink from that payload.
     ///
-    /// Returning `Ok(None)` lets the caller try its extension codec instead.
+    /// The default returns `Ok(None)`. The caller then encodes the whole
+    /// [`DataSinkExec`] with its extension codec.
+    ///
+    /// [`DataSinkNode`]: datafusion_proto_models::protobuf::DataSinkNode
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_sink(
         &self,
-        _exec: &DataSinkExec,
         _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSinkNode>> {
         Ok(None)
     }
 }
@@ -359,13 +369,29 @@ impl ExecutionPlan for DataSinkExec {
         self.sink.metrics()
     }
 
-    /// Delegates protobuf serialization to the underlying sink.
+    /// Wraps the [`DataSinkNode`] emitted by the underlying sink in a
+    /// `DataSinkExecNode`.
+    ///
+    /// [`DataSinkNode`]: datafusion_proto_models::protobuf::DataSinkNode
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
-        self.sink().try_to_proto(self, ctx)
+        use datafusion_proto_models::protobuf;
+        let Some(sink) = self.sink().try_to_proto_sink(ctx)? else {
+            return Ok(None);
+        };
+        let node = protobuf::DataSinkExecNode {
+            input: Some(Box::new(ctx.encode_child(self.input())?)),
+            sink: Some(sink),
+            sort_order: self.encode_sort_order(ctx)?,
+        };
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(
+                protobuf::physical_plan_node::PhysicalPlanType::DataSink(Box::new(node)),
+            ),
+        }))
     }
 }
 
