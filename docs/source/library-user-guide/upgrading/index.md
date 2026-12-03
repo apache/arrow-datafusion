@@ -509,30 +509,48 @@ failed. That was indistinguishable from "no schemas", "schema not found", or
 
 Implementations that cannot fail can wrap their existing return value in `Ok`:
 
-```rust
+<!-- Not run as a doctest: the 56.0.0 code is a trait method with a signature that no longer exists -->
+
+```rust,ignore
 // 56.0.0
 fn table_exist(&self, name: &str) -> bool {
     self.tables.contains_key(name)
 }
+```
 
+```rust
+# use datafusion::error::Result;
+# use std::collections::HashMap;
+# struct MySchema { tables: HashMap<String, ()> }
+# impl MySchema {
 // 57.0.0
 fn table_exist(&self, name: &str) -> Result<bool> {
     Ok(self.tables.contains_key(name))
 }
+# }
 ```
 
 Callers need to handle the error, typically with `?`:
 
-```rust
+<!-- Not run as a doctest: the 56.0.0 code does not compile now that the methods return `Result` -->
+
+```rust,ignore
 // 56.0.0
 if let Some(schema) = catalog.schema("public") {
     for table in schema.table_names() { /* ... */ }
 }
+```
 
+```rust
+# use datafusion::catalog::CatalogProvider;
+# use datafusion::error::Result;
+# fn example(catalog: &dyn CatalogProvider) -> Result<()> {
 // 57.0.0
 if let Some(schema) = catalog.schema("public")? {
     for table in schema.table_names()? { /* ... */ }
 }
+# Ok(())
+# }
 ```
 
 The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
