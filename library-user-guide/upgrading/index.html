@@ -675,21 +675,112 @@ the columns. <code class="docutils literal notranslate"><span class="pre">Optimi
 that no scan reads.</p>
 <p>A custom optimizer rule that changes the schema of the body of a
 <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> must also change the <code class="docutils literal notranslate"><span class="pre">projection</span></code> of every scan of that CTE,
-because a scan reads the columns of the body by position. Use
-<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::with_body_columns</span></code> to remap a scan, and
-<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::with_body_schema</span></code> to give a scan the new types of the
-columns that it reads.</p>
+because a scan reads the columns of the body by position. Use the methods of
+<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> below, which change the body and the scans together.</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">schema</span></code> and <code class="docutils literal notranslate"><span class="pre">projection</span></code> fields of <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code> are private, so
 that the two always match. Read them with <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::schema</span></code> and
-<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::projection</span></code>. Build a scan with <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::new</span></code>
-and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::with_projection</span></code>. To build a physical scan with a
+<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::projection</span></code>. Narrow a scan with
+<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::with_projection</span></code>. To build a physical scan with a
 projection, use <code class="docutils literal notranslate"><span class="pre">MaterializedCteScanExec::with_body_projection</span></code>. It returns an
 error if the projection does not have one index for each column of the scan
 schema.</p>
-<p><code class="docutils literal notranslate"><span class="pre">LogicalPlan::check_invariants</span></code> checks that each scan of a <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code>
-has the names and types of the columns that it reads from the body. The
-optimizer runs this check after each rule in debug builds, so a custom rule
-that does not remap the scans now fails with an error that names the rule.</p>
+<p>The fields of <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code>, which were public in
+56.0.0, are private. Replace the 56.0.0 API as follows:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>56.0.0</p></th>
+<th class="head"><p>57.0.0</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Read a field of <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">id()</span></code>, <code class="docutils literal notranslate"><span class="pre">name()</span></code>, <code class="docutils literal notranslate"><span class="pre">body()</span></code>, <code class="docutils literal notranslate"><span class="pre">continuation()</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>Read a field of <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">id()</span></code>, <code class="docutils literal notranslate"><span class="pre">name()</span></code>, <code class="docutils literal notranslate"><span class="pre">schema()</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCteId::next</span></code>, <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::new</span></code>, <code class="docutils literal notranslate"><span class="pre">MaterializedCte::try_new</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder::new</span></code>, <code class="docutils literal notranslate"><span class="pre">scan</span></code>, <code class="docutils literal notranslate"><span class="pre">build</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::with_new_inputs</span></code>, struct update</p></td>
+<td><p>A method in the table below</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::scans</span></code> and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::find_in</span></code> do not change.</p>
+<p>Build a node with
+<code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder</span></code>, which allocates the id that binds the scans to the
+node:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">builder</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">MaterializedCteBuilder</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="s">&quot;c&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">body</span><span class="p">);</span>
+<span class="c1">// One scan for each reference to the CTE.</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">continuation</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">LogicalPlan</span><span class="p">::</span><span class="n">from</span><span class="p">(</span><span class="n">builder</span><span class="p">.</span><span class="n">scan</span><span class="p">());</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">LogicalPlan</span><span class="p">::</span><span class="n">from</span><span class="p">(</span><span class="n">builder</span><span class="p">.</span><span class="n">build</span><span class="p">(</span><span class="n">continuation</span><span class="p">)</span><span class="o">?</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>Use these methods to change a node:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>API</p></th>
+<th class="head"><p>What it does</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::map_continuation</span></code></p></td>
+<td><p>Replaces the continuation with the result of a closure.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::map_body</span></code></p></td>
+<td><p>Replaces the body with the result of a closure. The scans do not change.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::coerce_inputs</span></code></p></td>
+<td><p>Replaces the body, gives its new types to the scans, then replaces the continuation.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::prune_body_columns</span></code></p></td>
+<td><p>Removes the body columns that no scan reads. The scans read the new positions.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::map_inputs_mut</span></code></p></td>
+<td><p>Calls a closure that changes the body, then the continuation, in place.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">renumber_materialized_ctes</span></code></p></td>
+<td><p>Gives each <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> in a plan, and its scans, a new id.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">map_continuation</span></code>, <code class="docutils literal notranslate"><span class="pre">map_body</span></code>, <code class="docutils literal notranslate"><span class="pre">coerce_inputs</span></code> and <code class="docutils literal notranslate"><span class="pre">prune_body_columns</span></code> check
+that the scans have the names and types of the columns that they read from the
+body. A new id does not change a schema.</p>
+<p><code class="docutils literal notranslate"><span class="pre">map_inputs_mut</span></code>, <code class="docutils literal notranslate"><span class="pre">LogicalPlan::with_new_exprs</span></code> and <code class="docutils literal notranslate"><span class="pre">TreeNode::map_children</span></code>
+replace the inputs without this check. A bottom-up rule can change the body
+when it visits a child, and repair the scans when it visits the
+<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code>. <code class="docutils literal notranslate"><span class="pre">LogicalPlan::check_invariants</span></code> checks the scans of every
+<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code>. The optimizer runs it after each rule in debug builds and
+after all rules in release builds, so a rule that leaves the scans broken fails
+with an error.</p>
+<p>A rule that changes the body must keep the scans valid:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Change to the body</p></th>
+<th class="head"><p>What the scans need</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Removes columns that no scan reads</p></td>
+<td><p>Nothing if the removed columns come after every read column. Otherwise, remove them with <code class="docutils literal notranslate"><span class="pre">prune_body_columns</span></code>, which remaps the positions that the scans read.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Reorders columns or removes a read column</p></td>
+<td><p>New positions. Rebuild the scans with <code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p>Changes the type of a column that a scan reads</p></td>
+<td><p>New schemas. Use <code class="docutils literal notranslate"><span class="pre">coerce_inputs</span></code>.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The closure of <code class="docutils literal notranslate"><span class="pre">coerce_inputs</span></code> runs on the body and then on the continuation.
+After the scans get new types, the closure must recompute the schemas of the
+continuation from its leaves, because the plans above a scan keep their old
+schemas until it does.</p>
 </section>
 <section id="null-aware-sort-merge-joins-add-a-protobuf-field">
 <h3>Null-aware sort-merge joins add a protobuf field<a class="headerlink" href="#null-aware-sort-merge-joins-add-a-protobuf-field" title="Link to this heading">#</a></h3>
