@@ -13,7 +13,9 @@
 //!
 //! The scans are leaves, so the filters of one reference are not pushed into
 //! the shared body. This is the same optimization fence that PostgreSQL
-//! applies to `MATERIALIZED` CTEs.
+//! applies to `MATERIALIZED` CTEs. One exception: if each reference has a
+//! filter, the optimizer filters the body with the disjunction of these
+//! filters (see [`MaterializedCte::pushed_filter`]).
 //!
 //! A scan can read a subset of the columns of the body (see
 //! [`MaterializedCteScan::projection`]). The optimizer removes from the body
@@ -104,6 +106,9 @@ pub struct MaterializedCte {
     pub(crate) cte: Arc<LogicalPlan>,
     /// The query that declared the CTE and reads it
     pub(crate) continuation: Arc<LogicalPlan>,
+    /// The filter that the optimizer added to `cte` from the filters of the
+    /// scans, if any. See [`Self::pushed_filter`].
+    pub(crate) pushed_filter: Option<Expr>,
 }
 
 /// Builds a [`MaterializedCte`]: the body first, then one
@@ -197,6 +202,7 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            pushed_filter: None,
         })
     }
 
@@ -237,6 +243,27 @@ impl MaterializedCte {
         MaterializedCteScan::find_in(&self.continuation, self.id)
     }
 
+    /// The filter that the optimizer added to the body from the filters of
+    /// the scans, with the columns that the body had at that time.
+    ///
+    /// This is a record only, and it is not an expression of the node. The
+    /// filter itself is in the body, where other rules can move or change it.
+    /// The optimizer uses the record so that it does not add the same filter
+    /// to the body again in a subsequent pass. The methods that replace an
+    /// input keep the record.
+    pub fn pushed_filter(&self) -> Option<&Expr> {
+        self.pushed_filter.as_ref()
+    }
+
+    /// Return this node with the record [`Self::pushed_filter`] set to
+    /// `pushed_filter`. The inputs do not change.
+    pub fn with_pushed_filter(self, pushed_filter: Option<Expr>) -> Self {
+        Self {
+            pushed_filter,
+            ..self
+        }
+    }
+
     /// Call `f` with the body, then with the continuation, so that a rule can
     /// change them in place. Return `true` if a call of `f` returns `true`.
     ///
@@ -265,9 +292,12 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            pushed_filter,
         } = self;
-        f(Arc::unwrap_or_clone(continuation))?
-            .map_data(|continuation| Self::try_new(id, name, cte, Arc::new(continuation)))
+        f(Arc::unwrap_or_clone(continuation))?.map_data(|continuation| {
+            Self::try_new(id, name, cte, Arc::new(continuation))
+                .map(|node| node.with_pushed_filter(pushed_filter))
+        })
     }
 
     /// Replace the body with the result of `f`. The scans do not change.
@@ -283,9 +313,12 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            pushed_filter,
         } = self;
-        f(Arc::unwrap_or_clone(cte))?
-            .map_data(|cte| Self::try_new(id, name, Arc::new(cte), continuation))
+        f(Arc::unwrap_or_clone(cte))?.map_data(|cte| {
+            Self::try_new(id, name, Arc::new(cte), continuation)
+                .map(|node| node.with_pushed_filter(pushed_filter))
+        })
     }
 
     /// Replace the body with the result of `f`, give each scan the new types
@@ -306,6 +339,7 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            pushed_filter,
         } = self;
         let body = f(Arc::unwrap_or_clone(cte))?;
         let continuation = Self::map_scans(id, continuation, |scan| {
@@ -318,6 +352,7 @@ impl MaterializedCte {
         })?;
         let continuation = f(Arc::unwrap_or_clone(continuation))?;
         Self::try_new(id, name, Arc::new(body), Arc::new(continuation))
+            .map(|node| node.with_pushed_filter(pushed_filter))
     }
 
     /// Remove from the body the columns that no scan of this CTE reads. The
@@ -406,8 +441,8 @@ impl MaterializedCte {
             .map(|t| Arc::new(t.data))
     }
 
-    /// Return a new node with the same id and name, and new inputs. The
-    /// scans are not checked. See the [module documentation](self).
+    /// Return a new node with the same id, name and [`Self::pushed_filter`],
+    /// and new inputs. The scans are not checked. See the [module documentation](self).
     pub(crate) fn with_new_inputs_unchecked(
         &self,
         cte: Arc<LogicalPlan>,
@@ -418,6 +453,7 @@ impl MaterializedCte {
             name: self.name.clone(),
             cte,
             continuation,
+            pushed_filter: self.pushed_filter.clone(),
         }
     }
 }
@@ -810,9 +846,24 @@ mod tests {
             name: "c".to_string(),
             cte: empty(false),
             continuation: empty(false),
+            pushed_filter: None,
         };
         let mut b = a.clone();
         assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
+
+        // The record of the pushed filter is part of the node, and stays when
+        // the inputs are replaced.
+        b.pushed_filter = Some(crate::lit(true));
+        assert_ne!(a, b);
+        assert_eq!(a.partial_cmp(&b), None);
+        assert_eq!(b.with_new_inputs_unchecked(empty(false), empty(false)), b);
+        let plan = LogicalPlan::from(b.clone());
+        assert_eq!(
+            plan.with_new_exprs(vec![], vec![(*empty(false)).clone(); 2])
+                .unwrap(),
+            plan
+        );
+        b.pushed_filter = None;
 
         b.continuation = empty(true);
         assert_ne!(a, b);
