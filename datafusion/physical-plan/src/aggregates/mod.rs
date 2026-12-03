@@ -10477,7 +10477,7 @@ mod tests {
                 Arc::clone(&schema),
             )?))
         };
-        assert_eq!(new_aggregate()?.input_order_mode(), &InputOrderMode::Sorted);
+        assert_eq!(new_aggregate()?.group_clustering_mode(), &GroupClusteringMode::Full);
 
         let sum_metric = |aggregate: &AggregateExec, pick: fn(&MetricValue) -> bool| {
             aggregate

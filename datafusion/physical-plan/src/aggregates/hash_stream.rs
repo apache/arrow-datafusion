@@ -459,9 +459,7 @@ impl PartialHashAggregateStream {
         self.reduction_factor.add_part(remaining_groups.num_rows());
         self.reservation.try_shrink(remaining_groups_memory)?;
         self.baseline_metrics.output_batches().add(1);
-        emitter
-            .emit(remaining_groups)
-            .await;
+        emitter.emit(remaining_groups).await;
         Ok(())
     }
 
@@ -862,8 +860,11 @@ impl FinalHashAggregateStream {
                     let spill_context = spill_context.ok_or_else(|| e.context(
                         "Final hash aggregate cannot spill its output because temporary files are not enabled in the DiskManager",
                     ))?;
-                    let remaining =
-                        std::iter::from_fn(|| hash_table.next_output_batch().transpose());
+                    let remaining = std::iter::from_fn(|| {
+                        hash_table
+                            .next_output_batch(&self.baseline_metrics)
+                            .transpose()
+                    });
                     let mut output = spill_context.spill_output(
                         Arc::clone(&self.schema),
                         std::iter::once(Ok(batch)).chain(remaining),

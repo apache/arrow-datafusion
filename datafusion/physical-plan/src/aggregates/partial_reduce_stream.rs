@@ -304,7 +304,8 @@ impl PartialReduceHashAggregateStream {
         let mut timer = elapsed_compute.timer();
 
         loop {
-            let Some(batch) = hash_table.next_output_batch()? else {
+            let Some(batch) = hash_table.next_output_batch(&self.baseline_metrics)?
+            else {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
