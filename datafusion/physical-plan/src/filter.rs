@@ -1560,6 +1560,18 @@ fn scale_to_non_null_rows(
 /// fallback, halved for each anchored end. Thus prefix/suffix patterns are
 /// estimated to match fewer rows than an unanchored contains pattern. These are
 /// heuristics, not bounds on the number of matches.
+/// Each literal character of a pattern with wildcards makes a match rarer:
+/// `%green%` keeps fewer rows than `%g%`.
+fn like_char_selectivity() -> f64 {
+    static SEL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SEL.get_or_init(|| {
+        std::env::var("DF_LIKE_CHAR_SEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.8)
+    })
+}
+
 fn like_selectivity(
     pattern: &str,
     case_insensitive: bool,
@@ -1572,13 +1584,17 @@ fn like_selectivity(
     let mut starts_with_percent = false;
     let mut ends_with_percent = false;
     let mut first = true;
+    let mut literal_chars = 0i32;
     while let Some(ch) = chars.next() {
         let percent = ch == '%';
         if ch == '\\' {
             // Arrow treats a trailing backslash as a literal backslash too.
             chars.next();
+            literal_chars += 1;
         } else if matches!(ch, '%' | '_') {
             has_wildcard = true;
+        } else {
+            literal_chars += 1;
         }
         all_percent &= percent;
         if first {
@@ -1600,7 +1616,10 @@ fn like_selectivity(
     } else {
         let start_factor = if starts_with_percent { 1.0 } else { 0.5 };
         let end_factor = if ends_with_percent { 1.0 } else { 0.5 };
-        default_selectivity * start_factor * end_factor
+        default_selectivity
+            * start_factor
+            * end_factor
+            * like_char_selectivity().powi(literal_chars).max(0.01)
     }
 }
 
