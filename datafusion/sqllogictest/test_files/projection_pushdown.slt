@@ -2047,6 +2047,23 @@ WHERE id > 0 AND s['a'] = 1;
 statement ok
 DROP TABLE extracted_alias_names_struct;
 
+# Leading-zero suffixes like _01 still seed the alias generator past 1,
+# avoiding a collision with an existing scan column named __datafusion_extracted_1.
+statement ok
+CREATE TABLE extracted_alias_seed AS
+SELECT column1 AS __datafusion_extracted_1, column2 AS s
+FROM VALUES (0, {a: 10}), (1, {a: 20});
+
+query I
+SELECT 99 AS __datafusion_extracted_01
+FROM extracted_alias_seed
+WHERE __datafusion_extracted_1 > 0 AND s['a'] = 20;
+----
+99
+
+statement ok
+DROP TABLE extracted_alias_seed;
+
 statement ok
 COPY ( select {f1: 1, f2: 2} as s
 ) TO 'test_files/scratch/projection_pushdown/test.parquet'

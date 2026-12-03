@@ -74,27 +74,24 @@ use crate::{OptimizerConfig, OptimizerRule};
 ///
 /// Aliases starting with this prefix are classified as extraction aliases when
 /// their inner expression is eligible for leaf pushdown
-/// ([`ExpressionPlacement::should_push_to_leaves`]). Canonical positive decimal
-/// suffixes (`1..usize::MAX`, without leading zeros) are parsed solely to seed
-/// [`AliasGenerator`]; user aliases with this prefix that wrap pushable
-/// expressions may still be treated as extraction aliases.
+/// ([`ExpressionPlacement::should_push_to_leaves`]). Numeric suffixes below
+/// `usize::MAX` are parsed solely to seed [`AliasGenerator`]; user aliases with
+/// this prefix that wrap pushable expressions may still be treated as
+/// extraction aliases.
 const EXTRACTED_EXPR_PREFIX: &str = "__datafusion_extracted";
 
-/// Recognizes canonical positive decimal IDs (`1..usize::MAX` without leading
-/// zeros) for seeding [`AliasGenerator`] in [`advance_generator_past_existing`].
+/// Parses numeric IDs (`0..usize::MAX`) for seeding [`AliasGenerator`] in
+/// [`advance_generator_past_existing`].
 ///
 /// Extraction alias classification uses [`is_extracted_alias`] instead so
 /// generated `usize::MAX` (and wrapped `0`) aliases are accepted while
-/// non-pushable user aliases with canonical names are rejected.
+/// non-pushable user aliases with numeric suffixes are rejected.
 fn extracted_expr_id(name: &str) -> Option<usize> {
-    let suffix = name
+    let id = name
         .strip_prefix(EXTRACTED_EXPR_PREFIX)?
-        .strip_prefix('_')?;
-    // Integer parsing alone also accepts leading zeros and a leading '+'.
-    if suffix.starts_with('0') || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let id = suffix.parse::<usize>().ok()?;
+        .strip_prefix('_')?
+        .parse::<usize>()
+        .ok()?;
     // update_min_id adds one, so the maximum value has no usable successor.
     (id < usize::MAX).then_some(id)
 }
@@ -3818,15 +3815,17 @@ mod tests {
 
     #[test]
     fn test_extracted_expr_id_boundaries() {
-        for id in [1, 42, usize::MAX - 1] {
+        for id in [0, 1, 42, usize::MAX - 1] {
             let name = format!("{EXTRACTED_EXPR_PREFIX}_{id}");
             assert_eq!(extracted_expr_id(&name), Some(id), "{name}");
         }
+        for (suffix, expected) in [("01", 1), ("0001", 1), ("+1", 1)] {
+            let name = format!("{EXTRACTED_EXPR_PREFIX}_{suffix}");
+            assert_eq!(extracted_expr_id(&name), Some(expected), "{name}");
+        }
 
         assert_eq!(extracted_expr_id(EXTRACTED_EXPR_PREFIX), None);
-        let invalid_suffixes =
-            ["", "0", "01", "0001", "+1", "-1", "1x", " 1", "1 ", "１"]
-                .map(str::to_owned);
+        let invalid_suffixes = ["", "-1", "1x", " 1", "1 ", "１"].map(str::to_owned);
         for suffix in invalid_suffixes
             .into_iter()
             .chain([usize::MAX.to_string(), format!("{}0", usize::MAX)])
@@ -3840,7 +3839,8 @@ mod tests {
     fn test_advance_generator_ignores_invalid_extraction_ids() -> Result<()> {
         let exprs = [
             "0".to_owned(),
-            "01".to_owned(),
+            "-1".to_owned(),
+            "1x".to_owned(),
             usize::MAX.to_string(),
             format!("{}0", usize::MAX),
         ]
@@ -3856,6 +3856,25 @@ mod tests {
             alias_generator.next(EXTRACTED_EXPR_PREFIX),
             "__datafusion_extracted_1"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_advance_generator_seeds_leading_zero_and_plus_ids() -> Result<()> {
+        for suffix in ["01", "+1"] {
+            let plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+                .project(vec![
+                    lit(99).alias(format!("{EXTRACTED_EXPR_PREFIX}_{suffix}")),
+                ])?
+                .build()?;
+            let alias_generator = AliasGenerator::new();
+            advance_generator_past_existing(&plan, &alias_generator)?;
+            assert_eq!(
+                alias_generator.next(EXTRACTED_EXPR_PREFIX),
+                "__datafusion_extracted_2",
+                "suffix={suffix}"
+            );
+        }
         Ok(())
     }
 
