@@ -1056,10 +1056,15 @@ and <code class="docutils literal notranslate"><span class="pre">FileScanConfig<
 <span class="n">config</span><span class="p">.</span><span class="n">update_extension</span><span class="p">(</span><span class="n">MySource</span><span class="p">::</span><span class="n">register_proto</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
 </pre></div>
 </div>
-<p>DataFusion does not decode the <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> <code class="docutils literal notranslate"><span class="pre">extension</span></code> arm yet. Until it does,
-leave <code class="docutils literal notranslate"><span class="pre">DataSink::try_to_proto_sink</span></code> at its default (<code class="docutils literal notranslate"><span class="pre">Ok(None)</span></code>) and keep
-encoding and decoding the whole <code class="docutils literal notranslate"><span class="pre">DataSinkExec</span></code> in your <code class="docutils literal notranslate"><span class="pre">PhysicalExtensionCodec</span></code>.
-<a class="reference external" href="https://github.com/apache/datafusion/issues/27941">Issue #27941</a> tracks the
+<p>To decode the <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> <code class="docutils literal notranslate"><span class="pre">extension</span></code> arm, implement
+<code class="docutils literal notranslate"><span class="pre">datafusion_datasource::sink::ExtensionDataSinkFromProto</span></code> and register it in
+the decoding session’s <code class="docutils literal notranslate"><span class="pre">ProtoDecoderRegistry</span></code>. DataFusion rebuilds
+<code class="docutils literal notranslate"><span class="pre">DataSinkExec</span></code> around the decoded sink:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">config</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SessionConfig</span><span class="p">::</span><span class="n">new</span><span class="p">();</span>
+<span class="n">config</span><span class="p">.</span><span class="n">update_extension</span><span class="p">(</span><span class="n">MySink</span><span class="p">::</span><span class="n">register_proto</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+</pre></div>
+</div>
+<p><a class="reference external" href="https://github.com/apache/datafusion/issues/27941">Issue #27941</a> tracks the
 decoder work.</p>
 </section>
 <section id="missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again">
