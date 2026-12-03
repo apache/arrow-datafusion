@@ -627,6 +627,12 @@ fn roundtrip_names_derived_table_columns() -> Result<(), DataFusionError> {
         expected: @r#"SELECT "s"."Utf8(""parent"")", "s"."j1_id" FROM (SELECT DISTINCT 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1") AS "s""#,
     );
     roundtrip_statement_with_dialect_helper!(
+        sql: "select * from (select distinct on (j1_id) 'parent', j1_id from j1 order by j1_id) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "s"."Utf8(""parent"")", "s"."j1_id" FROM (SELECT DISTINCT ON ("j1"."j1_id") 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1" ORDER BY "j1"."j1_id" ASC NULLS LAST) AS "s""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
         sql: "select * from (select 'parent', j1_id from j1 order by j1_id limit 1) s",
         parser_dialect: GenericDialect {},
         unparser_dialect: UnparserPostgreSqlDialect {},

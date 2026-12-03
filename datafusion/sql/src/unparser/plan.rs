@@ -590,7 +590,7 @@ impl Unparser<'_> {
     /// columns of `plan`'s schema, so its items can be named after them.
     fn can_name_output_columns(plan: &LogicalPlan) -> bool {
         match plan {
-            LogicalPlan::Projection(_) => true,
+            LogicalPlan::Projection(_) | LogicalPlan::Distinct(Distinct::On(_)) => true,
             LogicalPlan::Union(union) => union
                 .inputs
                 .first()
