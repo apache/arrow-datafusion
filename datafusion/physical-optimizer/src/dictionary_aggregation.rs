@@ -1452,10 +1452,10 @@ impl PhysicalOptimizerRule for DictionaryPreservation {
         let mut first_rewritten = Some(first_rewritten);
 
         plan.transform_down(|plan| {
-            if Arc::ptr_eq(&plan, &first_original) {
-                if let Some(rewritten) = first_rewritten.take() {
-                    return Ok(Transformed::yes(rewritten));
-                }
+            if Arc::ptr_eq(&plan, &first_original)
+                && let Some(rewritten) = first_rewritten.take()
+            {
+                return Ok(Transformed::yes(rewritten));
             }
             Ok(match self.try_rewrite_plan_node(&plan, context)? {
                 Some(rewritten) => Transformed::yes(rewritten),
