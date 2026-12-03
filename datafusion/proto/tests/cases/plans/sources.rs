@@ -68,16 +68,57 @@ use std::vec;
 fn parquet_decode_rejects_out_of_bounds_projection_bytes() {
     // https://github.com/apache/datafusion/issues/27327: an empty schema with
     // legacy projection [10] and no predicate must return an error, not panic.
-    let bytes = [0x0a, 0x06, 0x0a, 0x04, 0x12, 0x00, 0x20, 0x0a];
+    use protobuf::data_source_node::SourceType;
+    use protobuf::file_source_node::FileSourceType;
+    let node = PhysicalPlanNode {
+        physical_plan_type: Some(
+            protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+                protobuf::DataSourceExecNode {
+                    source: Some(protobuf::DataSourceNode {
+                        source_type: Some(SourceType::File(protobuf::FileScanNode {
+                            base: Some(protobuf::FileScanExecConf {
+                                schema: Some(Default::default()),
+                                projection: vec![10],
+                                ..Default::default()
+                            }),
+                            source: Some(protobuf::FileSourceNode {
+                                file_source_type: Some(FileSourceType::Parquet(
+                                    Default::default(),
+                                )),
+                            }),
+                        })),
+                    }),
+                },
+            ),
+        ),
+    };
     let ctx = SessionContext::new();
-    let err = datafusion_proto::bytes::physical_plan_from_bytes(&bytes, &ctx.task_ctx())
-        .unwrap_err();
-    let err = err.to_string();
-    datafusion_common::assert_contains!(&err, "ParquetScanExecNode.base_conf.projection");
-    datafusion_common::assert_contains!(
-        &err,
-        "project index 10 out of bounds, max field 0"
-    );
+    let err = physical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx())
+        .unwrap_err()
+        .to_string();
+    assert_contains!(&err, "FileScanExecConf.projection");
+    assert_contains!(&err, "project index 10 out of bounds, max field 0");
+}
+
+/// Returns the legacy column-index projection of an encoded file scan.
+fn legacy_projection_mut(node: &mut PhysicalPlanNode) -> Result<&mut Vec<u32>> {
+    use protobuf::data_source_node::SourceType;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+        protobuf::DataSourceExecNode {
+            source:
+                Some(protobuf::DataSourceNode {
+                    source_type:
+                        Some(SourceType::File(protobuf::FileScanNode {
+                            base: Some(base),
+                            ..
+                        })),
+                }),
+        },
+    )) = node.physical_plan_type.as_mut()
+    else {
+        return internal_err!("Expected file scan node");
+    };
+    Ok(&mut base.projection)
 }
 
 #[test]
@@ -111,16 +152,11 @@ fn parquet_decode_validates_legacy_projection() -> Result<()> {
             vec![u32::MAX],
         ] {
             let mut node = node.clone();
-            let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
-                node.physical_plan_type.as_mut()
-            else {
-                return internal_err!("Expected ParquetScan node");
-            };
-            scan.base_conf.as_mut().unwrap().projection = projection.clone();
+            *legacy_projection_mut(&mut node)? = projection.clone();
 
             let result = node.try_into_physical_plan(&task_ctx, &codec);
             if let Some(index) = projection.iter().find(|&&index| index >= 1) {
-                datafusion_common::assert_contains!(
+                assert_contains!(
                     result.unwrap_err().to_string(),
                     format!("project index {index} out of bounds, max field 1")
                 );
@@ -151,12 +187,7 @@ fn parquet_decode_legacy_projection_preserves_predicate_schema_order() -> Result
         DataSourceExec::from_data_source(config),
         &codec,
     )?;
-    let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
-        node.physical_plan_type.as_mut()
-    else {
-        return internal_err!("Expected ParquetScan node");
-    };
-    scan.base_conf.as_mut().unwrap().projection = vec![1, 0];
+    *legacy_projection_mut(&mut node)? = vec![1, 0];
 
     node.try_into_physical_plan(&SessionContext::new().task_ctx(), &codec)?;
 

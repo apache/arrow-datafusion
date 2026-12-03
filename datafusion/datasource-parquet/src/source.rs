@@ -1256,7 +1256,7 @@ impl ParquetSource {
                 base_conf.projection.iter().map(|&i| i as usize).collect();
             Arc::new(schema.project(&projection).map_err(|e| {
                 datafusion_common::DataFusionError::from(e)
-                    .context("ParquetScanExecNode.base_conf.projection")
+                    .context("FileScanExecConf.projection")
             })?)
         } else {
             schema
