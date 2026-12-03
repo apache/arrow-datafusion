@@ -520,6 +520,8 @@ pub(crate) struct ObservedStream {
     baseline_metrics: BaselineMetrics,
     fetch: Option<usize>,
     produced: usize,
+    /// Whether each polled batch is recorded as output of the operator.
+    record_output: bool,
 }
 
 impl ObservedStream {
@@ -533,7 +535,20 @@ impl ObservedStream {
             baseline_metrics,
             fetch,
             produced: 0,
+            record_output: true,
         }
+    }
+
+    /// Stop recording polled batches as output, leaving only `end_time`
+    /// to this stream.
+    ///
+    /// For an operator that hands out zero-copy slices of a batch it
+    /// materialized, recording every slice counts the shared buffers once per
+    /// slice in `output_bytes`. Such an operator records its output itself,
+    /// once per materialization, and wraps its stream with this.
+    pub fn without_output_metrics(mut self) -> Self {
+        self.record_output = false;
+        self
     }
 
     fn limit_reached(
@@ -585,6 +600,12 @@ impl Stream for ObservedStream {
         let mut poll = self.inner.poll_next_unpin(cx);
         if self.fetch.is_some() {
             poll = self.limit_reached(poll);
+        }
+        if !self.record_output {
+            if matches!(poll, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+                self.baseline_metrics.done();
+            }
+            return poll;
         }
         self.baseline_metrics.record_poll(poll)
     }

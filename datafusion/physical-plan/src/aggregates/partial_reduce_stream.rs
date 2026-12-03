@@ -17,7 +17,7 @@ use super::AggregateExec;
 use super::GroupClusteringMode;
 use super::aggregate_hash_table::{AggregateHashTable, PartialReduceMarker};
 use crate::SendableRecordBatchStream;
-use crate::metrics::{BaselineMetrics, Count, MetricBuilder, RecordOutput, SpillMetrics};
+use crate::metrics::{BaselineMetrics, Count, MetricBuilder, SpillMetrics};
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 
 /// Hash aggregation can combine multiple partial stages before final
@@ -233,6 +233,10 @@ impl PartialReduceHashAggregateStream {
     ) -> Result<()> {
         let remaining_groups_memory = remaining_groups.get_array_memory_size();
 
+        // The slices below share this batch's buffers: record rows and bytes
+        // once here, and count each emitted slice in `output_batches`.
+        self.baseline_metrics.record_output_bytes(&remaining_groups);
+
         // Emitting clears the aggregate table and releases its
         // accumulated memory. Update the reservation accordingly.
         // We account here for the remaining groups memory to see if we can return batch size states
@@ -250,9 +254,8 @@ impl PartialReduceHashAggregateStream {
                 // Try resize without holding the state batch, if it fails there is nothing we can do
                 self.reservation.try_resize(hash_table_mem_size)?;
 
-                emitter
-                    .emit(remaining_groups.record_output(&self.baseline_metrics))
-                    .await;
+                self.baseline_metrics.output_batches().add(1);
+                emitter.emit(remaining_groups).await;
 
                 return Ok(());
             }
@@ -266,9 +269,8 @@ impl PartialReduceHashAggregateStream {
             let output = remaining_groups.slice(index, self.batch_size);
             index += self.batch_size;
 
-            emitter
-                .emit(output.record_output(&self.baseline_metrics))
-                .await;
+            self.baseline_metrics.output_batches().add(1);
+            emitter.emit(output).await;
         }
 
         let last_batch =
@@ -284,9 +286,8 @@ impl PartialReduceHashAggregateStream {
         drop(remaining_groups);
         self.reservation.try_shrink(remaining_groups_memory)?;
 
-        emitter
-            .emit(last_batch.record_output(&self.baseline_metrics))
-            .await;
+        self.baseline_metrics.output_batches().add(1);
+        emitter.emit(last_batch).await;
 
         Ok(())
     }

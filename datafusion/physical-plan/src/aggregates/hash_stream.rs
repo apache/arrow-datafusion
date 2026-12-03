@@ -436,9 +436,8 @@ impl PartialHashAggregateStream {
             Err(DataFusionError::ResourcesExhausted(_)) => {
                 self.reservation.try_resize(hash_table_mem_size)?;
                 self.reduction_factor.add_part(remaining_groups.num_rows());
-                emitter
-                    .emit(remaining_groups.record_output(&self.baseline_metrics))
-                    .await;
+                self.baseline_metrics.output_batches().add(1);
+                emitter.emit(remaining_groups).await;
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -451,9 +450,8 @@ impl PartialHashAggregateStream {
                 remaining_groups.num_rows() - self.batch_size,
             );
             self.reduction_factor.add_part(output.num_rows());
-            emitter
-                .emit(output.record_output(&self.baseline_metrics))
-                .await;
+            self.baseline_metrics.output_batches().add(1);
+            emitter.emit(output).await;
         }
 
         self.reduction_factor.add_part(remaining_groups.num_rows());
@@ -873,10 +871,10 @@ impl FinalHashAggregateStream {
                     self.reservation.try_resize(0)?;
                     timer.done();
 
+                    // The spilled batches were already recorded as output
+                    // when the table materialized them.
                     while let Some(batch) = output.next().await.transpose()? {
-                        emitter
-                            .emit(batch.record_output(&self.baseline_metrics))
-                            .await;
+                        emitter.emit(batch).await;
                     }
                     return Ok(());
                 }

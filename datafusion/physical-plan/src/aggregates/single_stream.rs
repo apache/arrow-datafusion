@@ -24,7 +24,7 @@ use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
-use crate::metrics::{BaselineMetrics, SpillMetrics};
+use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
 /// Hash aggregation can run the full logical aggregation in one operator. This
@@ -281,8 +281,12 @@ impl SingleHashAggregateStream {
                             .await?
                     }
                     ExecutionStage::MergingSpills(mut stream) => {
+                        // Replayed batches own their buffers, so each one is
+                        // recorded as it is emitted.
                         while let Some(batch) = stream.next().await.transpose()? {
-                            emitter.emit(batch).await;
+                            emitter
+                                .emit(batch.record_output(&context.baseline_metrics))
+                                .await;
                         }
                         None
                     }
@@ -291,7 +295,9 @@ impl SingleHashAggregateStream {
             Ok(())
         });
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, metrics, None))
+        // The hash table records the output it materializes; recording the
+        // slices it hands out here would count their shared buffers again.
+        Box::pin(ObservedStream::new(stream, metrics, None).without_output_metrics())
     }
 }
 
@@ -389,7 +395,7 @@ impl Aggregating {
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
             reservation.try_resize(0)?;
-            // The outer ObservedStream counts output; replay only shares compute time.
+            // The replay stage records the output; replay only shares compute time.
             let stream = spill_context.into_replay_stream(
                 &context.baseline_metrics.intermediate(),
                 metrics,

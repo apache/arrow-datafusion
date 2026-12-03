@@ -20,7 +20,7 @@ use super::order::GroupClusteringMode;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::aggregates::AggregateMode;
-use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
+use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::stream::EmptyRecordBatchStream;
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 
@@ -249,6 +249,10 @@ impl ClusteredSingleAggregateStream {
         next_state: ClusteredSingleAggregateState,
     ) -> ClusteredSingleAggregateStateTransition {
         let batch_memory = batch.get_array_memory_size();
+        // The slices emitted from `Outputting` share this batch's buffers:
+        // record rows and bytes once here, and count each emitted slice in
+        // `output_batches`.
+        self.baseline_metrics.record_output_bytes(&batch);
         match self.reservation.try_resize(table_memory + batch_memory) {
             Ok(()) => ControlFlow::Continue(ClusteredSingleAggregateState::Outputting {
                 batch,
@@ -260,10 +264,8 @@ impl ClusteredSingleAggregateStream {
                 if let Err(e) = self.reservation.try_resize(table_memory) {
                     return Self::break_with_err(e);
                 }
-                ControlFlow::Break((
-                    Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
-                    next_state,
-                ))
+                self.baseline_metrics.output_batches().add(1);
+                ControlFlow::Break((Poll::Ready(Some(Ok(batch))), next_state))
             }
             Err(e) => Self::break_with_err(e),
         }
@@ -595,8 +597,9 @@ impl ClusteredSingleAggregateStream {
         if batch.num_rows() > self.batch_size {
             let output = batch.slice(0, self.batch_size);
             let batch = batch.slice(self.batch_size, batch.num_rows() - self.batch_size);
+            self.baseline_metrics.output_batches().add(1);
             return ControlFlow::Break((
-                Poll::Ready(Some(Ok(output.record_output(&self.baseline_metrics)))),
+                Poll::Ready(Some(Ok(output))),
                 ClusteredSingleAggregateState::Outputting {
                     batch,
                     batch_memory,
@@ -609,10 +612,8 @@ impl ClusteredSingleAggregateStream {
         if let Err(e) = self.reservation.try_shrink(batch_memory) {
             return Self::break_with_err(e);
         }
-        ControlFlow::Break((
-            Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
-            *next_state,
-        ))
+        self.baseline_metrics.output_batches().add(1);
+        ControlFlow::Break((Poll::Ready(Some(Ok(batch))), *next_state))
     }
 }
 

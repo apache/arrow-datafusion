@@ -287,7 +287,10 @@ impl ClusteredPartialAggregateStream {
             Ok(())
         });
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, metrics, None))
+        // Output is recorded once per materialized batch; recording the
+        // zero-copy slices handed out here would count the buffers they share
+        // once per slice.
+        Box::pin(ObservedStream::new(stream, metrics, None).without_output_metrics())
     }
 }
 
@@ -373,6 +376,9 @@ impl Outputting {
         let Self { mut batch, resume } = self;
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
         let mut timer = elapsed_compute.timer();
+        // The slices below share this batch's buffers: record rows and bytes
+        // once here, and count each emitted slice in `output_batches`.
+        context.baseline_metrics.record_output_bytes(&batch);
         let (table_memory, next_stage) = match resume {
             Some(aggregating) => (
                 aggregating.table.memory_size(),
@@ -389,6 +395,7 @@ impl Outputting {
                 reservation.try_resize(table_memory)?;
                 context.reduction_factor.add_part(batch.num_rows());
                 timer.done();
+                context.baseline_metrics.output_batches().add(1);
                 emitter.emit(batch).await;
                 return Ok(next_stage);
             }
@@ -403,6 +410,7 @@ impl Outputting {
                 batch.slice(context.batch_size, batch.num_rows() - context.batch_size);
             context.reduction_factor.add_part(output.num_rows());
             timer.done();
+            context.baseline_metrics.output_batches().add(1);
             emitter.emit(output).await;
             timer = elapsed_compute.timer();
         }
@@ -411,6 +419,7 @@ impl Outputting {
         reservation.try_shrink(batch_memory)?;
         context.reduction_factor.add_part(batch.num_rows());
         timer.done();
+        context.baseline_metrics.output_batches().add(1);
         emitter.emit(batch).await;
         Ok(next_stage)
     }
