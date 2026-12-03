@@ -698,6 +698,10 @@ impl FileSource for ParquetSource {
         let exact = split_conjunction(predicate)
             .into_iter()
             .filter(|expr| can_expr_be_pushed_down_with_schemas(expr, pushable_schema))
+            .filter(|expr| {
+                !crate::row_filter::pushdown_dynamic_only()
+                    || crate::row_filter::is_dynamic(expr)
+            })
             .cloned()
             .collect::<Vec<_>>();
         (!exact.is_empty()).then(|| conjunction(exact))
@@ -922,7 +926,18 @@ impl FileSource for ParquetSource {
             .with_updated_node(source));
         }
         Ok(FilterPushdownPropagation::with_parent_pushdown_result(
-            filters.iter().map(|f| f.discriminant).collect(),
+            filters
+                .iter()
+                .map(|f| {
+                    if crate::row_filter::pushdown_dynamic_only()
+                        && !crate::row_filter::is_dynamic(&f.predicate)
+                    {
+                        PushedDown::No
+                    } else {
+                        f.discriminant
+                    }
+                })
+                .collect(),
         )
         .with_updated_node(source))
     }
