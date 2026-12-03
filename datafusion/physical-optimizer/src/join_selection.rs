@@ -80,7 +80,7 @@ pub(crate) fn should_swap_join_order(
     let left_stats = get_stats(left, context)?;
     let right_stats = get_stats(right, context)?;
 
-    if std::env::var("DF_JOIN_SWAP").is_ok_and(|v| v == "rows")
+    if std::env::var("DF_JOIN_SWAP").map_or(true, |v| v != "bytes")
         && let (Some(l), Some(r)) = (
             left_stats.num_rows.get_value(),
             right_stats.num_rows.get_value(),

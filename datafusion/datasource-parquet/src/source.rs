@@ -1427,8 +1427,8 @@ fn should_push_static_filters(
 ) -> bool {
     match std::env::var("DF_PUSHDOWN_MODE").as_deref() {
         Ok("dynamic") => return false,
-        Ok("auto") => {}
-        _ => return true,
+        Ok("all") => return true,
+        _ => {}
     }
     let filter_columns: HashSet<String> = split_conjunction(predicate)
         .into_iter()

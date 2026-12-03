@@ -526,7 +526,7 @@ pub(crate) fn is_dynamic(expr: &Arc<dyn PhysicalExpr>) -> bool {
 fn row_filter_mode() -> &'static str {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MODE.get_or_init(|| {
-        std::env::var("DF_ROWFILTER_MODE").unwrap_or_else(|_| "split".to_string())
+        std::env::var("DF_ROWFILTER_MODE").unwrap_or_else(|_| "single".to_string())
     })
 }
 

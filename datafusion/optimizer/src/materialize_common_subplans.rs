@@ -5,6 +5,7 @@
 //! [`MaterializeCommonSubplans`] computes a subplan that a query repeats once.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use datafusion_common::Result;
@@ -34,7 +35,13 @@ impl MaterializeCommonSubplans {
 }
 
 fn enabled() -> bool {
-    std::env::var("DF_AUTO_CTE").is_ok_and(|v| v != "0")
+    std::env::var("DF_AUTO_CTE").map_or(true, |v| v != "0")
+}
+
+fn plan_hash(plan: &LogicalPlan) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    plan.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn is_expensive(plan: &LogicalPlan) -> bool {
@@ -78,9 +85,9 @@ impl OptimizerRule for MaterializeCommonSubplans {
             return Ok(Transformed::no(plan));
         }
 
-        let mut counts: HashMap<LogicalPlan, usize> = HashMap::new();
+        let mut counts: HashMap<u64, usize> = HashMap::new();
         plan.apply_with_subqueries(|node| {
-            *counts.entry(node.clone()).or_default() += 1;
+            *counts.entry(plan_hash(node)).or_default() += 1;
             Ok(TreeNodeRecursion::Continue)
         })?;
 
@@ -88,7 +95,7 @@ impl OptimizerRule for MaterializeCommonSubplans {
         let mut shared: Vec<LogicalPlan> = vec![];
         plan.apply_with_subqueries(|node| {
             if !matches!(node, LogicalPlan::Subquery(_))
-                && counts.get(node).copied().unwrap_or(0) >= 2
+                && counts.get(&plan_hash(node)).copied().unwrap_or(0) >= 2
                 && is_expensive(node)
                 && node.all_out_ref_exprs().is_empty()
             {
