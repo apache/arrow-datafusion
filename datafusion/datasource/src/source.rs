@@ -27,6 +27,11 @@ use itertools::Itertools;
 
 use crate::file::FileSource;
 use crate::file_scan_config::FileScanConfig;
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionDataSourceFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_data_source;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Constraints, Result, Statistics};
@@ -279,6 +284,8 @@ pub trait DataSource: Any + Send + Sync + Debug {
     ///
     /// A data source defined outside DataFusion returns the `extension` arm, which
     /// carries a name and an opaque payload.
+    /// Implement [`ExtensionDataSourceFromProto`] and register it so that the
+    /// decoding session can rebuild the source from that payload.
     ///
     /// The default returns `Ok(None)`. The caller then encodes the whole
     /// [`DataSourceExec`] with its extension codec.
