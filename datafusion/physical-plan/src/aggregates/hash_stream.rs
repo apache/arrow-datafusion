@@ -153,6 +153,13 @@ pub(crate) struct PartialHashAggregateStream {
     /// be empty. See struct comments for details.
     group_values_soft_limit: Option<usize>,
 
+    /// Groups the table may hold before its states are emitted and it starts
+    /// over; see [`Self::handle_input_batch`].
+    flush_limit: usize,
+
+    /// Input rows aggregated since the table last started over.
+    rows_since_flush: usize,
+
     /// The hash table owns the lower-level state for emitting output batches.
     hash_table: Option<AggregateHashTable<PartialMarker>>,
 }
@@ -266,6 +273,8 @@ impl PartialHashAggregateStream {
             early_emit_count,
             skip_aggregation_probe,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
+            flush_limit: partial_flush_groups(),
+            rows_since_flush: 0,
             hash_table: Some(hash_table),
         })
     }
@@ -404,8 +413,32 @@ impl PartialHashAggregateStream {
             return Ok(HandleInputResult::SwitchToSkipAggregation);
         }
 
+        // --------------------------------------------------------------
+        // Step 4: Keep the partial table cache sized. Once it holds more
+        // groups than fit in cache, every insert misses; emitting its
+        // states and starting over costs nothing when keys are clustered,
+        // and when they are not the skip probe above turns the partial
+        // aggregate off.
+        // --------------------------------------------------------------
+        self.rows_since_flush += input_rows;
+        let groups = hash_table.building_group_count();
+        if self.group_values_soft_limit.is_none() && groups >= self.flush_limit {
+            // A table that has not halved its input since it started over
+            // gains from holding more groups, so let it grow instead
+            // (up to `MAX_PARTIAL_FLUSH_GROUPS`, after which it never starts over).
+            if self.rows_since_flush < 2 * groups {
+                self.flush_limit = self.flush_limit.saturating_mul(2);
+                if self.flush_limit > MAX_PARTIAL_FLUSH_GROUPS {
+                    self.flush_limit = usize::MAX;
+                }
+            } else {
+                self.rows_since_flush = 0;
+                return Ok(HandleInputResult::OOM);
+            }
+        }
+
         // -------------------------------------------------
-        // Step 4: Larger-than-memory execution (early emit)
+        // Step 5: Larger-than-memory execution (early emit)
         // -------------------------------------------------
         let resize_result = self.reservation.try_resize(hash_table.memory_size());
         match resize_result {
@@ -881,6 +914,18 @@ impl FinalHashAggregateStream {
         }
     }
 }
+
+fn partial_flush_groups() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("DF_PARTIAL_FLUSH_GROUPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096)
+    })
+}
+
+const MAX_PARTIAL_FLUSH_GROUPS: usize = 1 << 20;
 
 #[cfg(test)]
 mod tests {
