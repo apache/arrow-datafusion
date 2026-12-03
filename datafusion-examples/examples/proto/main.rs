@@ -8,7 +8,7 @@
 //!
 //! ## Usage
 //! ```bash
-//! cargo run --example proto -- [all|composed_extension_codec|expression_deduplication|extension_plan_registry]
+//! cargo run --example proto -- [all|composed_extension_codec|expression_deduplication|extension_crate|extension_plan_registry]
 //! ```
 //!
 //! Each subcommand runs a corresponding example:
@@ -20,11 +20,15 @@
 //! - `expression_deduplication`
 //!   (file: expression_deduplication.rs, desc: Example of expression caching/deduplication using the codec decorator pattern)
 //!
+//! - `extension_crate`
+//!   (file: extension_crate.rs, desc: A crate that ships a custom expression, plan and file source, and one function that registers them)
+//!
 //! - `extension_plan_registry`
 //!   (file: extension_plan_registry.rs, desc: Decode two crates' extension plans by name, with no composed codec)
 
 mod composed_extension_codec;
 mod expression_deduplication;
+mod extension_crate;
 mod extension_plan_registry;
 
 use datafusion::error::{DataFusionError, Result};
@@ -37,6 +41,7 @@ enum ExampleKind {
     All,
     ComposedExtensionCodec,
     ExpressionDeduplication,
+    ExtensionCrate,
     ExtensionPlanRegistry,
 }
 
@@ -61,6 +66,7 @@ impl ExampleKind {
             ExampleKind::ExpressionDeduplication => {
                 expression_deduplication::expression_deduplication()?
             }
+            ExampleKind::ExtensionCrate => extension_crate::extension_crate().await?,
             ExampleKind::ExtensionPlanRegistry => {
                 extension_plan_registry::extension_plan_registry()?
             }
