@@ -648,6 +648,13 @@ impl Optimizer {
         plan.check_invariants(InvariantLevel::Executable)
             .map_err(|e| e.context("Invalid input plan before LP Optimizers"))?;
 
+        // EXPLAIN PREPARE must also defer parameter-dependent fields until EXECUTE.
+        if let LogicalPlan::Statement(Statement::Prepare(prepare)) = &plan
+            && !prepare.input.get_parameter_names()?.is_empty()
+        {
+            return Ok(plan);
+        }
+
         let start_time = Instant::now();
         let options = config.options();
         let mut new_plan = plan;
