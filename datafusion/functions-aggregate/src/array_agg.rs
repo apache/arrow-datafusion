@@ -21,6 +21,7 @@ use arrow::row::{OwnedRow, Row, RowConverter, Rows, SortField};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 
 use datafusion_common::cast::as_list_array;
+use datafusion_common::datatype::FieldExt;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::scalar::copy_array_data;
@@ -110,7 +111,16 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        Ok(Field::new_list(self.name(), list_item_field(&arg_fields[0]), true).into())
+        Ok(Field::new_list(
+            self.name(),
+            arg_fields[0]
+                .as_ref()
+                .clone()
+                .into_list_item()
+                .with_nullable(true),
+            true,
+        )
+        .into())
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -119,7 +129,11 @@ impl AggregateUDFImpl for ArrayAgg {
                 Field::new_list(
                     format_state_name(args.name, "distinct_array_agg"),
                     // See COMMENTS.md to understand why nullable is set to true
-                    list_item_field(&args.input_fields[0]),
+                    args.input_fields[0]
+                        .as_ref()
+                        .clone()
+                        .into_list_item()
+                        .with_nullable(true),
                     true,
                 )
                 .into(),
@@ -130,7 +144,11 @@ impl AggregateUDFImpl for ArrayAgg {
             Field::new_list(
                 format_state_name(args.name, "array_agg"),
                 // See COMMENTS.md to understand why nullable is set to true
-                list_item_field(&args.input_fields[0]),
+                args.input_fields[0]
+                    .as_ref()
+                    .clone()
+                    .into_list_item()
+                    .with_nullable(true),
                 true,
             )
             .into(),
@@ -246,14 +264,6 @@ impl AggregateUDFImpl for ArrayAgg {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
-}
-
-fn list_item_field(field: &Field) -> FieldRef {
-    field
-        .clone()
-        .with_name(Field::LIST_FIELD_DEFAULT_NAME)
-        .with_nullable(true)
-        .into()
 }
 
 #[derive(Debug)]
