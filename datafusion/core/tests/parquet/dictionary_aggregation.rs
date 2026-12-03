@@ -28,16 +28,20 @@ use tempfile::tempdir;
 const VALUE: &str = "dictionary-value-dictionary-value";
 const OTHER_VALUE: &str = "second-dictionary-value-second-dictionary-value";
 const ROWS_PER_ROW_GROUP: usize = 150_000;
+const FILTER_ROWS_PER_ROW_GROUP: usize = 1_398_102;
 const FILE_COUNT: usize = 2;
 const QUERY: &str =
     "SELECT key, COUNT(*) AS count FROM t GROUP BY key ORDER BY key NULLS FIRST";
 // Keep this independent from the optimizer implementation so a policy change
 // must update both the fixture and its asserted eligibility evidence.
 const MIN_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST: usize = 4;
+const MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST: usize = 8;
 const MIN_AGGREGATE_VALUE_BYTES_FOR_TEST: usize = 8 * 1024 * 1024;
+const MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST: usize = 32 * 1024 * 1024;
+const FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST: usize = 12;
 const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST: usize = 10_000;
 
-fn write_dictionary_file(path: &Path) -> Result<()> {
+fn write_dictionary_file(path: &Path, rows_per_row_group: usize) -> Result<()> {
     let schema = Arc::new(parse_message_type(
         "message schema { OPTIONAL BYTE_ARRAY key; }",
     )?);
@@ -59,8 +63,8 @@ fn write_dictionary_file(path: &Path) -> Result<()> {
             .next_column()?
             .expect("test schema contains one column");
         let value = ByteArray::from(value);
-        let values = vec![value.clone(); ROWS_PER_ROW_GROUP - 1];
-        let mut definition_levels = vec![1; ROWS_PER_ROW_GROUP];
+        let values = vec![value.clone(); rows_per_row_group - 1];
+        let mut definition_levels = vec![1; rows_per_row_group];
         definition_levels[0] = 0;
         column
             .typed::<ByteArrayType>()
@@ -129,7 +133,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         .map(|index| partition_path.join(format!("part-{index}.parquet")))
         .collect::<Vec<_>>();
     for path in &paths {
-        write_dictionary_file(path)?;
+        write_dictionary_file(path, ROWS_PER_ROW_GROUP)?;
     }
 
     // Verify that the generated file carries every independent fact used by
@@ -389,5 +393,98 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         scan_details(&partition_filtered_plan),
         Some((DataType::Dictionary(_, _), FILE_COUNT))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn preserves_native_dictionary_for_profitable_filter_only() -> Result<()> {
+    let directory = tempdir()?;
+    let table_path = directory.path().join("table");
+    let partition_path = table_path.join("bucket=1");
+    create_dir_all(&partition_path)?;
+    let path = partition_path.join("part-0.parquet");
+    write_dictionary_file(&path, FILTER_ROWS_PER_ROW_GROUP)?;
+
+    let reader = SerializedFileReader::new(File::open(&path)?)?;
+    assert_eq!(reader.metadata().num_row_groups(), 2);
+    for (row_group, value) in [VALUE, OTHER_VALUE].into_iter().enumerate() {
+        let column = reader.metadata().row_group(row_group).column(0);
+        assert!(column.dictionary_page_offset().is_some());
+        assert!(column.page_encoding_stats_mask().is_some_and(|mask| {
+            mask.is_only(Encoding::PLAIN_DICTIONARY)
+                || mask.is_only(Encoding::RLE_DICTIONARY)
+        }));
+        let decoded_value_bytes = value.len() * (FILTER_ROWS_PER_ROW_GROUP - 1);
+        assert_eq!(
+            column.unencoded_byte_array_data_bytes(),
+            Some(decoded_value_bytes as i64)
+        );
+        let parquet_uncompressed_bytes = usize::try_from(column.uncompressed_size())
+            .expect("column size should fit usize");
+        assert!(
+            decoded_value_bytes
+                >= parquet_uncompressed_bytes
+                    * MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST,
+            "test row group must satisfy the filter decoded-to-Parquet byte ratio"
+        );
+    }
+    let total_rows = FILTER_ROWS_PER_ROW_GROUP * 2;
+    assert!(
+        total_rows * FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST
+            >= MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST
+    );
+    assert!(
+        (total_rows - 2) * FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST
+            < MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST,
+        "fixture should be the smallest equal-row-group input above the filter threshold"
+    );
+
+    let query = format!("SELECT COUNT(*) FROM t WHERE key = '{VALUE}'");
+    let runtime = Arc::new(RuntimeEnv::default());
+    let mut baseline_config = SessionConfig::new();
+    baseline_config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = false;
+    baseline_config.options_mut().execution.target_partitions = 1;
+    let baseline_ctx =
+        SessionContext::new_with_config_rt(baseline_config, Arc::clone(&runtime));
+    register_table(&baseline_ctx, &table_path).await?;
+    let baseline_plan = baseline_ctx
+        .sql(&query)
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(scan_details(&baseline_plan), Some((DataType::Utf8View, 1)));
+    let baseline_schema = baseline_plan.schema();
+    let baseline_batches = collect(baseline_plan, baseline_ctx.task_ctx()).await?;
+
+    let mut config = SessionConfig::new();
+    config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = true;
+    config.options_mut().execution.target_partitions = 1;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    register_table(&ctx, &table_path).await?;
+    let plan = ctx.sql(&query).await?.create_physical_plan().await?;
+    assert_eq!(plan.schema(), baseline_schema);
+    assert_eq!(
+        scan_details(&plan),
+        Some((
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            1,
+        ))
+    );
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(batches, baseline_batches);
+    assert_eq!(batches.len(), 1);
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT output should be Int64");
+    assert_eq!(count.len(), 1);
+    assert_eq!(count.value(0), (FILTER_ROWS_PER_ROW_GROUP - 1) as i64);
     Ok(())
 }

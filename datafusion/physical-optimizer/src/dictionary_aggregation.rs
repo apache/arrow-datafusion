@@ -2078,6 +2078,36 @@ mod tests {
     }
 
     #[test]
+    fn preserves_nonempty_output_metadata() -> Result<()> {
+        let field_metadata = HashMap::from([(
+            "field-metadata-key".to_string(),
+            "field-metadata-value".to_string(),
+        )]);
+        let schema_metadata = HashMap::from([(
+            "schema-metadata-key".to_string(),
+            "schema-metadata-value".to_string(),
+        )]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("measure", DataType::Int64, false),
+                Field::new("group_key", DataType::Utf8View, false)
+                    .with_metadata(field_metadata.clone()),
+            ],
+            schema_metadata.clone(),
+        ));
+        let plan = single_group_aggregate(profitable_scan(schema), 1)?;
+        let original_schema = plan.schema();
+        assert_eq!(original_schema.field(0).metadata(), &field_metadata);
+        assert_eq!(original_schema.metadata(), &schema_metadata);
+
+        let optimized = optimize(plan)?;
+        assert_eq!(optimized.schema(), original_schema);
+        assert_eq!(optimized.schema().field(0).metadata(), &field_metadata);
+        assert_eq!(optimized.schema().metadata(), &schema_metadata);
+        Ok(())
+    }
+
+    #[test]
     fn rewrites_all_applicable_nodes_after_preflight() -> Result<()> {
         use datafusion_physical_plan::union::UnionExec;
 
@@ -2995,6 +3025,11 @@ mod tests {
             &batch,
             vec![Some(true), Some(false), None],
         )?;
+        let optimized_again = optimize_filter(Arc::clone(&optimized))?;
+        assert!(
+            Arc::ptr_eq(&optimized_again, &optimized),
+            "filter-only dictionary rewrite should be idempotent"
+        );
         Ok(())
     }
 
