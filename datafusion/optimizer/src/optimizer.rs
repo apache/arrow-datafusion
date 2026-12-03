@@ -42,6 +42,7 @@ use crate::eliminate_outer_join::EliminateOuterJoin;
 use crate::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use crate::extract_leaf_expressions::{ExtractLeafExpressions, PushDownLeafProjections};
 use crate::filter_null_join_keys::FilterNullJoinKeys;
+use crate::materialize_common_subplans::MaterializeCommonSubplans;
 use crate::optimize_projections::OptimizeProjections;
 use crate::optimize_unions::OptimizeUnions;
 use crate::plan_signature::LogicalPlanSignature;
@@ -339,6 +340,7 @@ impl Optimizer {
             Arc::new(PushDownLeafProjections::new()),
             Arc::new(OptimizeProjections::new()),
             Arc::new(ReplaceFilterTop1::new()),
+            Arc::new(MaterializeCommonSubplans::new()),
         ];
 
         Self::with_rules(rules)
