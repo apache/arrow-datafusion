@@ -548,9 +548,34 @@ impl FileSource for MySource {
 }
 ```
 
-DataFusion does not decode the `extension` arms yet. Until it does, leave the
-new hook at its default (`Ok(None)`) and keep encoding and decoding the whole
-`DataSourceExec` or `DataSinkExec` in your `PhysicalExtensionCodec`.
+To decode the `extension` arm, implement
+`datafusion_datasource::source::ExtensionDataSourceFromProto` (for a
+`DataSource`) or `datafusion_datasource::file::ExtensionFileSourceFromProto`
+(for a `FileSource`), and register it in the decoding session's
+`ProtoDecoderRegistry`. The decoder receives the payload. A file source decoder
+also receives the scan's `TableSchema`. DataFusion rebuilds `DataSourceExec`
+and `FileScanConfig` around the decoded source.
+
+```rust,ignore
+impl ExtensionFileSourceFromProto for MySource {
+    const NAME: &'static str = "my_crate.MySource";
+
+    fn try_from_proto(
+        payload: &[u8],
+        table_schema: &TableSchema,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn FileSource>> {
+        MySource::decode(payload, table_schema.clone(), ctx)
+    }
+}
+
+let mut config = SessionConfig::new();
+config.update_extension(MySource::register_proto)?;
+```
+
+DataFusion does not decode the `DataSink` `extension` arm yet. Until it does,
+leave `DataSink::try_to_proto_sink` at its default (`Ok(None)`) and keep
+encoding and decoding the whole `DataSinkExec` in your `PhysicalExtensionCodec`.
 [Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
 decoder work.
 
