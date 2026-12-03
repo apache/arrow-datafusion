@@ -107,9 +107,11 @@ impl NotIn {
         let output = match (join_type, partition_mode) {
             (JoinType::LeftAnti, _) => Some(NotInOutput::Rows),
             (JoinType::LeftMark, _) => Some(NotInOutput::Mark),
-            // `PartitionMode::CollectLeft` is safe because `RightAnti` is
-            // probe-driven: every probe row sees the whole build side.
-            (JoinType::RightAnti, PartitionMode::CollectLeft) => None,
+            // `Auto` is allowed while choosing the build side; mode selection
+            // must resolve it to `CollectLeft` before execution.
+            (JoinType::RightAnti, PartitionMode::CollectLeft | PartitionMode::Auto) => {
+                None
+            }
             _ => {
                 return plan_err!(
                     "null_aware can only be true for LeftAnti joins and RightAnti joins with `CollectLeft` `PartitionMode`, or LeftMark joins, got {join_type} with {partition_mode}"

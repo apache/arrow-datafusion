@@ -1065,7 +1065,7 @@ async fn test_hash_join_swap_on_joins_with_projections(
     )?);
 
     let swapped = join
-        .swap_inputs(PartitionMode::Partitioned)
+        .swap_inputs()
         .expect("swap_hash_join must support joins with projections");
     let swapped_join = swapped
         .downcast_ref::<HashJoinExec>()

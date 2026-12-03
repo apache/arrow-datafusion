@@ -2575,7 +2575,7 @@ mod tests {
         )?;
         // Swapping the inputs turns the join into a right join with the same
         // output columns.
-        let swapped = join.swap_inputs(PartitionMode::CollectLeft)?;
+        let swapped = join.swap_inputs()?;
         let registry =
             StatisticsRegistry::with_providers(vec![Arc::new(JoinStatisticsProvider)]);
         // The preserved key keeps its 20 NULLs only as an estimate, since

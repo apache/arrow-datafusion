@@ -4489,6 +4489,10 @@ physical_plan
 ## RIGHT JOIN w/ LIMIT
 ######
 
+# Keep a physical right join to exercise its limit pushdown.
+statement ok
+set datafusion.optimizer.join_reordering = false;
+
 query II
 select * from t1 RIGHT JOIN t2 ON t1.a = t2.b LIMIT 2;
 ----
@@ -4517,6 +4521,9 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@0, b@0)], fetch=2
 02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/joins/t1.csv]]}, projection=[a], file_type=csv, has_header=true
 03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/joins/t2.csv]]}, projection=[b], limit=2, file_type=csv, has_header=true
+
+statement ok
+reset datafusion.optimizer.join_reordering;
 
 ######
 ## FULL JOIN w/ LIMIT
