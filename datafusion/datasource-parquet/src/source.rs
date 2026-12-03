@@ -14,6 +14,7 @@ use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
+use crate::schema_coercion::dictionary_reads_enabled;
 use arrow_schema::Fields;
 use arrow_schema::extension::ExtensionType;
 use arrow_schema::{DataType, Field};
@@ -647,10 +648,12 @@ impl FileSource for ParquetSource {
             encryption_factory: self.get_encryption_factory_with_config(),
             max_predicate_cache_size: self.max_predicate_cache_size(),
             max_in_list_size: self.max_in_list_size(),
-            enable_rle_to_dictionary: self
-                .table_parquet_options
-                .global
-                .enable_rle_to_dictionary,
+            enable_rle_to_dictionary: dictionary_reads_enabled(
+                self.table_parquet_options.global.enable_rle_to_dictionary,
+                self.table_parquet_options
+                    .global
+                    .dictionary_read_max_distinct_values,
+            ),
             row_group_range_assignment: self
                 .table_parquet_options
                 .global
@@ -1128,18 +1131,17 @@ impl FileSource for ParquetSource {
         )
     }
 
-    /// Emit a `ParquetScan` node wrapping the shared base config plus the
-    /// Parquet-specific pushdown predicate and `TableParquetOptions`.
+    /// Emit a `ParquetSourceNode` carrying the Parquet-specific pushdown
+    /// predicate and `TableParquetOptions`.
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_file_source(
         &self,
-        base: &FileScanConfig,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> datafusion_common::Result<
-        Option<datafusion_proto_models::protobuf::PhysicalPlanNode>,
+        Option<datafusion_proto_models::protobuf::FileSourceNode>,
     > {
         use datafusion_proto_models::protobuf;
-        use protobuf::physical_plan_node::PhysicalPlanType;
+        use protobuf::file_source_node::FileSourceType;
 
         let Self {
             table_parquet_options,
@@ -1190,8 +1192,7 @@ impl FileSource for ParquetSource {
             .map(|hint| usize_to_wire(hint, "ParquetSource", "metadata_size_hint"))
             .transpose()?;
 
-        let node = protobuf::ParquetScanExecNode {
-            base_conf: Some(base.try_to_proto(ctx)?),
+        let node = protobuf::ParquetSourceNode {
             predicate,
             parquet_options: Some(table_parquet_options.try_into()?),
             sort_order_for_reorder,
@@ -1199,54 +1200,41 @@ impl FileSource for ParquetSource {
             reverse_rows: *reverse_rows,
             metadata_size_hint,
         };
-        Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(PhysicalPlanType::ParquetScan(node)),
+        Ok(Some(protobuf::FileSourceNode {
+            file_source_type: Some(FileSourceType::Parquet(node)),
         }))
     }
 }
 
 #[cfg(feature = "proto")]
 impl ParquetSource {
-    /// Reconstructs a `DataSourceExec` from a protobuf `ParquetScan`.
+    /// Reconstructs a `ParquetSource` from its protobuf representation.
+    /// `base` is the enclosing scan's shared config, used for the table
+    /// schema, the predicate's schema and the object store.
     ///
     /// Rebuilds the reader factory from the decode context because it is not serialized.
     /// Encryption factories and crypto options are not serialized or restored;
     /// plans that rely on them require custom handling.
-    pub fn try_from_proto(
-        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
+    pub fn try_from_proto_file_source(
+        node: &datafusion_proto_models::protobuf::ParquetSourceNode,
+        base_conf: &datafusion_proto_models::protobuf::FileScanExecConf,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
-    ) -> datafusion_common::Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
+    ) -> datafusion_common::Result<Arc<dyn FileSource>> {
         use crate::CachedParquetFileReaderFactory;
         use arrow::datatypes::Schema;
         use datafusion_common::config::TableParquetOptions;
         use datafusion_datasource::file_scan_config::FileScanConfig;
-        use datafusion_datasource::source::DataSourceExec;
         use datafusion_execution::object_store::ObjectStoreUrl;
         use datafusion_proto_models::protobuf;
 
-        let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
-            &node.physical_plan_type
-        else {
-            return datafusion_common::internal_err!(
-                "PhysicalPlanNode is not a ParquetScan"
-            );
-        };
-
-        let protobuf::ParquetScanExecNode {
-            base_conf,
+        let protobuf::ParquetSourceNode {
             predicate,
             parquet_options,
             sort_order_for_reorder,
             reverse_row_groups,
             reverse_rows,
             metadata_size_hint,
-        } = scan;
-
-        let base_conf = base_conf.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
-                "ParquetScanExecNode is missing required field 'base_conf'"
-            )
-        })?;
+        } = node;
 
         let schema: Arc<Schema> = Arc::new(
             base_conf
@@ -1325,9 +1313,7 @@ impl ParquetSource {
         if let Some(predicate) = predicate {
             source = source.with_predicate(predicate);
         }
-        let base_config =
-            FileScanConfig::try_from_proto(base_conf, ctx, Arc::new(source))?;
-        Ok(DataSourceExec::from_data_source(base_config))
+        Ok(Arc::new(source))
     }
 }
 
@@ -1516,6 +1502,107 @@ mod tests {
 
         assert!(source.reverse_row_groups());
         assert!(source.filter().is_some());
+    }
+
+    #[test]
+    fn parquet_file_reader_factory_downcasts_to_concrete_type() {
+        use crate::CachedParquetFileReaderFactory;
+        use datafusion_datasource::PartitionedFile;
+        use datafusion_execution::cache::cache_manager::FileMetadataCache;
+        use datafusion_execution::cache::default_cache::DefaultCache;
+        use object_store::memory::InMemory;
+        use parquet::arrow::async_reader::AsyncFileReader;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let source = ParquetSource::new(Arc::new(Schema::empty()))
+            .with_parquet_file_reader_factory(Arc::new(
+                DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            ));
+        let factory = source.parquet_file_reader_factory().unwrap();
+        assert!(factory.is::<DefaultParquetFileReaderFactory>());
+        assert!(
+            factory
+                .downcast_ref::<DefaultParquetFileReaderFactory>()
+                .is_some()
+        );
+        assert!(
+            factory
+                .downcast_ref::<CachedParquetFileReaderFactory>()
+                .is_none()
+        );
+
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024));
+        let source = ParquetSource::new(Arc::new(Schema::empty()))
+            .with_parquet_file_reader_factory(Arc::new(
+                CachedParquetFileReaderFactory::new(Arc::clone(&store), cache),
+            ));
+        let factory = source.parquet_file_reader_factory().unwrap();
+        assert!(factory.is::<CachedParquetFileReaderFactory>());
+        assert!(
+            factory
+                .downcast_ref::<CachedParquetFileReaderFactory>()
+                .is_some()
+        );
+        assert!(
+            factory
+                .downcast_ref::<DefaultParquetFileReaderFactory>()
+                .is_none()
+        );
+
+        // A custom factory whose Debug output resembles a built-in factory.
+        // Verifies that concrete-type downcasting avoids false-positive matches
+        // from Debug substring checks (issue #26633).
+        struct CustomParquetFileReaderFactory {
+            store: Arc<dyn ObjectStore>,
+        }
+
+        impl Debug for CustomParquetFileReaderFactory {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("DefaultParquetFileReaderFactory")
+                    .field("store", &self.store)
+                    .finish()
+            }
+        }
+
+        impl ParquetFileReaderFactory for CustomParquetFileReaderFactory {
+            fn create_reader(
+                &self,
+                _partition_index: usize,
+                _partitioned_file: PartitionedFile,
+                _metadata_size_hint: Option<usize>,
+                _metrics: &ExecutionPlanMetricsSet,
+            ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>> {
+                unimplemented!()
+            }
+        }
+
+        let custom_factory = Arc::new(CustomParquetFileReaderFactory { store });
+        assert!(
+            format!("{custom_factory:?}")
+                .starts_with("DefaultParquetFileReaderFactory { store:")
+        );
+
+        let source = ParquetSource::new(Arc::new(Schema::empty()))
+            .with_parquet_file_reader_factory(custom_factory);
+        let factory = source.parquet_file_reader_factory().unwrap();
+        assert!(!factory.is::<DefaultParquetFileReaderFactory>());
+        assert!(!factory.is::<CachedParquetFileReaderFactory>());
+        assert!(
+            factory
+                .downcast_ref::<DefaultParquetFileReaderFactory>()
+                .is_none()
+        );
+        assert!(
+            factory
+                .downcast_ref::<CachedParquetFileReaderFactory>()
+                .is_none()
+        );
+        assert!(factory.is::<CustomParquetFileReaderFactory>());
+        assert!(
+            factory
+                .downcast_ref::<CustomParquetFileReaderFactory>()
+                .is_some()
+        );
     }
 
     /// Render a `ParquetSource`'s `fmt_extra` output as a `String` for

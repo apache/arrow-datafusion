@@ -1755,6 +1755,9 @@ impl serde::Serialize for CsvOptions {
         if !self.ignore_trailing_whitespace.is_empty() {
             len += 1;
         }
+        if !self.match_columns_by_header.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion_common.CsvOptions", len)?;
         if !self.has_header.is_empty() {
             #[allow(clippy::needless_borrow)]
@@ -1850,6 +1853,11 @@ impl serde::Serialize for CsvOptions {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("ignoreTrailingWhitespace", pbjson::private::base64::encode(&self.ignore_trailing_whitespace).as_str())?;
         }
+        if !self.match_columns_by_header.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("matchColumnsByHeader", pbjson::private::base64::encode(&self.match_columns_by_header).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -1898,6 +1906,8 @@ impl<'de> serde::Deserialize<'de> for CsvOptions {
             "ignoreLeadingWhitespace",
             "ignore_trailing_whitespace",
             "ignoreTrailingWhitespace",
+            "match_columns_by_header",
+            "matchColumnsByHeader",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -1924,6 +1934,7 @@ impl<'de> serde::Deserialize<'de> for CsvOptions {
             QuoteStyle,
             IgnoreLeadingWhitespace,
             IgnoreTrailingWhitespace,
+            MatchColumnsByHeader,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -1967,6 +1978,7 @@ impl<'de> serde::Deserialize<'de> for CsvOptions {
                             "quoteStyle" | "quote_style" => Ok(GeneratedField::QuoteStyle),
                             "ignoreLeadingWhitespace" | "ignore_leading_whitespace" => Ok(GeneratedField::IgnoreLeadingWhitespace),
                             "ignoreTrailingWhitespace" | "ignore_trailing_whitespace" => Ok(GeneratedField::IgnoreTrailingWhitespace),
+                            "matchColumnsByHeader" | "match_columns_by_header" => Ok(GeneratedField::MatchColumnsByHeader),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2008,6 +2020,7 @@ impl<'de> serde::Deserialize<'de> for CsvOptions {
                 let mut quote_style__ = None;
                 let mut ignore_leading_whitespace__ = None;
                 let mut ignore_trailing_whitespace__ = None;
+                let mut match_columns_by_header__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::HasHeader => {
@@ -2168,6 +2181,14 @@ impl<'de> serde::Deserialize<'de> for CsvOptions {
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::MatchColumnsByHeader => {
+                            if match_columns_by_header__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("matchColumnsByHeader"));
+                            }
+                            match_columns_by_header__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(CsvOptions {
@@ -2193,6 +2214,7 @@ impl<'de> serde::Deserialize<'de> for CsvOptions {
                     quote_style: quote_style__.unwrap_or_default(),
                     ignore_leading_whitespace: ignore_leading_whitespace__.unwrap_or_default(),
                     ignore_trailing_whitespace: ignore_trailing_whitespace__.unwrap_or_default(),
+                    match_columns_by_header: match_columns_by_header__.unwrap_or_default(),
                 })
             }
         }
@@ -6520,6 +6542,9 @@ impl serde::Serialize for ParquetOptions {
         if self.enable_rle_to_dictionary {
             len += 1;
         }
+        if self.dictionary_read_max_distinct_values.is_some() {
+            len += 1;
+        }
         if !self.created_by.is_empty() {
             len += 1;
         }
@@ -6656,6 +6681,11 @@ impl serde::Serialize for ParquetOptions {
         }
         if self.enable_rle_to_dictionary {
             struct_ser.serialize_field("enableRleToDictionary", &self.enable_rle_to_dictionary)?;
+        }
+        if let Some(v) = self.dictionary_read_max_distinct_values.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("dictionaryReadMaxDistinctValues", ToString::to_string(&v).as_str())?;
         }
         if !self.created_by.is_empty() {
             struct_ser.serialize_field("createdBy", &self.created_by)?;
@@ -6825,6 +6855,8 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
             "rowGroupRangeAssignment",
             "enable_rle_to_dictionary",
             "enableRleToDictionary",
+            "dictionary_read_max_distinct_values",
+            "dictionaryReadMaxDistinctValues",
             "created_by",
             "createdBy",
             "content_defined_chunking",
@@ -6882,6 +6914,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
             MaxInListSize,
             RowGroupRangeAssignment,
             EnableRleToDictionary,
+            DictionaryReadMaxDistinctValues,
             CreatedBy,
             ContentDefinedChunking,
             MetadataSizeHint,
@@ -6943,6 +6976,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             "maxInListSize" | "max_in_list_size" => Ok(GeneratedField::MaxInListSize),
                             "rowGroupRangeAssignment" | "row_group_range_assignment" => Ok(GeneratedField::RowGroupRangeAssignment),
                             "enableRleToDictionary" | "enable_rle_to_dictionary" => Ok(GeneratedField::EnableRleToDictionary),
+                            "dictionaryReadMaxDistinctValues" | "dictionary_read_max_distinct_values" => Ok(GeneratedField::DictionaryReadMaxDistinctValues),
                             "createdBy" | "created_by" => Ok(GeneratedField::CreatedBy),
                             "contentDefinedChunking" | "content_defined_chunking" => Ok(GeneratedField::ContentDefinedChunking),
                             "metadataSizeHint" | "metadata_size_hint" => Ok(GeneratedField::MetadataSizeHint),
@@ -7002,6 +7036,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                 let mut max_in_list_size__ = None;
                 let mut row_group_range_assignment__ = None;
                 let mut enable_rle_to_dictionary__ = None;
+                let mut dictionary_read_max_distinct_values__ = None;
                 let mut created_by__ = None;
                 let mut content_defined_chunking__ = None;
                 let mut metadata_size_hint_opt__ = None;
@@ -7185,6 +7220,14 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             }
                             enable_rle_to_dictionary__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::DictionaryReadMaxDistinctValues => {
+                            if dictionary_read_max_distinct_values__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dictionaryReadMaxDistinctValues"));
+                            }
+                            dictionary_read_max_distinct_values__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                         GeneratedField::CreatedBy => {
                             if created_by__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("createdBy"));
@@ -7303,6 +7346,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                     max_in_list_size: max_in_list_size__.unwrap_or_default(),
                     row_group_range_assignment: row_group_range_assignment__.unwrap_or_default(),
                     enable_rle_to_dictionary: enable_rle_to_dictionary__.unwrap_or_default(),
+                    dictionary_read_max_distinct_values: dictionary_read_max_distinct_values__,
                     created_by: created_by__.unwrap_or_default(),
                     content_defined_chunking: content_defined_chunking__,
                     metadata_size_hint_opt: metadata_size_hint_opt__,

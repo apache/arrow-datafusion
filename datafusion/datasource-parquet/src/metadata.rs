@@ -7,15 +7,16 @@
 
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
+use crate::schema_coercion::{dictionary_reads_enabled, promote_dictionary_columns};
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
 use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{and, sum};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
-    ColumnStatistics, DataFusionError, HashMap, HashSet, Result, ScalarValue, Statistics,
+    ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
     internal_datafusion_err,
 };
 use datafusion_execution::cache::cache_manager::{
@@ -30,15 +31,16 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::parquet_to_arrow_schema;
+use parquet::arrow::{ArrowSchemaConverter, parquet_column, parquet_to_arrow_schema};
 use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-    RowGroupMetaData, SortingColumn,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Minimum fraction of row groups that must report NDV statistics for the
@@ -46,11 +48,98 @@ use std::sync::Arc;
 /// would be too unreliable otherwise.
 const PARTIAL_NDV_THRESHOLD: f64 = 0.75;
 
+fn dictionary_promotion_candidates(
+    metadata: &ParquetMetaData,
+    schema_descr: &SchemaDescriptor,
+    max_distinct_values: Option<usize>,
+) -> HashSet<String> {
+    (0..schema_descr.num_columns())
+        .filter_map(|col_idx| {
+            let column = schema_descr.column(col_idx);
+            let parts = column.path().parts();
+            if parts.len() != 1 {
+                return None;
+            }
+
+            let row_groups = metadata.row_groups();
+            let eligible = match max_distinct_values {
+                None => row_groups
+                    .iter()
+                    .any(|rg| rg.column(col_idx).dictionary_page_offset().is_some()),
+                Some(max) => row_groups
+                    .iter()
+                    .try_fold(0_u128, |upper_bound, row_group| {
+                        let row_count = u64::try_from(row_group.num_rows()).ok()?;
+                        let column = row_group.column(col_idx);
+                        // A chunk whose dictionary outgrew the writer's page limit
+                        // continues in PLAIN pages, and reads slower as a dictionary
+                        // than as plain values.
+                        let all_dictionary_pages = column
+                            .dictionary_page_offset()
+                            .is_some()
+                            && column.page_encoding_stats_mask().is_some_and(|mask| {
+                                mask.is_only(parquet::basic::Encoding::RLE_DICTIONARY)
+                                    || mask.is_only(
+                                        parquet::basic::Encoding::PLAIN_DICTIONARY,
+                                    )
+                            });
+                        if row_count > 0 && !all_dictionary_pages {
+                            return None;
+                        }
+                        // Non-null row counts bound missing NDVs when available,
+                        // and summing deliberately counts values repeated across
+                        // row groups more than once.
+                        let estimate = column
+                            .statistics()
+                            .and_then(|stats| {
+                                stats.distinct_count_opt().or_else(|| {
+                                    stats
+                                        .null_count_opt()
+                                        .and_then(|nulls| row_count.checked_sub(nulls))
+                                })
+                            })
+                            .unwrap_or(row_count);
+                        Some(upper_bound.saturating_add(estimate as u128))
+                    })
+                    .is_some_and(|upper_bound| upper_bound <= max as u128),
+            };
+            eligible.then(|| parts[0].clone())
+        })
+        .collect()
+}
+
 fn requires_unsigned_byte_array_order(column: &ColumnDescriptor) -> bool {
     matches!(
         column.physical_type(),
         PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
     ) && column.sort_order() != SortOrder::SIGNED
+}
+
+/// Whether a row group statistics entry without a `null_count` means zero.
+///
+/// parquet-rs before 53.1.0 left out `null_count` when it was zero
+/// (<https://github.com/apache/arrow-rs/pull/6490>), so for those writers a
+/// missing count is zero. For any other writer, or an unparsable `created_by`,
+/// it is unknown.
+pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool {
+    let Some((writer, version)) = file_metadata
+        .created_by()
+        .and_then(|created_by| created_by.split_once(" version "))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', ' ', '-']).map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match writer {
+        "parquet-rs" => (major, minor) < (53, 1),
+        // DataFusion 42.1.0 was the first release to require parquet >= 53.1.0.
+        // A 42.0.x build may have resolved a newer parquet, but such a writer
+        // never omits a count, so a missing count still means zero.
+        "datafusion" => (major, minor) < (42, 1),
+        _ => false,
+    }
 }
 
 /// Whether a column's min/max bounds lack a comparison order matching Arrow's.
@@ -142,6 +231,8 @@ pub struct DFParquetMetadata<'a> {
     pub coerce_int96_tz: Option<Arc<str>>,
     /// If true, promote string/binary columns with dictionary pages to `Dictionary(Int32, ...)`.
     enable_rle_to_dictionary: bool,
+    /// Optional upper estimate for dictionary column cardinality.
+    dictionary_read_max_distinct_values: Option<usize>,
 }
 
 impl<'a> DFParquetMetadata<'a> {
@@ -160,12 +251,22 @@ impl<'a> DFParquetMetadata<'a> {
             coerce_int96: None,
             coerce_int96_tz: None,
             enable_rle_to_dictionary: false,
+            dictionary_read_max_distinct_values: None,
         }
     }
 
     /// Promote string/binary columns with dictionary pages to `Dictionary(Int32, ...)`.
     pub fn with_enable_rle_to_dictionary(mut self, enable: bool) -> Self {
         self.enable_rle_to_dictionary = enable;
+        self
+    }
+
+    /// Set the estimated dictionary cardinality cap; `None` preserves legacy behavior.
+    pub fn with_dictionary_read_max_distinct_values(
+        mut self,
+        max_distinct_values: Option<usize>,
+    ) -> Self {
+        self.dictionary_read_max_distinct_values = max_distinct_values;
         self
     }
 
@@ -447,63 +548,17 @@ impl<'a> DFParquetMetadata<'a> {
             })
             .unwrap_or(schema);
 
-        let schema = if self.enable_rle_to_dictionary {
+        let schema = if dictionary_reads_enabled(
+            self.enable_rle_to_dictionary,
+            self.dictionary_read_max_distinct_values,
+        ) {
             let schema_descr = file_metadata.schema_descr();
-            // Top-level columns that have a dictionary page in at least one row group.
-            let dict_cols: HashSet<String> = metadata
-                .row_groups()
-                .iter()
-                .flat_map(|rg| {
-                    rg.columns()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(col_idx, col)| {
-                            col.dictionary_page_offset()?;
-                            let col_desc = schema_descr.column(col_idx);
-                            let parts = col_desc.path().parts();
-                            // Skip nested columns: their leaf name doesn't match the
-                            // Arrow top-level field name.
-                            (parts.len() == 1).then(|| parts[0].clone())
-                        })
-                })
-                .collect();
-            if dict_cols.is_empty() {
-                schema
-            } else {
-                let promoted: Vec<_> = schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        if !dict_cols.contains(field.name()) {
-                            return Arc::clone(field);
-                        }
-                        let dict_value_type = match field.data_type() {
-                            DataType::Utf8 => Some(DataType::Utf8),
-                            DataType::LargeUtf8 => Some(DataType::LargeUtf8),
-                            DataType::Binary => Some(DataType::Binary),
-                            DataType::LargeBinary => Some(DataType::LargeBinary),
-                            _ => None,
-                        };
-                        dict_value_type.map_or_else(
-                            || Arc::clone(field),
-                            |value_type| {
-                                Arc::new(
-                                    Field::new(
-                                        field.name(),
-                                        DataType::Dictionary(
-                                            Box::new(DataType::Int32),
-                                            Box::new(value_type),
-                                        ),
-                                        field.is_nullable(),
-                                    )
-                                    .with_metadata(field.metadata().clone()),
-                                )
-                            },
-                        )
-                    })
-                    .collect();
-                Schema::new_with_metadata(promoted, schema.metadata().clone())
-            }
+            let dict_cols = dictionary_promotion_candidates(
+                &metadata,
+                schema_descr,
+                self.dictionary_read_max_distinct_values,
+            );
+            promote_dictionary_columns(&schema, &dict_cols).unwrap_or(schema)
         } else {
             schema
         };
@@ -588,6 +643,7 @@ impl<'a> DFParquetMetadata<'a> {
         statistics.num_rows = Precision::Exact(num_rows);
 
         let file_metadata = metadata.file_metadata();
+        let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
         let mut physical_file_schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
@@ -621,10 +677,13 @@ impl<'a> DFParquetMetadata<'a> {
                 .for_each(|(idx, field)| {
                     match leaf_resolver.converter(field.name()) {
                         Ok(stats_converter) => {
-                            // An omitted count must not become an exact zero in
-                            // file statistics used for pruning and aggregates.
-                            let stats_converter =
-                                stats_converter.with_missing_null_counts_as_zero(false);
+                            // A missing count is zero only for writers that omitted
+                            // zero counts; otherwise it stays unknown, so file
+                            // statistics never report a guessed exact zero.
+                            let stats_converter = stats_converter
+                                .with_missing_null_counts_as_zero(
+                                    missing_null_counts_as_zero,
+                                );
                             let parquet_index = stats_converter.parquet_column_index();
                             if parquet_index.is_some_and(|index| {
                                 has_untrusted_min_max_order(
@@ -1121,12 +1180,13 @@ impl FileMetadata for CachedParquetMetaData {
 ///
 /// Returns `Ok(None)` if the referenced column is not in `writer_schema`, such as a
 /// hive partition column that is removed before writing the Parquet file. Returns
-/// `Err` if the expression is not a simple column reference or references a column
-/// outside `input_schema`.
+/// `Err` if the expression is not a simple column reference, references a column
+/// outside `input_schema`, or references a nested column.
 pub(crate) fn sort_expr_to_sorting_column(
     sort_expr: &PhysicalSortExpr,
     input_schema: &Schema,
     writer_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
 ) -> Result<Option<SortingColumn>> {
     let column = sort_expr.expr.downcast_ref::<Column>().ok_or_else(|| {
         DataFusionError::Plan(format!(
@@ -1144,14 +1204,25 @@ pub(crate) fn sort_expr_to_sorting_column(
             input_schema.fields().len()
         )
     })?;
-    let Some((writer_index, _)) = writer_schema.column_with_name(input_field.name())
-    else {
+    if writer_schema.column_with_name(input_field.name()).is_none() {
         return Ok(None);
+    }
+
+    // `column_idx` is a Parquet leaf column index, which differs from the Arrow
+    // field index when an earlier field is nested, such as a struct.
+    let Some((leaf_index, _)) =
+        parquet_column(parquet_schema, writer_schema, input_field.name())
+    else {
+        return Err(DataFusionError::Plan(format!(
+            "Parquet sorting_columns only supports primitive columns, \
+                 but got nested column: {}",
+            input_field.name()
+        )));
     };
 
-    let column_idx: i32 = writer_index.try_into().map_err(|_| {
+    let column_idx: i32 = leaf_index.try_into().map_err(|_| {
         DataFusionError::Plan(format!(
-            "Column index {writer_index} is too large to be represented as i32"
+            "Column index {leaf_index} is too large to be represented as i32"
         ))
     })?;
 
@@ -1165,18 +1236,24 @@ pub(crate) fn sort_expr_to_sorting_column(
 /// Convert a [`LexOrdering`] to `Vec<SortingColumn>` for Parquet.
 ///
 /// Columns that are not present in `writer_schema` are omitted from the resulting
-/// metadata. Returns `Err` if any expression is not a simple column reference or
-/// references a column outside `input_schema`.
+/// metadata. Returns `Err` if any expression is not a simple column reference,
+/// references a column outside `input_schema`, or references a nested column.
 pub(crate) fn lex_ordering_to_sorting_columns(
     ordering: &LexOrdering,
     input_schema: &Schema,
     writer_schema: &Schema,
 ) -> Result<Vec<SortingColumn>> {
+    let parquet_schema = ArrowSchemaConverter::new().convert(writer_schema)?;
     ordering
         .iter()
         .filter_map(|sort_expr| {
-            sort_expr_to_sorting_column(sort_expr, input_schema, writer_schema)
-                .transpose()
+            sort_expr_to_sorting_column(
+                sort_expr,
+                input_schema,
+                writer_schema,
+                &parquet_schema,
+            )
+            .transpose()
         })
         .collect()
 }
@@ -1253,7 +1330,7 @@ mod tests {
     use super::*;
     use arrow::array::Int32Array;
     use arrow::compute::SortOptions;
-    use arrow::datatypes::Field;
+    use arrow::datatypes::{Field, Fields};
 
     #[test]
     fn test_lex_ordering_to_sorting_columns_uses_writer_schema() -> Result<()> {
@@ -1300,6 +1377,49 @@ mod tests {
                 },
             ]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_lex_ordering_to_sorting_columns_uses_leaf_index() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new(
+                "st",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("y", DataType::Int32, true),
+                ])),
+                true,
+            ),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+
+        // The struct takes leaves 0 and 1, so `b` is leaf 3, not field 2
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("b", 2)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let sorting_columns =
+            lex_ordering_to_sorting_columns(&ordering, &schema, &schema)?;
+        assert_eq!(
+            sorting_columns,
+            vec![SortingColumn {
+                column_idx: 3,
+                descending: false,
+                nulls_first: true,
+            }]
+        );
+
+        // A nested column can't be a Parquet sorting column
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("st", 0)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        assert!(lex_ordering_to_sorting_columns(&ordering, &schema, &schema).is_err());
 
         Ok(())
     }
@@ -1420,6 +1540,20 @@ mod tests {
             column_stats: Vec<Option<ParquetStatistics>>,
             num_rows: i64,
         ) -> RowGroupMetaData {
+            create_row_group_with_stats_and_dictionary_page(
+                schema_descr,
+                column_stats,
+                num_rows,
+                None,
+            )
+        }
+
+        fn create_row_group_with_stats_and_dictionary_page(
+            schema_descr: &Arc<SchemaDescriptor>,
+            column_stats: Vec<Option<ParquetStatistics>>,
+            num_rows: i64,
+            dictionary_page_offset: Option<i64>,
+        ) -> RowGroupMetaData {
             let columns: Vec<ColumnChunkMetaData> = column_stats
                 .into_iter()
                 .enumerate()
@@ -1429,7 +1563,18 @@ mod tests {
                     if let Some(s) = stats {
                         builder = builder.set_statistics(s);
                     }
-                    builder.set_num_values(num_rows).build().unwrap()
+                    if dictionary_page_offset.is_some() {
+                        builder = builder.set_page_encoding_stats_mask(
+                            parquet::basic::EncodingMask::new_from_encodings(
+                                [parquet::basic::Encoding::RLE_DICTIONARY].iter(),
+                            ),
+                        );
+                    }
+                    builder
+                        .set_num_values(num_rows)
+                        .set_dictionary_page_offset(dictionary_page_offset)
+                        .build()
+                        .unwrap()
                 })
                 .collect();
 
@@ -1458,6 +1603,43 @@ mod tests {
             );
 
             ParquetMetaData::new(file_meta, row_groups)
+        }
+
+        #[test]
+        fn dictionary_promotion_uses_non_null_count_for_missing_ndv() {
+            let schema_descr = create_schema_descr(1);
+            let row_groups = vec![
+                create_row_group_with_stats_and_dictionary_page(
+                    &schema_descr,
+                    vec![Some(ParquetStatistics::int32(
+                        Some(1),
+                        Some(2),
+                        Some(2),
+                        Some(0),
+                        false,
+                    ))],
+                    2,
+                    Some(0),
+                ),
+                create_row_group_with_stats_and_dictionary_page(
+                    &schema_descr,
+                    vec![Some(ParquetStatistics::int32(
+                        None,
+                        None,
+                        None,
+                        Some(2),
+                        false,
+                    ))],
+                    2,
+                    Some(0),
+                ),
+            ];
+            let metadata = create_parquet_metadata(Arc::clone(&schema_descr), row_groups);
+
+            assert_eq!(
+                dictionary_promotion_candidates(&metadata, &schema_descr, Some(2)),
+                HashSet::from(["col_0".to_string()])
+            );
         }
 
         #[test]
@@ -1494,6 +1676,43 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(statistics.column_statistics[0].null_count, expected);
+            }
+        }
+
+        #[test]
+        fn test_missing_null_counts_are_zero_by_writer() {
+            for (created_by, expected) in [
+                (Some("parquet-rs version 53.0.0"), true),
+                (Some("parquet-rs version 52.2.0"), true),
+                (Some("parquet-rs version 53.0.0-SNAPSHOT"), true),
+                (Some("parquet-rs version 53.1.0"), false),
+                (Some("parquet-rs version 54.0.0"), false),
+                (Some("datafusion version 42.0.0"), true),
+                (Some("datafusion version 42.1.0"), false),
+                (Some("datafusion version 56.0.0"), false),
+                (Some("parquet-mr version 1.13.1 (build abc)"), false),
+                (Some("parquet-cpp-arrow version 53.0.0"), false),
+                (Some("impala version 4.0.0"), false),
+                (Some("parquet-rs 53.0.0"), false),
+                (Some("parquet-rs version unknown"), false),
+                (Some("parquet-rs version 53"), false),
+                (Some("custom writer"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let file_metadata = FileMetaData::new(
+                    1,
+                    0,
+                    created_by.map(str::to_owned),
+                    None,
+                    create_schema_descr(1),
+                    None,
+                );
+                assert_eq!(
+                    missing_null_counts_are_zero(&file_metadata),
+                    expected,
+                    "created_by: {created_by:?}"
+                );
             }
         }
 

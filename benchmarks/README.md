@@ -138,10 +138,10 @@ For TPC-H
 ./benchmarks/compare_tpch.sh main mybranch
 ```
 
-For TPC-DS. 
-To get data in `DATA_DIR` for TPCDS, please follow instructions in `./benchmarks/bench.sh data tcpds` 
+For TPC-DS, first generate the data with `./benchmarks/bench.sh data tpcds`
+
 ```shell
-DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/ ./benchmarks/compare_tpcds.sh main mybranch
+./benchmarks/compare_tpcds.sh main mybranch
 ```
 
 Alternatively, you can compare manually following the example below
@@ -231,10 +231,9 @@ Benchmark tpch_mem.json
 
 ### TPCDS
 
-Considering you already have TPCDS data locally
+Considering you already have TPCDS data locally (see `./benchmarks/bench.sh data tpcds`)
 
 ```shell
-export DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/
 export PR_NUMBER=19464
 git fetch upstream pull/$PR_NUMBER/head:pr-$PR_NUMBER
 git checkout main
@@ -743,22 +742,23 @@ directly against `data/wide_schema/{wide,narrow}/`.
 
 Run the tpcds benchmark.
 
-For data please clone `datafusion-benchmarks` repo which contains the predefined parquet data with SF1.
+Generate the SF1 parquet data with [`tpcgen-cli`](https://github.com/datafusion-contrib/tpcgen-rs)
+(install it with `cargo install tpcgen-cli --version ^4 --locked`):
 
 ```shell
-git clone https://github.com/apache/datafusion-benchmarks
+./benchmarks/bench.sh data tpcds
 ```
 
 Then run the benchmark with the following command:
 
 ```shell
-DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/ ./benchmarks/bench.sh run tpcds
+./benchmarks/bench.sh run tpcds
 ```
 
 Alternatively benchmark the specific query
 
 ```shell
-DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/ ./benchmarks/bench.sh run tpcds 30
+./benchmarks/bench.sh run tpcds 30
 ```
 
 More help
@@ -1111,7 +1111,8 @@ Benchmarks for sort pushdown optimizations on TPC-H lineitem data (SF=1).
 - q1-q4: ASC queries (sort elimination with `--sorted`)
 - q5-q8: DESC LIMIT queries (reverse scan + TopK optimization with `--sorted`)
 
-**sort_pushdown_inexact** (q1-q4): DESC LIMIT queries on scrambled data
+**sort_pushdown_inexact** (q1-q5): DESC LIMIT queries on scrambled data
+- q5: selective `WHERE` (30 narrow `l_orderkey` ranges) that the page index turns into a row selection, plus TopK
 
 ### Data Generation
 
@@ -1119,6 +1120,8 @@ The inexact/overlap data requires pyarrow (`pip install pyarrow`) to generate
 multi-file parquet with scrambled row group order. DataFusion's COPY cannot produce
 narrow-range RGs in scrambled order because the parquet writer merges rows from
 adjacent chunks at RG boundaries.
+
+The inexact data has the page index and several data pages per RG.
 
 ### Running
 

@@ -833,15 +833,17 @@ const VIEW_SIZE_BYTES: usize = 16;
 ///
 /// # When GC is triggered
 ///
-/// View GC is only performed when data buffers exceed a threshold (currently 10KB).
-/// This balances memory savings against the CPU overhead of garbage collection.
-/// Small view buffers are passed through unchanged since the GC overhead would exceed
-/// any memory savings.
+/// View GC runs when data buffers above a threshold (currently 10KB) hold more
+/// bytes than the views use. This balances memory savings against the CPU
+/// overhead of garbage collection. It also runs at any size when several data
+/// buffers remain and the views share no bytes, since each buffer read back
+/// from the spill is charged for the whole IPC message.
 ///
 /// # Performance considerations
 ///
 /// - If no arrays need compaction, the original batch is cloned cheaply
-/// - View GC is skipped for small buffers to avoid unnecessary CPU overhead
+/// - View GC is skipped for a single small data buffer to avoid unnecessary CPU
+///   overhead
 /// - Nested container types are traversed recursively so view arrays inside
 ///   `List`, `Map`, `Union`, `Dictionary`, and other child-bearing arrays are compacted too
 /// - Traversal uses physical children, not logical reachability. For example,
@@ -962,9 +964,11 @@ fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
 /// batch, and `gc()` copies it once per row
 /// (<https://github.com/apache/datafusion/issues/23564>).
 ///
-/// Repeated buffer entries are merged first. `gc()` then runs only if it
-/// writes less than the merged buffers hold, and runs on the original array
-/// so that the views are rewritten at most once.
+/// Repeated buffer entries are merged first. `gc()` then runs if it writes
+/// less than the merged buffers hold, or if several buffers remain and the
+/// views share no bytes, since each buffer read back from the spill is a slice
+/// of one IPC message and is charged for all of it. It runs on the original
+/// array so that the views are rewritten at most once.
 fn compact_view_array<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
 ) -> Option<GenericByteViewArray<T>> {
@@ -975,7 +979,9 @@ fn compact_view_array<T: ByteViewType>(
 
     let (remap, unique) = dedup_buffer_entries(buffers);
     let unique_size: usize = unique.iter().map(|b| b.len()).sum();
-    if should_gc_view_array(array, unique_size) {
+    if should_gc_view_array(array, unique_size)
+        || (unique.len() > 1 && array.total_buffer_bytes_used() <= unique_size)
+    {
         return Some(array.gc());
     }
     if unique.len() == buffers.len() {
@@ -1032,6 +1038,21 @@ fn dedup_buffer_entries(buffers: &[Buffer]) -> (Vec<u32>, Vec<Buffer>) {
         })
         .collect();
     (remap, unique)
+}
+
+/// Returns whether a view column of `batch` references more bytes than its
+/// data buffers hold, as the views of a dictionary-encoded Parquet column do.
+/// Compacting such views would copy the shared bytes once per row.
+pub(crate) fn views_share_bytes(batch: &RecordBatch) -> bool {
+    fn shares_bytes<T: ByteViewType>(array: &GenericByteViewArray<T>) -> bool {
+        let (_, unique) = dedup_buffer_entries(array.data_buffers());
+        array.total_buffer_bytes_used() > unique.iter().map(|b| b.len()).sum::<usize>()
+    }
+    batch.columns().iter().any(|array| match array.data_type() {
+        DataType::Utf8View => shares_bytes(array.as_string_view()),
+        DataType::BinaryView => shares_bytes(array.as_binary_view()),
+        _ => false,
+    })
 }
 
 fn gc_array_children(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
@@ -1799,9 +1820,9 @@ mod tests {
             complete += usize::from(framed.is_ok());
         }
         // Cutting anywhere but on a message boundary must be an error, so
-        // only the empty stream, the three batches and the end-of-stream
-        // marker may decode cleanly.
-        assert_eq!(complete, 5);
+        // only the empty stream, the schema, the three batches and the
+        // end-of-stream marker may decode cleanly.
+        assert_eq!(complete, 6);
         assert_eq!(decode_framed(&ipc), Ok(batches.len()));
     }
 
@@ -2667,6 +2688,42 @@ mod tests {
         let arrays: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
         let merged = concat(&arrays)?;
         Ok((dictionary, merged.as_string_view().clone()))
+    }
+
+    #[test]
+    fn test_views_share_bytes() -> Result<()> {
+        use arrow::array::UInt32Array;
+        use arrow::compute::take;
+
+        // 8192 views over 1024 values reference 8x the dictionary's bytes
+        let dictionary = dictionary_array(1024)?;
+        let indices = UInt32Array::from_iter_values((0..8192).map(|i| i % 1024));
+        let batch =
+            RecordBatch::try_from_iter([("c", take(&dictionary, &indices, None)?)])?;
+        assert!(views_share_bytes(&batch));
+        // 8192 values used once each reference exactly the buffer's bytes
+        let views: ArrayRef = Arc::new(dictionary_array(8192)?);
+        let batch = RecordBatch::try_from_iter([("c", views)])?;
+        assert!(!views_share_bytes(&batch));
+        Ok(())
+    }
+
+    #[test]
+    fn test_gc_keeps_shared_views_in_two_buffers() -> Result<()> {
+        use arrow::array::AsArray;
+        use arrow::compute::concat;
+
+        let (_, first) = shared_dictionary_views(1000, 8, 1024)?;
+        let (_, second) = shared_dictionary_views(1000, 8, 1024)?;
+        let merged = concat(&[&first as &dyn Array, &second])?;
+        let merged = merged.as_string_view();
+
+        // `gc()` would copy 16384 values, 8x what the two dictionaries hold
+        let compacted = compact_view_array(merged).expect("buffer entries repeat");
+        assert_eq!(compacted.data_buffers().len(), 2);
+        assert_eq!(&compacted, merged);
+
+        Ok(())
     }
 
     #[test]
