@@ -141,6 +141,7 @@ pub(crate) fn physical_file_statistics(
 }
 
 /// Extract physical statistics only for the requested logical column indices.
+#[cfg(test)]
 pub(crate) fn physical_file_statistics_for_columns(
     metadata: &ParquetMetaData,
     logical_file_schema: &Schema,
@@ -148,23 +149,24 @@ pub(crate) fn physical_file_statistics_for_columns(
     column_indices: &[usize],
 ) -> PhysicalFileStatistics {
     let file_metadata = metadata.file_metadata();
-    let schema_descr = file_metadata.schema_descr();
-    let requested_names: HashSet<_> = column_indices
-        .iter()
-        .filter_map(|&table_index| logical_file_schema.fields().get(table_index))
-        .filter(|field| field.data_type() == &DataType::Utf8View)
-        .map(|field| field.name().as_str())
-        .collect();
-    let top_level_columns: HashMap<&str, usize> = schema_descr
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, column)| {
-            let parts = column.path().parts();
-            (parts.len() == 1 && requested_names.contains(parts[0].as_str()))
-                .then_some((parts[0].as_str(), index))
-        })
-        .collect();
+    let leaf_resolver =
+        LeafResolver::new(file_metadata.schema_descr(), native_file_schema);
+    physical_file_statistics_for_columns_with_resolver(
+        metadata,
+        logical_file_schema,
+        native_file_schema,
+        column_indices,
+        &leaf_resolver,
+    )
+}
+
+fn physical_file_statistics_for_columns_with_resolver(
+    metadata: &ParquetMetaData,
+    logical_file_schema: &Schema,
+    native_file_schema: &Schema,
+    column_indices: &[usize],
+    leaf_resolver: &LeafResolver<'_>,
+) -> PhysicalFileStatistics {
     let mut column_statistics: Vec<_> = column_indices
         .iter()
         .filter_map(|&table_index| {
@@ -172,27 +174,30 @@ pub(crate) fn physical_file_statistics_for_columns(
             if field.data_type() != &DataType::Utf8View {
                 return Some((table_index, PhysicalColumnStatistics::default()));
             }
-            let Some(&column_index) = top_level_columns.get(field.name().as_str()) else {
+
+            let Some((native_index, column_index)) =
+                leaf_resolver.unique_flat_root_and_leaf(field.name())
+            else {
                 return Some((table_index, PhysicalColumnStatistics::default()));
             };
-
-            let native_dictionary_value_type = native_file_schema
-                .field_with_name(field.name())
-                .ok()
+            let native_field = native_file_schema
+                .fields()
+                .get(native_index)
+                .filter(|native_field| native_field.name() == field.name())
+                .map(|native_field| native_field.as_ref());
+            let native_dictionary_value_type = native_field
                 .map(|field| match field.data_type() {
                     DataType::Dictionary(_, value_type) => value_type.as_ref(),
                     data_type => data_type,
                 })
-                .filter(|data_type| {
-                    matches!(
-                        data_type,
-                        DataType::Utf8
-                            | DataType::LargeUtf8
-                            | DataType::Binary
-                            | DataType::LargeBinary
-                    )
-                })
+                // The scan rewrite currently preserves only native Utf8
+                // dictionaries. Fail before resolving Parquet columns or
+                // walking row groups for physical types it cannot select.
+                .filter(|data_type| **data_type == DataType::Utf8)
                 .cloned();
+            let Some(native_dictionary_value_type) = native_dictionary_value_type else {
+                return Some((table_index, PhysicalColumnStatistics::default()));
+            };
 
             let mut saw_nonempty_row_group = false;
             let mut min_value_bytes_per_row = Some(usize::MAX);
@@ -234,7 +239,7 @@ pub(crate) fn physical_file_statistics_for_columns(
                             strict_dictionary_ndv_upper_bound(metadata, column_index)
                         })
                         .flatten(),
-                    native_dictionary_value_type,
+                    native_dictionary_value_type: Some(native_dictionary_value_type),
                     min_row_group_value_bytes_per_row: saw_nonempty_row_group
                         .then_some(min_value_bytes_per_row)
                         .flatten(),
@@ -800,6 +805,40 @@ impl<'a> DFParquetMetadata<'a> {
         logical_file_schema: &SchemaRef,
         native_file_schema: &Schema,
     ) -> Result<Statistics> {
+        let (statistics, _) = Self::statistics_from_parquet_metadata_with_schema_impl(
+            metadata,
+            logical_file_schema,
+            native_file_schema,
+            None,
+        )?;
+        Ok(statistics)
+    }
+
+    pub(crate) fn statistics_and_physical_from_parquet_metadata_with_schema(
+        metadata: &ParquetMetaData,
+        logical_file_schema: &SchemaRef,
+        native_file_schema: &Schema,
+        physical_column_indices: &[usize],
+    ) -> Result<(Statistics, PhysicalFileStatistics)> {
+        let (statistics, physical_statistics) =
+            Self::statistics_from_parquet_metadata_with_schema_impl(
+                metadata,
+                logical_file_schema,
+                native_file_schema,
+                Some(physical_column_indices),
+            )?;
+        Ok((
+            statistics,
+            physical_statistics.expect("physical column indices were provided"),
+        ))
+    }
+
+    fn statistics_from_parquet_metadata_with_schema_impl(
+        metadata: &ParquetMetaData,
+        logical_file_schema: &SchemaRef,
+        native_file_schema: &Schema,
+        physical_column_indices: Option<&[usize]>,
+    ) -> Result<(Statistics, Option<PhysicalFileStatistics>)> {
         let row_groups_metadata = metadata.row_groups();
 
         // Use Statistics::default() as opposed to Statistics::new_unknown()
@@ -940,7 +979,16 @@ impl<'a> DFParquetMetadata<'a> {
             );
         }
 
-        Ok(statistics)
+        let physical_statistics = physical_column_indices.map(|column_indices| {
+            physical_file_statistics_for_columns_with_resolver(
+                metadata,
+                logical_file_schema,
+                native_file_schema,
+                column_indices,
+                &leaf_resolver,
+            )
+        });
+        Ok((statistics, physical_statistics))
     }
 }
 
@@ -1555,7 +1603,9 @@ mod tests {
 
     mod physical_statistics_tests {
         use super::*;
-        use parquet::basic::{EncodingMask, LogicalType, Type as PhysicalType};
+        use parquet::basic::{
+            EncodingMask, LogicalType, Repetition, Type as PhysicalType,
+        };
         use parquet::data_type::ByteArray;
         use parquet::file::metadata::{
             ColumnChunkMetaData, FileMetaData, RowGroupMetaData,
@@ -1673,52 +1723,70 @@ mod tests {
         }
 
         #[test]
-        fn projects_sparse_high_index_columns_and_fails_closed_on_view_native_type() {
-            let fields = ["value_0", "value_1", "value_2"]
-                .into_iter()
-                .map(|name| {
-                    Arc::new(
-                        SchemaType::primitive_type_builder(
-                            name,
-                            PhysicalType::BYTE_ARRAY,
+        fn projects_sparse_high_index_columns_and_fails_closed_on_unsupported_native_type()
+         {
+            let make_metadata_from_fields =
+                |fields: Vec<Arc<SchemaType>>, value_bytes: Vec<i64>| {
+                    let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
+                        SchemaType::group_type_builder("schema")
+                            .with_fields(fields)
+                            .build()
+                            .unwrap(),
+                    )));
+                    let columns = value_bytes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, value_bytes)| {
+                            ColumnChunkMetaData::builder(parquet_schema.column(index))
+                                .set_num_values(10)
+                                .set_total_uncompressed_size(20)
+                                .set_dictionary_page_offset(Some(1))
+                                .set_page_encoding_stats_mask(
+                                    EncodingMask::new_from_encodings(
+                                        [Encoding::RLE_DICTIONARY].iter(),
+                                    ),
+                                )
+                                .set_unencoded_byte_array_data_bytes(Some(value_bytes))
+                                .build()
+                                .unwrap()
+                        })
+                        .collect();
+                    let row_group =
+                        RowGroupMetaData::builder(Arc::clone(&parquet_schema))
+                            .set_num_rows(10)
+                            .set_total_byte_size(100)
+                            .set_column_metadata(columns)
+                            .build()
+                            .unwrap();
+                    let file_metadata = FileMetaData::new(
+                        1,
+                        10,
+                        None,
+                        None,
+                        Arc::clone(&parquet_schema),
+                        None,
+                    );
+                    ParquetMetaData::new(file_metadata, vec![row_group])
+                };
+            let make_metadata = |names: [&str; 3], value_bytes: [i64; 3]| {
+                let fields = names
+                    .into_iter()
+                    .map(|name| {
+                        Arc::new(
+                            SchemaType::primitive_type_builder(
+                                name,
+                                PhysicalType::BYTE_ARRAY,
+                            )
+                            .with_logical_type(Some(LogicalType::String))
+                            .build()
+                            .unwrap(),
                         )
-                        .with_logical_type(Some(LogicalType::String))
-                        .build()
-                        .unwrap(),
-                    )
-                })
-                .collect();
-            let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(
-                SchemaType::group_type_builder("schema")
-                    .with_fields(fields)
-                    .build()
-                    .unwrap(),
-            )));
-            let columns = [160, 80, 320]
-                .into_iter()
-                .enumerate()
-                .map(|(index, value_bytes)| {
-                    ColumnChunkMetaData::builder(parquet_schema.column(index))
-                        .set_num_values(10)
-                        .set_total_uncompressed_size(20)
-                        .set_dictionary_page_offset(Some(1))
-                        .set_page_encoding_stats_mask(EncodingMask::new_from_encodings(
-                            [Encoding::RLE_DICTIONARY].iter(),
-                        ))
-                        .set_unencoded_byte_array_data_bytes(Some(value_bytes))
-                        .build()
-                        .unwrap()
-                })
-                .collect();
-            let row_group = RowGroupMetaData::builder(Arc::clone(&parquet_schema))
-                .set_num_rows(10)
-                .set_total_byte_size(100)
-                .set_column_metadata(columns)
-                .build()
-                .unwrap();
-            let file_metadata =
-                FileMetaData::new(1, 10, None, None, Arc::clone(&parquet_schema), None);
-            let metadata = ParquetMetaData::new(file_metadata, vec![row_group]);
+                    })
+                    .collect();
+                make_metadata_from_fields(fields, value_bytes.into())
+            };
+            let metadata =
+                make_metadata(["value_0", "value_1", "value_2"], [160, 80, 320]);
             let logical_schema = Schema::new(
                 (0..3)
                     .map(|index| {
@@ -1757,26 +1825,147 @@ mod tests {
             );
             assert!(statistics.column(1).is_none());
 
-            let view_native_schema = Schema::new(
-                (0..3)
-                    .map(|index| {
-                        Field::new(format!("value_{index}"), DataType::Utf8View, true)
-                    })
-                    .collect::<Vec<_>>(),
+            let nested_field = Arc::new(
+                SchemaType::group_type_builder("nested")
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_fields(
+                        ["left", "right"]
+                            .into_iter()
+                            .map(|name| {
+                                Arc::new(
+                                    SchemaType::primitive_type_builder(
+                                        name,
+                                        PhysicalType::BYTE_ARRAY,
+                                    )
+                                    .with_logical_type(Some(LogicalType::String))
+                                    .build()
+                                    .unwrap(),
+                                )
+                            })
+                            .collect(),
+                    )
+                    .build()
+                    .unwrap(),
             );
+            let target_field = Arc::new(
+                SchemaType::primitive_type_builder("value_2", PhysicalType::BYTE_ARRAY)
+                    .with_logical_type(Some(LogicalType::String))
+                    .build()
+                    .unwrap(),
+            );
+            let nested_metadata = make_metadata_from_fields(
+                vec![nested_field, target_field],
+                vec![10, 20, 320],
+            );
+            let nested_children = Fields::from(vec![
+                Field::new("left", DataType::Utf8, true),
+                Field::new("right", DataType::Utf8, true),
+            ]);
+            let nested_logical_schema = Schema::new(vec![
+                Field::new("nested", DataType::Struct(nested_children.clone()), true),
+                Field::new("value_2", DataType::Utf8View, true),
+            ]);
+            let nested_native_schema = Schema::new(vec![
+                Field::new("nested", DataType::Struct(nested_children), true),
+                Field::new("value_2", DataType::Utf8, true),
+            ]);
             let statistics = physical_file_statistics_for_columns(
-                &metadata,
+                &nested_metadata,
+                &nested_logical_schema,
+                &nested_native_schema,
+                &[1],
+            );
+            assert_eq!(
+                statistics
+                    .column(1)
+                    .unwrap()
+                    .min_row_group_value_bytes_per_row,
+                Some(32)
+            );
+
+            let reordered_metadata =
+                make_metadata(["value_2", "value_0", "value_1"], [320, 160, 80]);
+            let reordered_native_schema = Schema::new(vec![
+                Field::new("value_2", DataType::Utf8, true),
+                Field::new("value_0", DataType::Utf8, true),
+                Field::new("value_1", DataType::Utf8, true),
+            ]);
+            let statistics = physical_file_statistics_for_columns(
+                &reordered_metadata,
                 &logical_schema,
-                &view_native_schema,
+                &reordered_native_schema,
                 &[2],
             );
-            assert!(
+            assert_eq!(
                 statistics
                     .column(2)
                     .unwrap()
-                    .native_dictionary_value_type
-                    .is_none()
+                    .min_row_group_value_bytes_per_row,
+                Some(32)
             );
+
+            let reordered_unsupported_native_schema = Schema::new(vec![
+                Field::new("value_2", DataType::Binary, true),
+                Field::new("value_0", DataType::Utf8, true),
+                Field::new("value_1", DataType::Utf8, true),
+            ]);
+            let statistics = physical_file_statistics_for_columns(
+                &metadata,
+                &logical_schema,
+                &reordered_unsupported_native_schema,
+                &[2],
+            );
+            assert_eq!(
+                statistics.column(2),
+                Some(&PhysicalColumnStatistics::default())
+            );
+
+            let duplicate_metadata =
+                make_metadata(["value_0", "value_2", "value_2"], [160, 80, 320]);
+            let duplicate_native_schema = Schema::new(vec![
+                Field::new("value_0", DataType::Utf8, true),
+                Field::new("value_2", DataType::Utf8, true),
+                Field::new("value_2", DataType::Utf8, true),
+            ]);
+            let statistics = physical_file_statistics_for_columns(
+                &duplicate_metadata,
+                &logical_schema,
+                &duplicate_native_schema,
+                &[2],
+            );
+            assert_eq!(
+                statistics.column(2),
+                Some(&PhysicalColumnStatistics::default())
+            );
+
+            for native_type in [
+                DataType::Utf8View,
+                DataType::LargeUtf8,
+                DataType::Binary,
+                DataType::LargeBinary,
+            ] {
+                let unsupported_native_schema = Schema::new(
+                    (0..3)
+                        .map(|index| {
+                            Field::new(
+                                format!("value_{index}"),
+                                native_type.clone(),
+                                true,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let statistics = physical_file_statistics_for_columns(
+                    &metadata,
+                    &logical_schema,
+                    &unsupported_native_schema,
+                    &[2],
+                );
+                assert_eq!(
+                    statistics.column(2),
+                    Some(&PhysicalColumnStatistics::default())
+                );
+            }
         }
 
         #[test]

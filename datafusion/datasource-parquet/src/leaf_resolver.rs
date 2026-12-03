@@ -5,7 +5,7 @@
 //! O(1) resolution of an Arrow field name to its Parquet leaf column index.
 
 use arrow::datatypes::Schema;
-use datafusion_common::HashMap;
+use datafusion_common::{HashMap, HashSet};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::schema::types::SchemaDescriptor;
 
@@ -26,6 +26,8 @@ pub(crate) struct LeafResolver<'a> {
     /// Arrow field name to root field index. The first field with a name
     /// wins, as in `Fields::find`.
     name_to_root: HashMap<&'a str, usize>,
+    /// Names that occur more than once in the Arrow schema.
+    duplicate_names: HashSet<&'a str>,
     /// Parquet root index to its lowest leaf index, or `None` for a root
     /// with no leaves (an empty group).
     root_to_first_leaf: Vec<Option<usize>>,
@@ -35,8 +37,12 @@ impl<'a> LeafResolver<'a> {
     pub(crate) fn new(parquet_schema: &'a SchemaDescriptor, schema: &'a Schema) -> Self {
         let fields = schema.fields();
         let mut name_to_root = HashMap::with_capacity(fields.len());
+        let mut duplicate_names = HashSet::new();
         for (idx, field) in fields.iter().enumerate() {
-            name_to_root.entry(field.name().as_str()).or_insert(idx);
+            let name = field.name().as_str();
+            if *name_to_root.entry(name).or_insert(idx) != idx {
+                duplicate_names.insert(name);
+            }
         }
 
         let num_roots = parquet_schema.root_schema().get_fields().len();
@@ -53,6 +59,7 @@ impl<'a> LeafResolver<'a> {
             parquet_schema,
             schema,
             name_to_root,
+            duplicate_names,
             root_to_first_leaf,
         }
     }
@@ -65,6 +72,22 @@ impl<'a> LeafResolver<'a> {
     /// * the matched root has no Parquet leaf columns.
     pub(crate) fn leaf_index(&self, name: &str) -> Option<usize> {
         self.resolve(name).map(|(_, leaf)| leaf)
+    }
+
+    /// The unique, flat Arrow root and Parquet leaf indices for `name`.
+    ///
+    /// Unlike [`Self::leaf_index`], this fails closed when the Arrow schema
+    /// contains the name more than once or the matching Parquet root is
+    /// nested. Callers that use the result to attribute physical metadata to
+    /// a logical column cannot safely apply the usual first-name-wins
+    /// tie-break or treat a nested root's first leaf as the whole column.
+    pub(crate) fn unique_flat_root_and_leaf(&self, name: &str) -> Option<(usize, usize)> {
+        if self.duplicate_names.contains(name) {
+            return None;
+        }
+        let (root, leaf) = self.resolve(name)?;
+        let parts = self.parquet_schema.columns().get(leaf)?.path().parts();
+        (parts.len() == 1 && parts[0] == name).then_some((root, leaf))
     }
 
     /// Build a [`StatisticsConverter`] for `name`.
@@ -212,6 +235,7 @@ mod tests {
 
         let converter = resolver.converter("a").unwrap();
         assert_eq!(converter.arrow_field().data_type(), &DataType::Int64);
+        assert_eq!(resolver.unique_flat_root_and_leaf("a"), None);
     }
 
     /// A root with no leaves must resolve to no leaf, even when the Arrow
@@ -251,7 +275,9 @@ mod tests {
             Field::new("a", DataType::Int64, false),
             Field::new("g", DataType::Int64, true),
         ]);
-        assert_eq!(LeafResolver::new(&descr, &schema).leaf_index("g"), Some(1));
+        let resolver = LeafResolver::new(&descr, &schema);
+        assert_eq!(resolver.leaf_index("g"), Some(1));
+        assert_eq!(resolver.unique_flat_root_and_leaf("g"), None);
         assert_matches_upstream(&descr, &schema);
     }
 

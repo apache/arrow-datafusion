@@ -50,10 +50,7 @@ use datafusion_physical_expr_common::sort_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 
-use crate::metadata::{
-    DFParquetMetadata, lex_ordering_to_sorting_columns,
-    physical_file_statistics_for_columns,
-};
+use crate::metadata::{DFParquetMetadata, lex_ordering_to_sorting_columns};
 use crate::reader::CachedParquetFileReaderFactory;
 use crate::schema_coercion::{demote_dictionary_columns, dictionary_reads_enabled};
 use crate::source::ParquetSource;
@@ -424,23 +421,33 @@ async fn fetch_stats_and_ordering(
         .await?;
     let native_file_schema =
         DFParquetMetadata::native_schema_from_parquet_metadata(&metadata)?;
-    let statistics = DFParquetMetadata::statistics_from_parquet_metadata_with_schema(
-        &metadata,
-        table_schema,
-        &native_file_schema,
-    )?;
+    let (statistics, physical_statistics) = match physical_column_indices {
+        Some(column_indices) => {
+            let (statistics, physical_statistics) =
+                DFParquetMetadata::statistics_and_physical_from_parquet_metadata_with_schema(
+                    &metadata,
+                    table_schema,
+                    &native_file_schema,
+                    column_indices,
+                )?;
+            (statistics, Some(physical_statistics))
+        }
+        None => (
+            DFParquetMetadata::statistics_from_parquet_metadata_with_schema(
+                &metadata,
+                table_schema,
+                &native_file_schema,
+            )?,
+            None,
+        ),
+    };
     let ordering =
         crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
     let file_meta = datafusion_datasource::file_format::FileMeta::new(statistics)
         .with_ordering(ordering);
-    Ok(match physical_column_indices {
-        Some(column_indices) => {
-            file_meta.with_physical_statistics(physical_file_statistics_for_columns(
-                &metadata,
-                table_schema,
-                &native_file_schema,
-                column_indices,
-            ))
+    Ok(match physical_statistics {
+        Some(physical_statistics) => {
+            file_meta.with_physical_statistics(physical_statistics)
         }
         None => file_meta,
     })
