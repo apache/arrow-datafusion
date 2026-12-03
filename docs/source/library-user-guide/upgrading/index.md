@@ -439,6 +439,79 @@ if let Some(schema) = catalog.schema("public")? {
 The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
 errors across the FFI boundary instead of dropping them.
 
+### `DataSource`, `FileSource` and `DataSink` serialize only their own state
+
+This change affects you if you serialize physical plans with `datafusion-proto`
+and you have your own `DataSource`, `FileSource` or `DataSink`. See
+[issue #27941](https://github.com/apache/datafusion/issues/27941) for the use
+case and the design.
+
+**Migration guide:** replace each whole-plan hook with the hook for its level,
+and return only your own state. DataFusion writes the wrappers
+(`DataSourceExec`, `FileScanConfig`, `DataSinkExec`). A type that DataFusion
+does not define uses the `extension` arm, which carries a name and an opaque
+payload.
+
+| Removed                                                    | Replacement                                                    |
+| ---------------------------------------------------------- | -------------------------------------------------------------- |
+| `DataSource::try_to_proto` → `PhysicalPlanNode`            | `DataSource::try_to_proto_source` → `DataSourceNode`           |
+| `FileSource::try_to_proto(base, ctx)` → `PhysicalPlanNode` | `FileSource::try_to_proto_file_source(ctx)` → `FileSourceNode` |
+| `DataSink::try_to_proto(exec, ctx)` → `PhysicalPlanNode`   | `DataSink::try_to_proto_sink(ctx)` → `DataSinkNode`            |
+
+Before:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto(
+        &self,
+        base: &FileScanConfig,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalPlanNode>> {
+        let my_msg = MyScan {
+            base_conf: Some(base.try_to_proto(ctx)?),
+            predicate: self.encode_predicate(ctx)?,
+        };
+        Ok(Some(PhysicalPlanNode { /* a plan-level extension node */ }))
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl FileSource for MySource {
+    fn try_to_proto_file_source(
+        &self,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<FileSourceNode>> {
+        Ok(Some(FileSourceNode {
+            file_source_type: Some(FileSourceType::Extension(
+                ExtensionFileSourceNode {
+                    name: "my_source".into(),
+                    payload: self.encode_predicate(ctx)?,
+                },
+            )),
+        }))
+    }
+}
+```
+
+DataFusion does not decode the `extension` arms yet. Until it does, leave the
+new hook at its default (`Ok(None)`) and keep encoding and decoding the whole
+`DataSourceExec` or `DataSinkExec` in your `PhysicalExtensionCodec`.
+[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
+decoder work.
+
+### Missing Parquet null counts from older parquet-rs writers mean zero again
+
+DataFusion 56.0.0 started treating an omitted Parquet `null_count` as unknown.
+parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
+counts, so DataFusion now reads a missing count as zero for files whose
+`created_by` names one of those writers. `IS NULL` row-group pruning,
+`COUNT(column)` from metadata, sort elimination and `NULLS FIRST` TopK pruning
+return for these files without rewriting them. Files from other writers keep
+the 56.0.0 behavior.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

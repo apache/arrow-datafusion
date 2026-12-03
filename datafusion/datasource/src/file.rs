@@ -385,28 +385,22 @@ pub trait FileSource: Any + Send + Sync {
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion>;
 
-    /// Serialize this file source into a full [`PhysicalPlanNode`] (a
-    /// `DataSourceExec` wrapping the `FileScanConfig`), if it knows how.
+    /// Serialize the format-specific part of this file source into a
+    /// [`FileSourceNode`], if it knows how. The shared [`FileScanConfig`]
+    /// encodes the format-agnostic base alongside it.
     ///
-    /// `base` is the shared [`FileScanConfig`] this source is wrapped in; the
-    /// format-agnostic parts (file groups, schema, statistics, ordering,
-    /// projection, …) are encoded via
-    /// [`FileScanConfig::try_to_proto`](crate::file_scan_config::FileScanConfig::try_to_proto),
-    /// and the concrete source appends its format-specific fields (e.g. CSV
-    /// delimiter/quote) around it.
+    /// A file source defined outside DataFusion returns the `extension` arm, which
+    /// carries a name and an opaque payload.
     ///
-    /// * `Ok(None)` (the default) — this source has no proto hook yet; the
-    ///   caller falls back to the central downcast chain in `datafusion-proto`.
-    /// * `Ok(Some(node))` — fully serialized; the caller must not fall back.
+    /// The default returns `Ok(None)`. The caller then encodes the whole
+    /// [`DataSourceExec`](crate::source::DataSourceExec) with its extension codec.
     ///
-    /// [`PhysicalPlanNode`]: datafusion_proto_models::protobuf::PhysicalPlanNode
-    /// [`FileScanConfig`]: crate::file_scan_config::FileScanConfig
+    /// [`FileSourceNode`]: datafusion_proto_models::protobuf::FileSourceNode
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_file_source(
         &self,
-        _base: &FileScanConfig,
         _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileSourceNode>> {
         Ok(None)
     }
 }
