@@ -20,8 +20,6 @@ use datafusion_datasource::display::FileGroupDisplay;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::{FileSink, FileSinkConfig};
 use datafusion_datasource::sink::DataSink;
-#[cfg(feature = "proto")]
-use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::write::demux::{DemuxedStreamReceiver, FileMetadata};
 use datafusion_datasource::write::{
     ObjectWriterBuilder, SharedBuffer, get_writer_schema,
@@ -29,8 +27,6 @@ use datafusion_datasource::write::{
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-#[cfg(feature = "proto")]
-use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::metrics::{
     ElapsedComputeFutureExt, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     MetricsSet, Time,
@@ -463,13 +459,11 @@ impl DataSink for ParquetSink {
     }
 
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_sink(
         &self,
-        exec: &DataSinkExec,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSinkNode>> {
         use datafusion_proto_models::protobuf;
-        use protobuf::physical_plan_node::PhysicalPlanType;
 
         // Keep the active hook exhaustive while centralizing field mapping in
         // the exhaustive `TryFrom<&ParquetSink>` below.
@@ -485,17 +479,10 @@ impl DataSink for ParquetSink {
             metrics: _,
         } = self;
 
-        let input = ctx.encode_child(exec.input())?;
-        let sort_order = exec.encode_sort_order(ctx)?;
-        let sink = protobuf::ParquetSink::try_from(self)?;
-        let node = protobuf::ParquetSinkExecNode {
-            input: Some(Box::new(input)),
-            sink: Some(sink),
-            sink_schema: Some(exec.schema().as_ref().try_into()?),
-            sort_order,
-        };
-        Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(PhysicalPlanType::ParquetSink(Box::new(node))),
+        Ok(Some(protobuf::DataSinkNode {
+            sink_type: Some(protobuf::data_sink_node::SinkType::Parquet(
+                protobuf::ParquetSink::try_from(self)?,
+            )),
         }))
     }
 }
@@ -597,47 +584,7 @@ impl TryFrom<&datafusion_proto_models::protobuf::ParquetSink> for ParquetSink {
 }
 
 #[cfg(feature = "proto")]
-impl ParquetSink {
-    /// Reconstructs a [`DataSinkExec`] containing a `ParquetSink` from protobuf.
-    pub fn try_from_proto(
-        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion_proto_models::protobuf;
-
-        let sink_node = datafusion_physical_plan::expect_plan_variant!(
-            node,
-            protobuf::physical_plan_node::PhysicalPlanType::ParquetSink,
-            "ParquetSink",
-        );
-        let protobuf::ParquetSinkExecNode {
-            input,
-            sink,
-            // Recomputed by `DataSinkExec::new`.
-            sink_schema: _,
-            sort_order,
-        } = sink_node.as_ref();
-        let input =
-            ctx.decode_required_child(input.as_deref(), "ParquetSinkExecNode", "input")?;
-        let proto_sink = sink.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
-                "ParquetSinkExecNode is missing required field 'sink'"
-            )
-        })?;
-        let data_sink = ParquetSink::try_from(proto_sink)?;
-        let sort_order = DataSinkExec::decode_sort_order(
-            sort_order.as_ref(),
-            ctx,
-            input.schema().as_ref(),
-        )?;
-
-        Ok(Arc::new(DataSinkExec::new(
-            input,
-            Arc::new(data_sink),
-            sort_order,
-        )))
-    }
-}
+impl ParquetSink {}
 
 /// Consumes a stream of [ArrowLeafColumn] via a channel and serializes them using an [ArrowColumnWriter]
 /// Once the channel is exhausted, returns the ArrowColumnWriter.

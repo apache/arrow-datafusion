@@ -62,6 +62,62 @@ FROM (
 ----
 00010203040506070809000102030506 arrow.uuid
 
+# A type-only cast to the same type also strips extension parameters that come
+# without an extension name, and keeps other field metadata. This holds for CAST,
+# TRY_CAST, arrow_cast and arrow_try_cast, both when the cast is constant folded
+# and when it runs over a column
+query TTTT
+SELECT
+    arrow_metadata(
+        CAST(with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}') AS INT),
+        'ARROW:extension:metadata'
+    ) AS cast_metadata,
+    arrow_metadata(
+        TRY_CAST(with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}') AS INT),
+        'ARROW:extension:metadata'
+    ) AS try_cast_metadata,
+    arrow_metadata(
+        arrow_cast(with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}'), 'Int32'),
+        'ARROW:extension:metadata'
+    ) AS arrow_cast_metadata,
+    arrow_metadata(
+        arrow_try_cast(with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}'), 'Int32'),
+        'ARROW:extension:metadata'
+    ) AS arrow_try_cast_metadata;
+----
+NULL NULL NULL NULL
+
+statement ok
+CREATE TABLE orphan_extension_metadata AS
+SELECT with_metadata(
+    with_metadata(arrow_cast(1, 'Int32'), 'ARROW:extension:metadata', '{"stale": 1}'),
+    'other', 'kept'
+) AS v;
+
+query TTTTT
+SELECT
+    arrow_metadata(v, 'ARROW:extension:metadata') AS source_metadata,
+    arrow_metadata(CAST(v AS INT), 'ARROW:extension:metadata') AS cast_metadata,
+    arrow_metadata(TRY_CAST(v AS INT), 'ARROW:extension:metadata') AS try_cast_metadata,
+    arrow_metadata(arrow_cast(v, 'Int32'), 'ARROW:extension:metadata') AS arrow_cast_metadata,
+    arrow_metadata(arrow_try_cast(v, 'Int32'), 'ARROW:extension:metadata') AS arrow_try_cast_metadata
+FROM orphan_extension_metadata;
+----
+{"stale": 1} NULL NULL NULL NULL
+
+query TTTT
+SELECT
+    arrow_metadata(CAST(v AS INT), 'other') AS cast_other,
+    arrow_metadata(TRY_CAST(v AS INT), 'other') AS try_cast_other,
+    arrow_metadata(arrow_cast(v, 'Int32'), 'other') AS arrow_cast_other,
+    arrow_metadata(arrow_try_cast(v, 'Int32'), 'other') AS arrow_try_cast_other
+FROM orphan_extension_metadata;
+----
+kept kept kept kept
+
+statement ok
+DROP TABLE orphan_extension_metadata;
+
 # arrow_cast from UUID to same underlying type (FixedSizeBinary(16)) strips
 # extension metadata (type-only cast semantics)
 query ?T

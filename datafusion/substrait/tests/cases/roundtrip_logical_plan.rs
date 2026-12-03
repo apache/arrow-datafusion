@@ -24,7 +24,9 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, DFSchemaRef, Spans, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchema, DFSchemaRef, DataFusionError, Spans, not_impl_err, plan_err,
+};
 use datafusion::error::Result;
 use datafusion::execution::registry::SerializerRegistry;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -41,6 +43,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 use substrait::proto::extensions::simple_extension_declaration::MappingType;
 use substrait::proto::rel::RelType;
+use substrait::proto::sort_field::{SortDirection, SortKind};
 use substrait::proto::{AggregateRel, Plan, Rel, plan_rel};
 
 #[derive(Debug)]
@@ -256,6 +259,47 @@ async fn select_with_filter_sort_limit() -> Result<()> {
 #[tokio::test]
 async fn select_with_filter_sort_limit_offset() -> Result<()> {
     roundtrip("SELECT * FROM data WHERE a > 1 ORDER BY b ASC LIMIT 2 OFFSET 1").await
+}
+
+#[tokio::test]
+async fn unsupported_sort_kinds_return_errors() -> Result<()> {
+    let ctx = create_context().await?;
+    let df = ctx.sql("SELECT * FROM data ORDER BY a").await?;
+    let mut proto = to_substrait_plan(&df.into_unoptimized_plan(), &ctx.state())?;
+
+    for (kind, message) in [
+        (
+            SortKind::Direction(SortDirection::Clustered as i32),
+            "Sort with direction clustered is not yet supported",
+        ),
+        (
+            SortKind::ComparisonFunctionReference(0),
+            "Sort using comparison function reference is not supported",
+        ),
+    ] {
+        {
+            let Some(plan_rel::RelType::Root(root)) =
+                proto.relations[0].rel_type.as_mut()
+            else {
+                panic!("expected root relation");
+            };
+            let Some(input) = root.input.as_mut() else {
+                panic!("expected root input");
+            };
+            let Some(RelType::Sort(sort)) = input.rel_type.as_mut() else {
+                panic!("expected root input sort relation");
+            };
+            sort.sorts[0].sort_kind = Some(kind);
+        }
+        let err = from_substrait_plan(&ctx.state(), &proto).await.unwrap_err();
+        assert!(matches!(err, DataFusionError::NotImplemented(_)));
+        assert_eq!(
+            err.strip_backtrace(),
+            format!("This feature is not implemented: {message}")
+        );
+    }
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -1387,6 +1431,44 @@ async fn inner_join() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_left_join() -> Result<()> {
     roundtrip("SELECT data.a FROM data LEFT JOIN data2 ON data.a = data2.a").await
+}
+
+#[tokio::test]
+async fn roundtrip_left_join_with_same_side_equality() -> Result<()> {
+    let ctx = SessionContext::new();
+    let sql = "SELECT l.a, l.b, r.a AS ra \
+               FROM (VALUES (1, 1), (2, 3), (3, 3)) l(a, b) \
+               LEFT JOIN (VALUES (1), (2), (3)) r(a) \
+                 ON r.a = l.a AND l.a = l.b \
+               ORDER BY l.a";
+
+    let plans = [
+        ("unoptimized", ctx.sql(sql).await?.into_unoptimized_plan()),
+        ("optimized", ctx.sql(sql).await?.into_optimized_plan()?),
+    ];
+    for (label, plan) in plans {
+        let roundtripped = substrait_roundtrip(&plan, &ctx)
+            .await
+            .map_err(|e| e.context(format!("Round-tripping the {label} plan")))?;
+        let results = DataFrame::new(ctx.state(), roundtripped)
+            .collect()
+            .await
+            .map_err(|e| e.context(format!("Collecting results for the {label} plan")))?;
+
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+----+",
+                "| a | b | ra |",
+                "+---+---+----+",
+                "| 1 | 1 | 1  |",
+                "| 2 | 3 |    |",
+                "| 3 | 3 | 3  |",
+                "+---+---+----+",
+            ],
+            &results
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
