@@ -705,7 +705,7 @@ impl PhysicalExpr for HashTableLookupExpr {
             let kept = array
                 .as_any()
                 .downcast_ref::<BooleanArray>()
-                .map_or(array.len(), |a| a.true_count());
+                .map_or_else(|| array.len(), |a| a.true_count());
             self.selectivity.record(array.len(), kept);
         }
         Ok(result)
