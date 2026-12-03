@@ -923,6 +923,7 @@ mod tests {
         let cached_value = cached_value
             .with_shared_physical_statistics(Arc::clone(&physical_statistics));
 
+        assert_ne!(empty_coverage, cached_value);
         assert!(!Arc::ptr_eq(
             &schema_fingerprint,
             &cached_value.schema_fingerprint
@@ -947,6 +948,7 @@ mod tests {
         let updated = cached_value
             .clone()
             .with_physical_statistics_coverage(vec![1, 3]);
+        assert_ne!(cached_value, updated);
         assert_eq!(updated.physical_statistics_coverage(), &[1, 3]);
         assert_eq!(
             cached_value.physical_statistics_coverage(),

@@ -81,7 +81,7 @@ pub type FileMetadataCache = dyn Cache<Path, CachedFileMetadataEntry>;
 ///
 /// This struct embeds the [`ObjectMeta`] used for cache validation,
 /// the `file_schema` fingerprint, cached statistics, and ordering information.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CachedFileMetadata {
     /// File metadata used for cache validation (size, last_modified).
     pub meta: ObjectMeta,
@@ -92,6 +92,19 @@ pub struct CachedFileMetadata {
     /// Cached ordering for the file.
     pub ordering: Option<LexOrdering>,
 }
+
+impl PartialEq for CachedFileMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.meta == other.meta
+            && self.schema_fingerprint == other.schema_fingerprint
+            && self.statistics == other.statistics
+            && self.ordering == other.ordering
+            && self.physical_statistics() == other.physical_statistics()
+            && self.physical_statistics_coverage() == other.physical_statistics_coverage()
+    }
+}
+
+impl Eq for CachedFileMetadata {}
 
 impl CachedFileMetadata {
     /// Create a new cached file metadata entry.
