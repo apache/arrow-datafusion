@@ -805,6 +805,7 @@ to create a non-null-aware join. Enable null-aware semantics with
 <p>The generated protobuf <code class="docutils literal notranslate"><span class="pre">SortMergeJoinExecNode</span></code> type has a new
 <code class="docutils literal notranslate"><span class="pre">null_aware</span></code> field. Exhaustive struct literals must initialize it;
 <code class="docutils literal notranslate"><span class="pre">false</span></code> preserves the previous behavior:</p>
+<!-- Not run as a doctest: `datafusion-proto` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">node</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SortMergeJoinExecNode</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="n">left</span><span class="p">,</span>
 <span class="w">    </span><span class="n">right</span><span class="p">,</span>
@@ -858,11 +859,14 @@ and return types that need field metadata, such as extension types
 after the argument, or <code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code> if the argument has no name. The return field has
 the name <code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code>.</p>
 <p><strong>Migration guide:</strong></p>
+<!-- Not run as a doctest: the "Before" code uses fields that were removed and so does not compile -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">arg_types</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">args</span><span class="p">.</span><span class="n">iter</span><span class="p">().</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="n">a</span><span class="o">|</span><span class="w"> </span><span class="n">a</span><span class="p">.</span><span class="n">data_type</span><span class="p">.</span><span class="n">clone</span><span class="p">()).</span><span class="n">collect</span><span class="p">();</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">return_type</span><span class="p">:</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">definition</span><span class="p">.</span><span class="n">return_type</span><span class="p">;</span>
-
-<span class="c1">// After</span>
+</pre></div>
+</div>
+<!-- But can run the after -->
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// After</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">arg_types</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">args</span><span class="p">.</span><span class="n">iter</span><span class="p">().</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="n">a</span><span class="o">|</span><span class="w"> </span><span class="n">a</span><span class="p">.</span><span class="n">field</span><span class="p">.</span><span class="n">data_type</span><span class="p">().</span><span class="n">clone</span><span class="p">()).</span><span class="n">collect</span><span class="p">();</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">return_type</span><span class="p">:</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">definition</span>
 <span class="w">    </span><span class="p">.</span><span class="n">return_field</span>
@@ -943,24 +947,28 @@ failed. That was indistinguishable from “no schemas”, “schema not found”
 </table>
 </div>
 <p>Implementations that cannot fail can wrap their existing return value in <code class="docutils literal notranslate"><span class="pre">Ok</span></code>:</p>
+<!-- Not run as a doctest: the 56.0.0 code is a trait method with a signature that no longer exists -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
 <span class="k">fn</span><span class="w"> </span><span class="nf">table_exist</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="bp">self</span><span class="p">.</span><span class="n">tables</span><span class="p">.</span><span class="n">contains_key</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
 <span class="p">}</span>
-
-<span class="c1">// 57.0.0</span>
+</pre></div>
+</div>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 57.0.0</span>
 <span class="k">fn</span><span class="w"> </span><span class="nf">table_exist</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="kt">bool</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="nb">Ok</span><span class="p">(</span><span class="bp">self</span><span class="p">.</span><span class="n">tables</span><span class="p">.</span><span class="n">contains_key</span><span class="p">(</span><span class="n">name</span><span class="p">))</span>
 <span class="p">}</span>
 </pre></div>
 </div>
 <p>Callers need to handle the error, typically with <code class="docutils literal notranslate"><span class="pre">?</span></code>:</p>
+<!-- Not run as a doctest: the 56.0.0 code does not compile now that the methods return `Result` -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
 <span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">catalog</span><span class="p">.</span><span class="n">schema</span><span class="p">(</span><span class="s">&quot;public&quot;</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">table</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">schema</span><span class="p">.</span><span class="n">table_names</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
 <span class="p">}</span>
-
-<span class="c1">// 57.0.0</span>
+</pre></div>
+</div>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 57.0.0</span>
 <span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">catalog</span><span class="p">.</span><span class="n">schema</span><span class="p">(</span><span class="s">&quot;public&quot;</span><span class="p">)</span><span class="o">?</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">table</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">schema</span><span class="p">.</span><span class="n">table_names</span><span class="p">()</span><span class="o">?</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
 <span class="p">}</span>
