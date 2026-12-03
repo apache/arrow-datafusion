@@ -49,8 +49,6 @@ pub mod scalar;
 pub mod spans;
 pub mod stats;
 pub mod test_util;
-#[doc(hidden)]
-pub mod timezone;
 pub mod tree_node;
 pub mod types;
 pub mod utils;

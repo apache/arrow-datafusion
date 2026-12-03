@@ -82,7 +82,6 @@ web-time = "1.1.0"
 
 [dev-dependencies]
 chrono = { workspace = true }
-chrono-tz = "0.10.4"
 criterion = { workspace = true }
 insta = { workspace = true }
 rand = { workspace = true }

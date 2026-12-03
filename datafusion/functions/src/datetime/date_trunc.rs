@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::datetime::common::parse_tz;
+use crate::datetime::utc_offsets::{UtcOffsetSpan, UtcOffsetSpans};
 use arrow::array::temporal_conversions::{
     MICROSECONDS, MILLISECONDS, NANOSECONDS, as_datetime_with_timezone,
     timestamp_ns_to_datetime,
@@ -25,7 +26,6 @@ use arrow::datatypes::DataType::{self, Date32, Date64, Time32, Time64, Timestamp
 use arrow::datatypes::TimeUnit::{self, Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{Field, FieldRef};
 use datafusion_common::cast::as_primitive_array;
-use datafusion_common::timezone::{UtcOffsetSpan, UtcOffsetSpans};
 use datafusion_common::types::{NativeType, logical_date, logical_string};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{
@@ -1444,6 +1444,7 @@ mod tests {
         date_trunc_coarse_with_spans, general_date_trunc,
         general_date_trunc_array_fine_granularity, parse_granularity,
     };
+    use crate::datetime::utc_offsets::UtcOffsetSpans;
 
     use arrow::array::cast::as_primitive_array;
     use arrow::array::timezone::Tz;
@@ -1461,7 +1462,6 @@ mod tests {
     use arrow::datatypes::{DataType, Field, TimeUnit};
     use datafusion_common::ScalarValue;
     use datafusion_common::config::ConfigOptions;
-    use datafusion_common::timezone::UtcOffsetSpans;
     use datafusion_expr::interval_arithmetic::Interval;
     use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
     use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};

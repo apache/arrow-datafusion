@@ -3,12 +3,6 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! UTC offset transitions of timezones, computed once per timezone name.
-//!
-//! # Public Only for Internal Use:
-//!
-//! This is not a public API and is for internal use only; see [API policy] for details.
-//!
-//! [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -25,16 +19,6 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// The UTC offsets of a timezone over time: `offsets[i]` holds from
 /// `transitions[i - 1]` (inclusive) to `transitions[i]` (exclusive), both in
 /// epoch seconds, with the first and last spans unbounded.
-///
-/// ```
-/// use datafusion_common::timezone::UtcOffsetSpans;
-///
-/// let spans = UtcOffsetSpans::for_timezone("America/New_York").unwrap();
-/// // New York moved from UTC-5 to UTC-4 at 2024-03-10T07:00:00Z.
-/// assert_eq!(spans.span(1_710_053_999).offset, -5 * 3600);
-/// assert_eq!(spans.span(1_710_054_000).offset, -4 * 3600);
-/// assert_eq!(spans.span(1_710_054_000).start, 1_710_054_000);
-/// ```
 #[derive(Debug)]
 pub struct UtcOffsetSpans {
     transitions: Box<[i64]>,
@@ -88,6 +72,7 @@ impl UtcOffsetSpans {
     }
 
     /// The epoch seconds at which the UTC offset changes, in ascending order.
+    #[cfg(test)]
     pub fn transitions(&self) -> &[i64] {
         &self.transitions
     }

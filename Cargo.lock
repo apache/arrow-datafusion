@@ -1922,7 +1922,6 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "chrono",
- "chrono-tz",
  "criterion",
  "foldhash 0.2.0",
  "half",
