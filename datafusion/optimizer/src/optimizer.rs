@@ -31,6 +31,7 @@ use datafusion_expr::{
 use crate::common_subexpr_eliminate::CommonSubexprEliminate;
 use crate::decorrelate_lateral_join::DecorrelateLateralJoin;
 use crate::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use crate::defer_aggregate_join_keys::DeferAggregateJoinKeys;
 use crate::eliminate_aggregate_distinct::EliminateAggregateDistinct;
 use crate::eliminate_cross_join::EliminateCrossJoin;
 use crate::eliminate_duplicated_expr::EliminateDuplicatedExpr;
@@ -340,6 +341,7 @@ impl Optimizer {
             Arc::new(PushDownLeafProjections::new()),
             Arc::new(OptimizeProjections::new()),
             Arc::new(ReplaceFilterTop1::new()),
+            Arc::new(DeferAggregateJoinKeys::new()),
             Arc::new(MaterializeCommonSubplans::new()),
         ];
 

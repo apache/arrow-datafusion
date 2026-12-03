@@ -30,6 +30,7 @@ pub mod common_subexpr_eliminate;
 pub mod decorrelate;
 pub mod decorrelate_lateral_join;
 pub mod decorrelate_predicate_subquery;
+pub mod defer_aggregate_join_keys;
 pub mod eliminate_aggregate_distinct;
 pub mod eliminate_cross_join;
 pub mod eliminate_duplicated_expr;
