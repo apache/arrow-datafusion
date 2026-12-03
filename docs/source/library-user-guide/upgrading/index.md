@@ -385,12 +385,20 @@ the name `""`.
 // Before
 let arg_types: Vec<DataType> = args.iter().map(|a| a.data_type.clone()).collect();
 let return_type: Option<DataType> = definition.return_type;
+```
 
+<!-- But can run the after -->
+
+```rust
+# use datafusion::arrow::datatypes::DataType;
+# use datafusion::logical_expr::{CreateFunction, OperateFunctionArg};
+# fn example(args: &[OperateFunctionArg], definition: CreateFunction) {
 // After
 let arg_types: Vec<DataType> = args.iter().map(|a| a.field.data_type().clone()).collect();
 let return_type: Option<DataType> = definition
     .return_field
     .map(|field| field.data_type().clone());
+# }
 ```
 
 `CreateFunction::try_new` takes `Option<FieldRef>` for the return type.
