@@ -472,6 +472,17 @@ SHOW datafusion.format.time_format
 ----
 datafusion.format.time_format %H-%M-%S
 
+statement error datafusion\.format\.time_format
+SET datafusion.format.time_format = '%Y'
+
+statement error datafusion\.format\.time_format
+SET datafusion.format.time_format = '%'
+
+query TT
+SHOW datafusion.format.time_format
+----
+datafusion.format.time_format %H-%M-%S
+
 statement ok
 RESET datafusion.format.time_format
 
