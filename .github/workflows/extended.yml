@@ -67,7 +67,7 @@ jobs:
               sudo apt-get update
               sudo apt-get install -y protobuf-compiler
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2  # v2.90.2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: nextest
       # For debugging, test binaries can be large.

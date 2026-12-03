@@ -212,6 +212,34 @@ mod skip_partial;
 mod spill;
 mod topk;
 
+/// Batches passing between operators are bounded by `batch_size` rows and are
+/// not charged to the memory pool. A partial-state batch is charged only when
+/// its rows carry more than this many bytes on average, which means a row holds
+/// many input values (`median`, `array_agg`), so its size follows the input.
+const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
+
+/// Below this size a batch is never charged, whatever its row count.
+const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
+
+fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+    let in_flight_bytes = batch
+        .num_rows()
+        .saturating_mul(MAX_IN_FLIGHT_STATE_BYTES_PER_ROW)
+        .max(MIN_CHARGED_STATE_BATCH_BYTES);
+    let buffer_bytes =
+        datafusion_common::utils::memory::get_record_batch_memory_size(batch);
+    if buffer_bytes <= in_flight_bytes {
+        return 0;
+    }
+    // A zero-copy slice of a larger output shares buffers that its producer
+    // still reserves, so charge only the bytes its rows reference.
+    let sizes = crate::spill::spilled_row_sizes::SpilledRowSizes::new(batch);
+    let bytes = (0..batch.num_rows())
+        .map(|row| sizes.row(row))
+        .fold(0usize, usize::saturating_add);
+    if bytes > in_flight_bytes { bytes } else { 0 }
+}
+
 /// Hard-coded seed for aggregations to ensure hash values differ from `RepartitionExec`, avoiding collisions.
 const AGGREGATION_HASH_SEED: datafusion_common::hash_utils::RandomState =
     // This seed is chosen to be a large 64-bit number
@@ -3206,6 +3234,10 @@ fn merge_expressions(
 
 pub type AccumulatorItem = Box<dyn Accumulator>;
 
+#[deprecated(
+    since = "57.0.0",
+    note = "No longer used by DataFusion. Call `AggregateFunctionExpr::create_accumulator` for each expression instead"
+)]
 pub fn create_accumulators(
     aggr_expr: &[Arc<AggregateFunctionExpr>],
 ) -> Result<Vec<AccumulatorItem>> {
@@ -3229,6 +3261,10 @@ pub(crate) fn create_accumulators_with_metrics(
 
 /// returns a vector of ArrayRefs, where each entry corresponds to either the
 /// final value (mode = Final, FinalPartitioned and Single) or states (mode = Partial)
+#[deprecated(
+    since = "57.0.0",
+    note = "No longer used by DataFusion. Call `Accumulator::evaluate` or `Accumulator::state` for each accumulator instead"
+)]
 pub fn finalize_aggregation(
     accumulators: &mut [AccumulatorItem],
     mode: &AggregateMode,
@@ -3259,6 +3295,10 @@ pub fn finalize_aggregation(
 }
 
 /// Evaluates groups of expressions against a record batch.
+#[deprecated(
+    since = "57.0.0",
+    note = "No longer used by DataFusion. Call `evaluate_expressions_to_arrays` for each group of expressions instead"
+)]
 pub fn evaluate_many(
     expr: &[Vec<Arc<dyn PhysicalExpr>>],
     batch: &RecordBatch,

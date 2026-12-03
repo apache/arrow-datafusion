@@ -416,7 +416,7 @@ jobs:
       - name: Install llvm-tools-preview
         run: rustup component add llvm-tools-preview
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: cargo-llvm-cov
       - name: Rust Dependency Cache
@@ -595,7 +595,7 @@ jobs:
               clang-18 --version
               clang++-18 --version
           - name: Setup wasm-pack
-            uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+            uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
             with:
               tool: wasm-pack
       - name: Run tests with headless mode
@@ -708,25 +708,6 @@ jobs:
           cargo xtask ci step test substrait-optimized
           cargo xtask ci step test unparser
 
-  #  Temporarily commenting out the Windows flow, the reason is enormously slow running build
-  #  Waiting for new Windows 2025 github runner
-  #  Details: https://github.com/apache/datafusion/issues/13726
-  #
-  #  windows:
-  #    name: cargo test (win64)
-  #    runs-on: windows-latest
-  #    steps:
-  #      - uses: actions/checkout@v4
-  #        with:
-  #          submodules: true
-  #      - name: Setup Rust toolchain
-  #        uses: ./.github/actions/setup-windows-builder
-  #      - name: Run tests (excluding doctests)
-  #        shell: bash
-  #        run: |
-  #          export PATH=$PATH:$HOME/d/protoc/bin
-  #          cargo test --lib --tests --bins --features avro,json,backtrace
-
   # macOS scope is narrowed to `datafusion-ffi`: the only bug class amd64
   # cannot reproduce is FFI cdylib loading (`.dylib` vs `.so` resolution in
   # datafusion/ffi/src/tests/utils.rs). All other macos-only failures
@@ -758,7 +739,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Install protoc
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: protoc@3.36.2
       - name: Run gen
@@ -835,7 +816,7 @@ jobs:
           submodules: true
           fetch-depth: 1
       - name: Install taplo
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: taplo-cli@0.10.0
       # if you encounter an error, try running 'taplo format' to fix the formatting automatically.
@@ -931,7 +912,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Install cargo-msrv
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: cargo-msrv
 

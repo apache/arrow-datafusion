@@ -31,11 +31,11 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::parquet_to_arrow_schema;
+use parquet::arrow::{ArrowSchemaConverter, parquet_column, parquet_to_arrow_schema};
 use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-    RowGroupMetaData, SortingColumn,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
@@ -113,6 +113,33 @@ fn requires_unsigned_byte_array_order(column: &ColumnDescriptor) -> bool {
         column.physical_type(),
         PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
     ) && column.sort_order() != SortOrder::SIGNED
+}
+
+/// Whether a row group statistics entry without a `null_count` means zero.
+///
+/// parquet-rs before 53.1.0 left out `null_count` when it was zero
+/// (<https://github.com/apache/arrow-rs/pull/6490>), so for those writers a
+/// missing count is zero. For any other writer, or an unparsable `created_by`,
+/// it is unknown.
+pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool {
+    let Some((writer, version)) = file_metadata
+        .created_by()
+        .and_then(|created_by| created_by.split_once(" version "))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', ' ', '-']).map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match writer {
+        "parquet-rs" => (major, minor) < (53, 1),
+        // DataFusion 42.1.0 was the first release to require parquet >= 53.1.0.
+        // A 42.0.x build may have resolved a newer parquet, but such a writer
+        // never omits a count, so a missing count still means zero.
+        "datafusion" => (major, minor) < (42, 1),
+        _ => false,
+    }
 }
 
 /// Whether a column's min/max bounds lack a comparison order matching Arrow's.
@@ -616,6 +643,7 @@ impl<'a> DFParquetMetadata<'a> {
         statistics.num_rows = Precision::Exact(num_rows);
 
         let file_metadata = metadata.file_metadata();
+        let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
         let mut physical_file_schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
@@ -649,10 +677,13 @@ impl<'a> DFParquetMetadata<'a> {
                 .for_each(|(idx, field)| {
                     match leaf_resolver.converter(field.name()) {
                         Ok(stats_converter) => {
-                            // An omitted count must not become an exact zero in
-                            // file statistics used for pruning and aggregates.
-                            let stats_converter =
-                                stats_converter.with_missing_null_counts_as_zero(false);
+                            // A missing count is zero only for writers that omitted
+                            // zero counts; otherwise it stays unknown, so file
+                            // statistics never report a guessed exact zero.
+                            let stats_converter = stats_converter
+                                .with_missing_null_counts_as_zero(
+                                    missing_null_counts_as_zero,
+                                );
                             let parquet_index = stats_converter.parquet_column_index();
                             if parquet_index.is_some_and(|index| {
                                 has_untrusted_min_max_order(
@@ -1149,12 +1180,13 @@ impl FileMetadata for CachedParquetMetaData {
 ///
 /// Returns `Ok(None)` if the referenced column is not in `writer_schema`, such as a
 /// hive partition column that is removed before writing the Parquet file. Returns
-/// `Err` if the expression is not a simple column reference or references a column
-/// outside `input_schema`.
+/// `Err` if the expression is not a simple column reference, references a column
+/// outside `input_schema`, or references a nested column.
 pub(crate) fn sort_expr_to_sorting_column(
     sort_expr: &PhysicalSortExpr,
     input_schema: &Schema,
     writer_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
 ) -> Result<Option<SortingColumn>> {
     let column = sort_expr.expr.downcast_ref::<Column>().ok_or_else(|| {
         DataFusionError::Plan(format!(
@@ -1172,14 +1204,25 @@ pub(crate) fn sort_expr_to_sorting_column(
             input_schema.fields().len()
         )
     })?;
-    let Some((writer_index, _)) = writer_schema.column_with_name(input_field.name())
-    else {
+    if writer_schema.column_with_name(input_field.name()).is_none() {
         return Ok(None);
+    }
+
+    // `column_idx` is a Parquet leaf column index, which differs from the Arrow
+    // field index when an earlier field is nested, such as a struct.
+    let Some((leaf_index, _)) =
+        parquet_column(parquet_schema, writer_schema, input_field.name())
+    else {
+        return Err(DataFusionError::Plan(format!(
+            "Parquet sorting_columns only supports primitive columns, \
+                 but got nested column: {}",
+            input_field.name()
+        )));
     };
 
-    let column_idx: i32 = writer_index.try_into().map_err(|_| {
+    let column_idx: i32 = leaf_index.try_into().map_err(|_| {
         DataFusionError::Plan(format!(
-            "Column index {writer_index} is too large to be represented as i32"
+            "Column index {leaf_index} is too large to be represented as i32"
         ))
     })?;
 
@@ -1193,18 +1236,24 @@ pub(crate) fn sort_expr_to_sorting_column(
 /// Convert a [`LexOrdering`] to `Vec<SortingColumn>` for Parquet.
 ///
 /// Columns that are not present in `writer_schema` are omitted from the resulting
-/// metadata. Returns `Err` if any expression is not a simple column reference or
-/// references a column outside `input_schema`.
+/// metadata. Returns `Err` if any expression is not a simple column reference,
+/// references a column outside `input_schema`, or references a nested column.
 pub(crate) fn lex_ordering_to_sorting_columns(
     ordering: &LexOrdering,
     input_schema: &Schema,
     writer_schema: &Schema,
 ) -> Result<Vec<SortingColumn>> {
+    let parquet_schema = ArrowSchemaConverter::new().convert(writer_schema)?;
     ordering
         .iter()
         .filter_map(|sort_expr| {
-            sort_expr_to_sorting_column(sort_expr, input_schema, writer_schema)
-                .transpose()
+            sort_expr_to_sorting_column(
+                sort_expr,
+                input_schema,
+                writer_schema,
+                &parquet_schema,
+            )
+            .transpose()
         })
         .collect()
 }
@@ -1281,7 +1330,7 @@ mod tests {
     use super::*;
     use arrow::array::Int32Array;
     use arrow::compute::SortOptions;
-    use arrow::datatypes::Field;
+    use arrow::datatypes::{Field, Fields};
 
     #[test]
     fn test_lex_ordering_to_sorting_columns_uses_writer_schema() -> Result<()> {
@@ -1328,6 +1377,49 @@ mod tests {
                 },
             ]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_lex_ordering_to_sorting_columns_uses_leaf_index() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new(
+                "st",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("y", DataType::Int32, true),
+                ])),
+                true,
+            ),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+
+        // The struct takes leaves 0 and 1, so `b` is leaf 3, not field 2
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("b", 2)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let sorting_columns =
+            lex_ordering_to_sorting_columns(&ordering, &schema, &schema)?;
+        assert_eq!(
+            sorting_columns,
+            vec![SortingColumn {
+                column_idx: 3,
+                descending: false,
+                nulls_first: true,
+            }]
+        );
+
+        // A nested column can't be a Parquet sorting column
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("st", 0)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        assert!(lex_ordering_to_sorting_columns(&ordering, &schema, &schema).is_err());
 
         Ok(())
     }
@@ -1584,6 +1676,43 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(statistics.column_statistics[0].null_count, expected);
+            }
+        }
+
+        #[test]
+        fn test_missing_null_counts_are_zero_by_writer() {
+            for (created_by, expected) in [
+                (Some("parquet-rs version 53.0.0"), true),
+                (Some("parquet-rs version 52.2.0"), true),
+                (Some("parquet-rs version 53.0.0-SNAPSHOT"), true),
+                (Some("parquet-rs version 53.1.0"), false),
+                (Some("parquet-rs version 54.0.0"), false),
+                (Some("datafusion version 42.0.0"), true),
+                (Some("datafusion version 42.1.0"), false),
+                (Some("datafusion version 56.0.0"), false),
+                (Some("parquet-mr version 1.13.1 (build abc)"), false),
+                (Some("parquet-cpp-arrow version 53.0.0"), false),
+                (Some("impala version 4.0.0"), false),
+                (Some("parquet-rs 53.0.0"), false),
+                (Some("parquet-rs version unknown"), false),
+                (Some("parquet-rs version 53"), false),
+                (Some("custom writer"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let file_metadata = FileMetaData::new(
+                    1,
+                    0,
+                    created_by.map(str::to_owned),
+                    None,
+                    create_schema_descr(1),
+                    None,
+                );
+                assert_eq!(
+                    missing_null_counts_are_zero(&file_metadata),
+                    expected,
+                    "created_by: {created_by:?}"
+                );
             }
         }
 

@@ -130,3 +130,100 @@ mod deserialization {
         run_in_child_with(TEST_NAME, 2_000, deserialize_on_two_mib_stack);
     }
 }
+
+#[cfg(feature = "recursive_protection")]
+mod physical_plan {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::expressions::{binary, lit};
+    use datafusion::physical_plan::limit::LocalLimitExec;
+    use datafusion_execution::TaskContext;
+    use datafusion_proto::physical_plan::from_proto::parse_physical_expr;
+    use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
+    use datafusion_proto::physical_plan::{
+        AsExecutionPlan, DefaultPhysicalExtensionCodec,
+    };
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+
+    use super::run_in_child_with;
+
+    #[test]
+    fn deeply_nested_physical_plan_roundtrip_uses_a_growable_stack() {
+        run_in_child_with(
+            "cases::stack_safety::physical_plan::deeply_nested_physical_plan_roundtrip_uses_a_growable_stack",
+            2_000,
+            |depth| {
+                let mut plan: Arc<dyn ExecutionPlan> =
+                    Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+                for _ in 0..depth {
+                    plan = Arc::new(LocalLimitExec::new(plan, 10));
+                }
+
+                std::thread::Builder::new()
+                    .name("two-megabyte-stack".into())
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        let codec = DefaultPhysicalExtensionCodec {};
+                        let proto =
+                            PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+                                .unwrap();
+                        let decoded = proto
+                            .try_into_physical_plan(&TaskContext::default(), &codec)
+                            .unwrap();
+
+                        let mut actual_depth = 0;
+                        let mut cur = Arc::clone(&decoded);
+                        while let Some(&child) = cur.children().first() {
+                            actual_depth += 1;
+                            cur = Arc::clone(child);
+                        }
+                        assert_eq!(actual_depth, depth);
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn deeply_nested_physical_expr_roundtrip_uses_a_growable_stack() {
+        run_in_child_with(
+            "cases::stack_safety::physical_plan::deeply_nested_physical_expr_roundtrip_uses_a_growable_stack",
+            2_000,
+            |depth| {
+                let schema = Arc::new(Schema::empty());
+                let mut expr = lit(0_i64);
+                for _ in 0..depth {
+                    expr = binary(expr, Operator::Plus, lit(1_i64), &schema).unwrap();
+                }
+
+                std::thread::Builder::new()
+                    .name("two-megabyte-stack".into())
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        let codec = DefaultPhysicalExtensionCodec {};
+                        let proto = serialize_physical_expr(&expr, &codec).unwrap();
+                        let decoded = parse_physical_expr(
+                            &proto,
+                            &TaskContext::default(),
+                            &schema,
+                            &codec,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            decoded.data_type(&schema).unwrap(),
+                            expr.data_type(&schema).unwrap()
+                        );
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            },
+        );
+    }
+}

@@ -67,7 +67,14 @@ use crate::window_state::WindowAggState;
 /// |false                |true/false                    |true              | [`evaluate_all_with_rank`] |
 /// |true                 |true/false                    |true/false        | [`evaluate`]               |
 ///
+/// A function that uses the window frame can also implement
+/// [`evaluate_ranges`] and return `true` from
+/// [`evaluates_frames_independently`], so that the frames of several
+/// partitions are evaluated in one call.
+///
 /// [`evaluate`]: Self::evaluate
+/// [`evaluate_ranges`]: Self::evaluate_ranges
+/// [`evaluates_frames_independently`]: Self::evaluates_frames_independently
 /// [`evaluate_all`]: Self::evaluate_all
 /// [`evaluate_all_with_rank`]: Self::evaluate_all_with_rank
 /// [`uses_window_frame`]: Self::uses_window_frame
@@ -212,6 +219,20 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
             results.push(self.evaluate(values, range)?);
         }
         ScalarValue::iter_to_array(results)
+    }
+
+    /// Returns `true` if, until [`Self::memoize`] is called, the result of
+    /// [`Self::evaluate_ranges`] for a frame depends only on the rows of
+    /// `values` inside that frame. A new evaluator can then evaluate the
+    /// frames of several partitions, concatenated in `values`, in one call.
+    ///
+    /// The default [`Self::evaluate_ranges`] builds its result with
+    /// [`ScalarValue::iter_to_array`], which gives every row of a dictionary
+    /// its own key. A function with a dictionary return type that sets this
+    /// flag should override `evaluate_ranges`, or the keys can overflow once
+    /// the partitions of one call hold more rows than the key type can index.
+    fn evaluates_frames_independently(&self) -> bool {
+        false
     }
 
     /// [`PartitionEvaluator::evaluate_all_with_rank`] is called for window

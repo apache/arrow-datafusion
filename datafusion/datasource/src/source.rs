@@ -27,6 +27,11 @@ use itertools::Itertools;
 
 use crate::file::FileSource;
 use crate::file_scan_config::FileScanConfig;
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionDataSourceFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_data_source;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Constraints, Result, Statistics};
@@ -274,27 +279,23 @@ pub trait DataSource: Any + Send + Sync + Debug {
         self.open(args.partition, args.context)
     }
 
-    /// Serialize this data source to a full [`PhysicalPlanNode`] (a
-    /// `DataSourceExec` wrapping this source), if it knows how.
+    /// Serialize this data source into a [`DataSourceNode`], if it knows how.
+    /// [`DataSourceExec`] wraps the result in its own plan node.
     ///
-    /// This is the `DataSource` analog of
-    /// [`ExecutionPlan::try_to_proto`].
-    /// [`DataSourceExec::try_to_proto`](crate::source::DataSourceExec) delegates
-    /// to this hook, which for file scans forwards to
-    /// [`FileSource::try_to_proto`]
-    /// through the shared [`FileScanConfig`]
-    /// spine.
+    /// A data source defined outside DataFusion returns the `extension` arm, which
+    /// carries a name and an opaque payload.
+    /// Implement [`ExtensionDataSourceFromProto`] and register it so that the
+    /// decoding session can rebuild the source from that payload.
     ///
-    /// * `Ok(None)` (the default) — "I don't serialize myself"; the caller falls
-    ///   back to the central downcast chain in `datafusion-proto`.
-    /// * `Ok(Some(node))` — fully serialized; the caller must not fall back.
+    /// The default returns `Ok(None)`. The caller then encodes the whole
+    /// [`DataSourceExec`] with its extension codec.
     ///
-    /// [`PhysicalPlanNode`]: datafusion_proto_models::protobuf::PhysicalPlanNode
+    /// [`DataSourceNode`]: datafusion_proto_models::protobuf::DataSourceNode
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_source(
         &self,
         _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSourceNode>> {
         Ok(None)
     }
 }
@@ -594,16 +595,28 @@ impl ExecutionPlan for DataSourceExec {
         Ok(Arc::new(new_exec))
     }
 
-    /// Delegates serialization to the wrapped [`DataSource`]. For file scans the
-    /// concrete [`FileSource`] emits the node via its
-    /// own `try_to_proto` hook, keeping the format-specific wire logic in the
-    /// format crate.
+    /// Wraps the [`DataSourceNode`] emitted by the wrapped [`DataSource`] in a
+    /// `DataSourceExecNode`.
+    ///
+    /// [`DataSourceNode`]: datafusion_proto_models::protobuf::DataSourceNode
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
-        self.data_source().try_to_proto(ctx)
+        use datafusion_proto_models::protobuf;
+        let Some(source) = self.data_source().try_to_proto_source(ctx)? else {
+            return Ok(None);
+        };
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(
+                protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+                    protobuf::DataSourceExecNode {
+                        source: Some(source),
+                    },
+                ),
+            ),
+        }))
     }
 }
 

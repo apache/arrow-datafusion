@@ -1,0 +1,503 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for SQL keywords used as unquoted table, column and alias names.
+#
+# Whether an unquoted keyword is accepted as an identifier is decided by
+# sqlparser, so these queries are sensitive to sqlparser upgrades.
+
+statement ok
+CREATE TABLE t AS SELECT 1 AS id;
+
+##########
+# `only` as an unquoted table name
+##########
+
+statement ok
+CREATE TABLE "only" AS SELECT 100 AS id;
+
+query I
+SELECT * FROM only;
+----
+100
+
+query I
+SELECT x.id FROM only x;
+----
+100
+
+query I
+SELECT x.id FROM only AS x;
+----
+100
+
+query I
+SELECT * FROM only WHERE id = 100;
+----
+100
+
+query II
+SELECT * FROM only, t;
+----
+100 1
+
+query II
+SELECT * FROM t JOIN only ON true;
+----
+1 100
+
+query I
+WITH only AS (SELECT 200 AS id) SELECT * FROM only;
+----
+200
+
+statement ok
+DROP TABLE "only";
+
+##########
+# `on` as an unquoted table name
+##########
+
+statement ok
+CREATE TABLE "on" AS SELECT 100 AS id;
+
+query I
+SELECT * FROM on;
+----
+100
+
+query I
+SELECT x.id FROM on x;
+----
+100
+
+query I
+SELECT x.id FROM on AS x;
+----
+100
+
+query I
+SELECT * FROM on WHERE id = 100;
+----
+100
+
+query II
+SELECT * FROM on, t;
+----
+100 1
+
+query II
+SELECT * FROM t JOIN on ON true;
+----
+1 100
+
+query I
+WITH on AS (SELECT 200 AS id) SELECT * FROM on;
+----
+200
+
+statement ok
+DROP TABLE "on";
+
+##########
+# `where` as an unquoted table name
+##########
+
+statement ok
+CREATE TABLE "where" AS SELECT 100 AS id;
+
+query I
+SELECT * FROM where;
+----
+100
+
+query I
+SELECT x.id FROM where x;
+----
+100
+
+query I
+SELECT x.id FROM where AS x;
+----
+100
+
+query I
+SELECT * FROM where WHERE id = 100;
+----
+100
+
+query II
+SELECT * FROM where, t;
+----
+100 1
+
+query II
+SELECT * FROM t JOIN where ON true;
+----
+1 100
+
+query I
+WITH where AS (SELECT 200 AS id) SELECT * FROM where;
+----
+200
+
+statement ok
+DROP TABLE "where";
+
+##########
+# `limit` as an unquoted table name
+##########
+
+statement ok
+CREATE TABLE "limit" AS SELECT 100 AS id;
+
+query I
+SELECT * FROM limit;
+----
+100
+
+query I
+SELECT x.id FROM limit x;
+----
+100
+
+query I
+SELECT x.id FROM limit AS x;
+----
+100
+
+query I
+SELECT * FROM limit WHERE id = 100;
+----
+100
+
+query II
+SELECT * FROM limit, t;
+----
+100 1
+
+query II
+SELECT * FROM t JOIN limit ON true;
+----
+1 100
+
+query I
+WITH limit AS (SELECT 200 AS id) SELECT * FROM limit;
+----
+200
+
+statement ok
+DROP TABLE "limit";
+
+##########
+# `into` as an unquoted table name
+##########
+
+statement ok
+CREATE TABLE "into" AS SELECT 100 AS id;
+
+query I
+SELECT * FROM into;
+----
+100
+
+query I
+SELECT x.id FROM into x;
+----
+100
+
+query I
+SELECT x.id FROM into AS x;
+----
+100
+
+query I
+SELECT * FROM into WHERE id = 100;
+----
+100
+
+query II
+SELECT * FROM into, t;
+----
+100 1
+
+query II
+SELECT * FROM t JOIN into ON true;
+----
+1 100
+
+query I
+WITH into AS (SELECT 200 AS id) SELECT * FROM into;
+----
+200
+
+statement ok
+DROP TABLE "into";
+
+##########
+# `having` as an unquoted table name
+##########
+
+statement ok
+CREATE TABLE "having" AS SELECT 100 AS id;
+
+query I
+SELECT * FROM having;
+----
+100
+
+query I
+SELECT x.id FROM having x;
+----
+100
+
+query I
+SELECT x.id FROM having AS x;
+----
+100
+
+query I
+SELECT * FROM having WHERE id = 100;
+----
+100
+
+query II
+SELECT * FROM having, t;
+----
+100 1
+
+query II
+SELECT * FROM t JOIN having ON true;
+----
+1 100
+
+query I
+WITH having AS (SELECT 200 AS id) SELECT * FROM having;
+----
+200
+
+statement ok
+DROP TABLE "having";
+
+##########
+# Keywords as unquoted column names
+##########
+
+statement ok
+CREATE TABLE keyword_columns AS SELECT
+  1 AS id,
+  10 AS "where",
+  20 AS "limit",
+  30 AS "into",
+  40 AS "having",
+  50 AS "window",
+  60 AS "union",
+  70 AS "order",
+  80 AS "offset",
+  90 AS "intersect",
+  100 AS "group",
+  110 AS "for",
+  120 AS "fetch",
+  130 AS "except";
+
+query I
+SELECT where FROM keyword_columns;
+----
+10
+
+query II
+SELECT where, id FROM keyword_columns;
+----
+10 1
+
+query I
+SELECT where + 1 FROM keyword_columns;
+----
+11
+
+query I
+SELECT limit FROM keyword_columns;
+----
+20
+
+query II
+SELECT limit, id FROM keyword_columns;
+----
+20 1
+
+query I
+SELECT limit + 1 FROM keyword_columns;
+----
+21
+
+query I
+SELECT into FROM keyword_columns;
+----
+30
+
+query II
+SELECT into, id FROM keyword_columns;
+----
+30 1
+
+query I
+SELECT into + 1 FROM keyword_columns;
+----
+31
+
+query I
+SELECT having FROM keyword_columns;
+----
+40
+
+query II
+SELECT having, id FROM keyword_columns;
+----
+40 1
+
+query I
+SELECT having + 1 FROM keyword_columns;
+----
+41
+
+query I
+SELECT window FROM keyword_columns;
+----
+50
+
+query II
+SELECT window, id FROM keyword_columns;
+----
+50 1
+
+query I
+SELECT window + 1 FROM keyword_columns;
+----
+51
+
+query I
+SELECT union FROM keyword_columns;
+----
+60
+
+query II
+SELECT union, id FROM keyword_columns;
+----
+60 1
+
+query I
+SELECT union + 1 FROM keyword_columns;
+----
+61
+
+query I
+SELECT order FROM keyword_columns;
+----
+70
+
+query II
+SELECT order, id FROM keyword_columns;
+----
+70 1
+
+query I
+SELECT order + 1 FROM keyword_columns;
+----
+71
+
+query I
+SELECT offset FROM keyword_columns;
+----
+80
+
+query II
+SELECT offset, id FROM keyword_columns;
+----
+80 1
+
+query I
+SELECT offset + 1 FROM keyword_columns;
+----
+81
+
+query I
+SELECT intersect FROM keyword_columns;
+----
+90
+
+query II
+SELECT intersect, id FROM keyword_columns;
+----
+90 1
+
+query I
+SELECT intersect + 1 FROM keyword_columns;
+----
+91
+
+query I
+SELECT group FROM keyword_columns;
+----
+100
+
+query II
+SELECT group, id FROM keyword_columns;
+----
+100 1
+
+query I
+SELECT group + 1 FROM keyword_columns;
+----
+101
+
+query I
+SELECT for FROM keyword_columns;
+----
+110
+
+query II
+SELECT for, id FROM keyword_columns;
+----
+110 1
+
+query I
+SELECT for + 1 FROM keyword_columns;
+----
+111
+
+query I
+SELECT fetch FROM keyword_columns;
+----
+120
+
+query II
+SELECT fetch, id FROM keyword_columns;
+----
+120 1
+
+query I
+SELECT fetch + 1 FROM keyword_columns;
+----
+121
+
+query I
+SELECT except FROM keyword_columns;
+----
+130
+
+query II
+SELECT except, id FROM keyword_columns;
+----
+130 1
+
+query I
+SELECT except + 1 FROM keyword_columns;
+----
+131
+
+statement ok
+DROP TABLE keyword_columns;
+
+statement ok
+DROP TABLE t;

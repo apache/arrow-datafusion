@@ -731,9 +731,10 @@ impl ExecutionPlan for SortMergeJoinExec {
         let right = self.right.execute(partition, Arc::clone(&context))?;
         let (on_left, on_right) = self.on.iter().cloned().unzip();
 
-        let joined = sort_merge_join_stream(
+        sort_merge_join_stream(
             SortMergeJoinInputs {
                 schema: Arc::clone(&self.schema),
+                projection: self.projection.clone(),
                 sort_options: self.sort_options.clone(),
                 null_equality: self.null_equality,
                 null_aware,
@@ -747,16 +748,7 @@ impl ExecutionPlan for SortMergeJoinExec {
             },
             &self.metrics,
             &context,
-        )?;
-
-        let Some(projection) = self.projection.clone() else {
-            return Ok(joined);
-        };
-        let schema = self.schema();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&schema),
-            joined.map(move |batch| Ok(batch?.project(&projection)?)),
-        )))
+        )
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -1049,6 +1041,8 @@ impl SortMergeJoinExec {
 pub(crate) struct SortMergeJoinInputs {
     /// The join schema (before any projection)
     pub(crate) schema: SchemaRef,
+    /// The columns of `schema` that the join emits, in order
+    pub(crate) projection: Option<Vec<usize>>,
     /// Sort options of the join keys, one per key, that both inputs are sorted with
     pub(crate) sort_options: Vec<SortOptions>,
     pub(crate) null_equality: NullEquality,
@@ -1079,6 +1073,7 @@ pub(crate) fn sort_merge_join_stream(
 ) -> Result<SendableRecordBatchStream> {
     let SortMergeJoinInputs {
         schema,
+        projection,
         sort_options,
         null_equality,
         null_aware,
@@ -1091,12 +1086,13 @@ pub(crate) fn sort_merge_join_stream(
         partition,
     } = inputs;
 
-    let (streamed, buffered, on_streamed, on_buffered) =
-        if SortMergeJoinExec::probe_side(&join_type) == JoinSide::Left {
-            (left, right, on_left, on_right)
-        } else {
-            (right, left, on_right, on_left)
-        };
+    let left_width = left.schema().fields().len();
+    let streamed_is_left = SortMergeJoinExec::probe_side(&join_type) == JoinSide::Left;
+    let (streamed, buffered, on_streamed, on_buffered) = if streamed_is_left {
+        (left, right, on_left, on_right)
+    } else {
+        (right, left, on_right, on_left)
+    };
 
     let batch_size = context.session_config().batch_size();
     // The stream spills its buffered batches when it cannot grow, so a
@@ -1121,7 +1117,7 @@ pub(crate) fn sort_merge_join_stream(
             | JoinType::LeftMark
             | JoinType::RightMark
     ) {
-        BitwiseSortMergeJoinStream::try_new(
+        let stream = BitwiseSortMergeJoinStream::try_new(
             schema,
             sort_options,
             null_equality,
@@ -1138,10 +1134,35 @@ pub(crate) fn sort_merge_join_stream(
             reservation,
             spill_manager,
             context.runtime_env(),
-        )
+        )?;
+        project_stream(stream, projection)
     } else {
-        MaterializingSortMergeJoinStream::try_new(
-            schema,
+        // The stream materializes only the columns that the projection keeps,
+        // in the join schema's order, and `project_stream` puts them in the
+        // projection's order.
+        let mut emitted = projection
+            .clone()
+            .unwrap_or_else(|| (0..schema.fields().len()).collect());
+        emitted.sort_unstable();
+        emitted.dedup();
+        let split = emitted.partition_point(|&c| c < left_width);
+        let left_columns = emitted[..split].to_vec();
+        let right_columns = emitted[split..].iter().map(|c| c - left_width).collect();
+        let reorder = projection.filter(|p| *p != emitted).map(|projection| {
+            projection
+                .iter()
+                .map(|c| emitted.partition_point(|e| e < c))
+                .collect()
+        });
+        let (streamed_columns, buffered_columns) = if streamed_is_left {
+            (left_columns, right_columns)
+        } else {
+            (right_columns, left_columns)
+        };
+        let stream = MaterializingSortMergeJoinStream::try_new(
+            Arc::new(schema.project(&emitted)?),
+            streamed_columns,
+            buffered_columns,
             sort_options,
             null_equality,
             streamed,
@@ -1155,6 +1176,22 @@ pub(crate) fn sort_merge_join_stream(
             reservation,
             spill_manager,
             context.runtime_env(),
-        )
+        )?;
+        project_stream(stream, reorder)
     }
+}
+
+/// `stream` with each batch reduced to the columns of `projection`, in order.
+fn project_stream(
+    stream: SendableRecordBatchStream,
+    projection: Option<Vec<usize>>,
+) -> Result<SendableRecordBatchStream> {
+    let Some(projection) = projection else {
+        return Ok(stream);
+    };
+    let schema = Arc::new(stream.schema().project(&projection)?);
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream.map(move |batch| Ok(batch?.project(&projection)?)),
+    )))
 }
