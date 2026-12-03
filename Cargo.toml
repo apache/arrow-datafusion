@@ -400,21 +400,21 @@ inherits = "ci"
 opt-level = 1
 
 [patch.crates-io]
-arrow = { path = "../arrow-rs-polars-gap/arrow" }
-arrow-arith = { path = "../arrow-rs-polars-gap/arrow-arith" }
-arrow-array = { path = "../arrow-rs-polars-gap/arrow-array" }
-arrow-avro = { path = "../arrow-rs-polars-gap/arrow-avro" }
-arrow-buffer = { path = "../arrow-rs-polars-gap/arrow-buffer" }
-arrow-cast = { path = "../arrow-rs-polars-gap/arrow-cast" }
-arrow-cmp = { path = "../arrow-rs-polars-gap/arrow-cmp" }
-arrow-csv = { path = "../arrow-rs-polars-gap/arrow-csv" }
-arrow-data = { path = "../arrow-rs-polars-gap/arrow-data" }
-arrow-flight = { path = "../arrow-rs-polars-gap/arrow-flight" }
-arrow-ipc = { path = "../arrow-rs-polars-gap/arrow-ipc" }
-arrow-json = { path = "../arrow-rs-polars-gap/arrow-json" }
-arrow-ord = { path = "../arrow-rs-polars-gap/arrow-ord" }
-arrow-row = { path = "../arrow-rs-polars-gap/arrow-row" }
-arrow-schema = { path = "../arrow-rs-polars-gap/arrow-schema" }
-arrow-select = { path = "../arrow-rs-polars-gap/arrow-select" }
-arrow-string = { path = "../arrow-rs-polars-gap/arrow-string" }
-parquet = { path = "../arrow-rs-polars-gap/parquet" }
+arrow = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-arith = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-array = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-avro = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-buffer = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-cast = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-cmp = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-csv = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-data = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-flight = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-ipc = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-json = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-ord = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-row = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-schema = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-select = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-string = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+parquet = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
