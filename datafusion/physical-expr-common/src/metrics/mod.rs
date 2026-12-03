@@ -89,26 +89,24 @@ impl Display for Metric {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.value.name())?;
 
-        let mut iter = self
-            .partition
-            .iter()
-            .map(|partition| Label::new("partition", partition.to_string()))
-            .chain(self.labels().iter().cloned())
-            .peekable();
-
         // print out the labels specially
-        if iter.peek().is_some() {
+        if self.partition.is_some() || !self.labels().is_empty() {
             write!(f, "{{")?;
 
             let mut is_first = true;
-            for i in iter {
+            if let Some(partition) = self.partition {
+                write!(f, "partition={partition}")?;
+                is_first = false;
+            }
+
+            for label in self.labels() {
                 if !is_first {
                     write!(f, ", ")?;
                 } else {
                     is_first = false;
                 }
 
-                write!(f, "{i}")?;
+                write!(f, "{label}")?;
             }
 
             write!(f, "}}")?;
@@ -609,10 +607,9 @@ impl Display for Label {
 
 /// A label name or value.
 ///
-/// String literals preserve the existing allocation-free path. Dynamic strings
-/// can be stored behind [`Arc<str>`], so cloning a [`Label`] only increments an
-/// atomic reference count and does not allocate or copy the underlying string
-/// data.
+/// String literals preserve the existing allocation-free path. Short integer
+/// values are stored inline, and dynamic strings are stored behind [`Arc<str>`],
+/// so cloning a [`Label`] does not allocate or copy the underlying string data.
 #[derive(Clone)]
 pub struct LabelValue(LabelValueInner);
 
@@ -625,14 +622,42 @@ pub struct LabelValue(LabelValueInner);
 enum LabelValueInner {
     Static(&'static str),
     Shared(Arc<str>),
+    Inline { len: u8, buf: [u8; 22] },
 }
 
 impl LabelValue {
+    fn from_u64(value: u64) -> Self {
+        let mut buf = [0; 22];
+        let mut len = 0;
+        let mut value = value;
+
+        if value == 0 {
+            buf[0] = b'0';
+            len = 1;
+        } else {
+            while value != 0 {
+                buf[len] = b'0' + (value % 10) as u8;
+                value /= 10;
+                len += 1;
+            }
+            buf[..len].reverse();
+        }
+
+        Self(LabelValueInner::Inline {
+            len: len as u8,
+            buf,
+        })
+    }
+
     /// Return this label value as a string slice.
     pub fn as_str(&self) -> &str {
         match &self.0 {
             LabelValueInner::Static(value) => value,
             LabelValueInner::Shared(value) => value.as_ref(),
+            LabelValueInner::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)])
+                    .expect("inline label values contain only ASCII digits")
+            }
         }
     }
 }
@@ -652,6 +677,24 @@ impl From<String> for LabelValue {
 impl From<Arc<str>> for LabelValue {
     fn from(value: Arc<str>) -> Self {
         Self(LabelValueInner::Shared(value))
+    }
+}
+
+impl From<u32> for LabelValue {
+    fn from(value: u32) -> Self {
+        Self::from_u64(value.into())
+    }
+}
+
+impl From<u64> for LabelValue {
+    fn from(value: u64) -> Self {
+        Self::from_u64(value)
+    }
+}
+
+impl From<usize> for LabelValue {
+    fn from(value: usize) -> Self {
+        Self::from_u64(value as u64)
     }
 }
 
@@ -756,6 +799,18 @@ mod tests {
         assert_eq!(borrowed, shared);
         assert_eq!(borrowed.to_string(), owned.to_string());
         assert_eq!(borrowed.to_string(), shared.to_string());
+    }
+
+    #[test]
+    fn test_label_integer_values_are_inline_and_string_compatible() {
+        let zero = Label::new("partition", 0usize);
+        let max = Label::new("partition", usize::MAX);
+        let string = Label::new("partition", usize::MAX.to_string());
+
+        assert_eq!(zero.value(), "0");
+        assert_eq!(max.value(), usize::MAX.to_string());
+        assert_eq!(max, string);
+        assert_eq!(max.to_string(), format!("partition={}", usize::MAX));
     }
 
     #[test]
