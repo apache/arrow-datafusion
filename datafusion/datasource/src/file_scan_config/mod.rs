@@ -1344,10 +1344,42 @@ impl FileScanConfig {
         let filter_may_change_row_count = self.file_source.filter().is_some()
             && self.statistics.num_rows != Precision::Exact(0);
         if filter_may_change_row_count {
-            self.statistics.clone().to_inexact()
+            let stats = self.statistics.clone().to_inexact();
+            self.apply_exact_filter_selectivity(&stats).unwrap_or(stats)
         } else {
             self.statistics.clone()
         }
+    }
+
+    /// Estimates the rows left by the conjuncts the source applies to every
+    /// row (so no `FilterExec` above it estimates them), as a `FilterExec`
+    /// would. Dynamic filters are unknown at planning time and are skipped.
+    fn apply_exact_filter_selectivity(&self, stats: &Statistics) -> Option<Statistics> {
+        if std::env::var("DF_SCAN_FILTER_STATS").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let filter = self.file_source.exact_filter()?;
+        let static_conjuncts: Vec<_> = split_conjunction(&filter)
+            .into_iter()
+            .filter(|expr| {
+                !datafusion_physical_expr::expressions::DynamicFilterTracking::classify(
+                    expr,
+                )
+                .contains_dynamic_filter()
+            })
+            .cloned()
+            .collect();
+        if static_conjuncts.is_empty() {
+            return None;
+        }
+        let predicate = datafusion_physical_expr::conjunction(static_conjuncts);
+        datafusion_physical_plan::filter::FilterExec::statistics_helper(
+            self.file_source.table_schema().table_schema(),
+            stats.clone(),
+            &predicate,
+            20,
+        )
+        .ok()
     }
 
     pub fn projected_schema(&self) -> Result<Arc<Schema>> {

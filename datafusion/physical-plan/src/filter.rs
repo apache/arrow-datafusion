@@ -355,7 +355,8 @@ impl FilterExec {
     ///
     /// A contradictory predicate (e.g. `a = 1 AND a = 2`) yields zero rows and
     /// empty-column statistics.
-    pub(crate) fn statistics_helper(
+    #[doc(hidden)]
+    pub fn statistics_helper(
         schema: &SchemaRef,
         input_stats: Statistics,
         predicate: &Arc<dyn PhysicalExpr>,
@@ -1446,6 +1447,16 @@ fn collect_null_rejecting_columns(predicate: &Arc<dyn PhysicalExpr>) -> HashSet<
 }
 
 /// Returns the column index and selectivity for a string comparison with a literal.
+fn string_equality_default_selectivity() -> f64 {
+    static SEL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SEL.get_or_init(|| {
+        std::env::var("DF_STR_EQ_SEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.1)
+    })
+}
+
 fn string_selectivity(
     predicate: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
@@ -1490,11 +1501,19 @@ fn string_selectivity(
         return Some((index, 0.0));
     };
     let column_stats = input_stats.column_statistics.get(index)?;
+    // Without an NDV, a string equality is assumed to keep fewer rows than an
+    // arbitrary predicate: string columns compared to a literal are usually
+    // low-cardinality codes (a brand, a status, a container).
+    let unknown_ndv_selectivity = if like.is_none() {
+        string_equality_default_selectivity().min(default_selectivity)
+    } else {
+        default_selectivity
+    };
     let equality_selectivity = column_stats
         .distinct_count
         .get_value()
         .filter(|&&ndv| ndv > 0)
-        .map_or(default_selectivity, |&ndv| 1.0 / ndv as f64);
+        .map_or(unknown_ndv_selectivity, |&ndv| 1.0 / ndv as f64);
     let positive_selectivity = match like {
         Some(like) => like_selectivity(
             value,
