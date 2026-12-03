@@ -64,6 +64,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
 
     /// Spawn task that will be aborted if this builder (or the stream
     /// built from it) are dropped
+    #[track_caller]
     pub fn spawn<F>(&mut self, task: F)
     where
         F: Future<Output = Result<()>>,
@@ -73,6 +74,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
     }
 
     /// Same as [`Self::spawn`] but it spawns the task on the provided runtime
+    #[track_caller]
     pub fn spawn_on<F>(&mut self, task: F, handle: &Handle)
     where
         F: Future<Output = Result<()>>,
@@ -86,6 +88,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
     ///
     /// This is often used to spawn tasks that write to the sender
     /// retrieved from `Self::tx`.
+    #[track_caller]
     pub fn spawn_blocking<F>(&mut self, f: F)
     where
         F: FnOnce() -> Result<()>,
@@ -95,6 +98,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
     }
 
     /// Same as [`Self::spawn_blocking`] but it spawns the blocking task on the provided runtime
+    #[track_caller]
     pub fn spawn_blocking_on<F>(&mut self, f: F, handle: &Handle)
     where
         F: FnOnce() -> Result<()>,
@@ -246,6 +250,7 @@ impl RecordBatchReceiverStreamBuilder {
     /// This is often used to spawn tasks that write to the sender
     /// retrieved from [`Self::tx`], for examples, see the document
     /// of this type.
+    #[track_caller]
     pub fn spawn<F>(&mut self, task: F)
     where
         F: Future<Output = Result<()>>,
@@ -255,6 +260,7 @@ impl RecordBatchReceiverStreamBuilder {
     }
 
     /// Same as [`Self::spawn`] but it spawns the task on the provided runtime.
+    #[track_caller]
     pub fn spawn_on<F>(&mut self, task: F, handle: &Handle)
     where
         F: Future<Output = Result<()>>,
@@ -282,6 +288,7 @@ impl RecordBatchReceiverStreamBuilder {
     /// This is often used to spawn tasks that write to the sender
     /// retrieved from [`Self::tx`], for examples, see the document
     /// of this type.
+    #[track_caller]
     pub fn spawn_blocking<F>(&mut self, f: F)
     where
         F: FnOnce() -> Result<()>,
@@ -291,6 +298,7 @@ impl RecordBatchReceiverStreamBuilder {
     }
 
     /// Same as [`Self::spawn_blocking`] but it spawns the blocking task on the provided runtime.
+    #[track_caller]
     pub fn spawn_blocking_on<F>(&mut self, f: F, handle: &Handle)
     where
         F: FnOnce() -> Result<()>,
@@ -304,6 +312,7 @@ impl RecordBatchReceiverStreamBuilder {
     ///
     /// If the input partition produces an error, the error will be
     /// sent to the output stream and no further results are sent.
+    #[track_caller]
     pub(crate) fn run_input(
         &mut self,
         input: Arc<dyn ExecutionPlan>,
