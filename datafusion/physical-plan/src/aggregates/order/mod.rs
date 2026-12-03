@@ -93,6 +93,10 @@ impl GroupClustering {
     /// while respecting the configured group-clustering mode.
     ///
     /// Returns `None` if no data can be emitted.
+    #[deprecated(
+        since = "57.0.0",
+        note = "No longer used by DataFusion. Use `emit_to` and limit the returned `EmitTo::First` instead"
+    )]
     pub fn oom_emit_to(&self, n: usize) -> Option<EmitTo> {
         if n == 0 {
             return None;
@@ -194,6 +198,7 @@ mod tests {
 
     use arrow::array::{Int32Array, StringArray};
     use datafusion_common::ScalarValue;
+    use datafusion_common::utils::get_row_at_idx;
 
     #[test]
     fn test_size_inline_only() -> Result<()> {
@@ -215,12 +220,26 @@ mod tests {
             GroupClustering::Partial(GroupClusteringPartial::try_new(grouping_indices)?);
         assert_eq!(group_clustering.size(), expected);
 
-        // A variable-width key checks both the scalar descriptor and its payload.
+        // A variable-width key checks retained sort-key capacity, the scalar
+        // slots, and the scalar payload.
         let key = "retained group key";
         let batch_group_values: Vec<ArrayRef> =
             vec![Arc::new(StringArray::from(vec!["a", key]))];
         group_clustering.new_groups(&batch_group_values, &[0, 1], 2)?;
-        let in_progress = expected + ScalarValue::Utf8(Some(key.to_owned())).size();
+        let group_key = get_row_at_idx(&batch_group_values, 1)?;
+        // `size_of_vec` includes the inline Vec descriptor, which
+        // `GroupClustering::size` already charges via `size_of::<Self>()`.
+        let retained_sort_key =
+            ScalarValue::size_of_vec(&group_key) - size_of::<Vec<ScalarValue>>();
+        let in_progress = expected + retained_sort_key;
+        assert_eq!(group_clustering.size(), in_progress);
+
+        // Resetting drops the live key, but retains grouping-index capacity.
+        group_clustering.reset();
+        assert_eq!(group_clustering.size(), expected);
+
+        // Refill the key before completion to verify both transitions.
+        group_clustering.new_groups(&batch_group_values, &[0, 1], 2)?;
         assert_eq!(group_clustering.size(), in_progress);
 
         // Completing drops the key, but retains grouping-index capacity.
@@ -230,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_oom_emit_to_none_clustering() {
         let group_clustering = GroupClustering::None;
 
@@ -258,6 +278,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_oom_emit_to_partial_clamps_to_boundary() -> Result<()> {
         let group_clustering = partial_clustering(vec![1, 2, 3])?;
 
@@ -270,6 +291,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_oom_emit_to_partial_without_boundary() -> Result<()> {
         let group_clustering = partial_clustering(vec![1, 1, 1])?;
 

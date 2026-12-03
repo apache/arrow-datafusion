@@ -17,6 +17,8 @@
 //! the value, and the orphan rule allows it here because one side of each
 //! conversion is a type this crate owns.
 
+pub(crate) mod registry;
+
 use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};

@@ -185,6 +185,28 @@ fn roundtrip_qualified_alias() {
 }
 
 #[test]
+fn roundtrip_alias_with_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+
+    let metadata = FieldMetadata::from(
+        Metadata::new()
+            .with("ARROW:extension:name", "arrow.uuid")
+            .with("ARROW:extension:metadata", "{}")
+            .with("description", "identifier"),
+    );
+
+    let unqualified = col("c1").alias_with_metadata("my_column", Some(metadata.clone()));
+    assert_eq!(unqualified, roundtrip_expr(&unqualified));
+
+    let qualified = col("c1").alias_qualified_with_metadata(
+        Some("my_table"),
+        "my_column",
+        Some(metadata),
+    );
+    assert_eq!(qualified, roundtrip_expr(&qualified));
+}
+
+#[test]
 fn roundtrip_placeholder_with_metadata() {
     let expr = Expr::Placeholder(Placeholder::new_with_field(
         "placeholder_id".to_string(),

@@ -29,8 +29,8 @@ use datafusion_common::{
 use datafusion_expr::expr::Alias;
 use datafusion_expr::utils::passthrough_field_index;
 use datafusion_expr::{
-    Aggregate, Distinct, EmptyRelation, Expr, Projection, TableScanBuilder, Unnest,
-    Window, logical_plan::LogicalPlan,
+    Aggregate, Distinct, EmptyRelation, Expr, MaterializedCte, Projection,
+    TableScanBuilder, Unnest, Window, logical_plan::LogicalPlan,
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
@@ -278,6 +278,17 @@ fn optimize_projections(
             return Transformed::yes(LogicalPlan::TableScan(new_scan))
                 .transform_data(|plan| optimize_subqueries(plan, config));
         }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
+            // Read only the necessary columns of the CTE body. The node that
+            // owns the CTE then removes from the body the columns that no
+            // scan reads.
+            let new_scan = scan.with_projection(indices.indices())?;
+            let transformed = new_scan.projection() != scan.projection();
+            return Ok(Transformed::new_transformed(new_scan.into(), transformed));
+        }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            return optimize_materialized_cte(cte, config, indices);
+        }
         // Other node types are handled below
         _ => {}
     }
@@ -363,19 +374,7 @@ fn optimize_projections(
                     .collect()
             }
         }
-        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-            // The scans are leaves whose schema is the schema of the body, so
-            // the body keeps every column. The output is the output of the
-            // continuation, so the continuation needs what the parent needs.
-            vec![
-                RequiredIndices::new_for_all_exprs(&cte.cte),
-                RequiredIndices::new_from_indices(indices.into_inner()),
-            ]
-        }
-        LogicalPlan::EmptyRelation(_)
-        | LogicalPlan::Values(_)
-        | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
-        | LogicalPlan::Show(_) => {
+        LogicalPlan::EmptyRelation(_) | LogicalPlan::Values(_) | LogicalPlan::Show(_) => {
             // These operators have no inputs, so stop the optimization process.
             return Ok(Transformed::no(plan));
         }
@@ -439,7 +438,8 @@ fn optimize_projections(
         LogicalPlan::Projection(_)
         | LogicalPlan::Aggregate(_)
         | LogicalPlan::Window(_)
-        | LogicalPlan::TableScan(_) => {
+        | LogicalPlan::TableScan(_)
+        | LogicalPlan::MaterializedCte(_) => {
             return internal_err!(
                 "OptimizeProjection: should have handled in the match statement above"
             );
@@ -505,6 +505,39 @@ fn optimize_projections(
     } else {
         Ok(transformed_plan)
     }
+}
+
+/// Removes unnecessary columns from a [`MaterializedCte`]: from its
+/// continuation, and then from its body.
+///
+/// The columns that the body must keep are not known from the parent of the
+/// node. They are the columns that the scans of the CTE read, and the scans
+/// are leaves of the continuation, of a subquery expression in it, or of the
+/// body of another CTE in it. Thus the continuation is optimized first, which
+/// narrows each scan to the columns that its parent needs. The body is then
+/// projected to the union of the columns of all the scans, and each scan gets
+/// the new positions of its columns. The output schema of a scan does not
+/// change in this second step.
+fn optimize_materialized_cte(
+    cte: MaterializedCte,
+    config: &dyn OptimizerConfig,
+    indices: RequiredIndices,
+) -> Result<Transformed<LogicalPlan>> {
+    // The output is the output of the continuation, so the continuation
+    // needs what the parent needs.
+    let continuation = cte.map_continuation(|continuation| {
+        optimize_projections(continuation, config, indices)
+    })?;
+    let pruned = continuation.data.prune_body_columns()?;
+    // All the columns that the body has now are necessary.
+    let body = pruned.data.map_body(|body| {
+        let indices = RequiredIndices::new_for_all_exprs(&body);
+        optimize_projections(body, config, indices)
+    })?;
+    Ok(Transformed::new_transformed(
+        body.data.into(),
+        continuation.transformed || pruned.transformed || body.transformed,
+    ))
 }
 
 /// Optimizes uncorrelated subquery plans embedded in expressions of the given
@@ -1031,9 +1064,10 @@ mod tests {
         Column, DFSchema, DFSchemaRef, JoinType, Result, ScalarValue, TableReference,
     };
     use datafusion_expr::ExprFunctionExt;
+    use datafusion_expr::logical_plan::InvariantLevel;
     use datafusion_expr::{
-        BinaryExpr, Expr, Extension, Like, LogicalPlan, Operator, Projection,
-        UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
+        BinaryExpr, Expr, Extension, Like, LogicalPlan, MaterializedCteBuilder, Operator,
+        Projection, UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
         build_join_schema,
         builder::table_scan_with_filters,
         col,
@@ -2927,6 +2961,112 @@ mod tests {
         assert!(!rewritten.transformed);
         assert!(Arc::ptr_eq(&schema, rewritten.data.schema()));
         Ok(())
+    }
+
+    /// `WITH w AS MATERIALIZED (test), x AS MATERIALIZED (SELECT a, b FROM w)
+    /// SELECT a FROM x UNION ALL SELECT c FROM w`
+    fn nested_materialized_ctes() -> Result<LogicalPlan> {
+        let w = MaterializedCteBuilder::new("w", test_table_scan()?);
+        let body_x = LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let x = MaterializedCteBuilder::new("x", body_x);
+        let continuation = LogicalPlanBuilder::from(LogicalPlan::from(x.scan()))
+            .project(vec![col("a")])?
+            .union(
+                LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+                    .project(vec![col("c")])?
+                    .build()?,
+            )?
+            .build()?;
+        let inner = LogicalPlan::from(x.build(continuation)?);
+        Ok(w.build(inner)?.into())
+    }
+
+    /// The body of `w` keeps the columns that its scan in the body of `x` and
+    /// its scan in the main query read. The body of `x` keeps `a` only, so
+    /// `w` does not keep `b`.
+    #[test]
+    fn materialized_cte_body_keeps_the_columns_that_the_scans_read() -> Result<()> {
+        let plan = nested_materialized_ctes()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        MaterializedCte: name=w
+          TableScan: test projection=[a, c]
+          MaterializedCte: name=x
+            MaterializedCteScan: name=w projection=[a]
+            Union
+              MaterializedCteScan: name=x
+              MaterializedCteScan: name=w projection=[c]
+        "
+        )
+    }
+
+    #[test]
+    fn materialized_cte_pruning_is_idempotent() -> Result<()> {
+        let once = optimize(nested_materialized_ctes()?)?;
+        let twice = optimize(once.clone())?;
+        assert_eq!(once, twice);
+        // The scans of the pruned plan match the bodies.
+        twice.check_invariants(InvariantLevel::Executable)?;
+        Ok(())
+    }
+
+    /// A scan that needs no column keeps the row count: the body keeps its
+    /// first column.
+    #[test]
+    fn materialized_cte_scan_without_columns() -> Result<()> {
+        let w = MaterializedCteBuilder::new("w", test_table_scan()?);
+        let continuation = LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+            .build()?;
+        let plan = LogicalPlan::from(w.build(continuation)?);
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        MaterializedCte: name=w
+          TableScan: test projection=[a]
+          Aggregate: groupBy=[[]], aggr=[[count(Int32(1))]]
+            MaterializedCteScan: name=w projection=[]
+        "
+        )
+    }
+
+    /// `WITH w AS MATERIALIZED (test) SELECT c FROM w UNION ALL (WITH w AS
+    /// MATERIALIZED (test) SELECT b FROM w)`, where both occurrences have the
+    /// same id, as a plan that is cloned has. Each occurrence prunes its own
+    /// body from its own scans.
+    #[test]
+    fn materialized_cte_nested_occurrence_with_the_same_id() -> Result<()> {
+        // The inner occurrence is a clone of a plan that declares `w`. The
+        // outer occurrence rewrites the continuation of another clone.
+        let w = MaterializedCteBuilder::new("w", test_table_scan()?);
+        let outer_scan = LogicalPlan::from(w.scan());
+        let inner_continuation = LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+            .project(vec![col("b")])?
+            .build()?;
+        let inner = w.build(inner_continuation)?;
+        let outer = inner.clone().map_continuation(|_| {
+            LogicalPlanBuilder::from(outer_scan)
+                .project(vec![col("c")])?
+                .union(LogicalPlan::from(inner))?
+                .build()
+                .map(Transformed::yes)
+        })?;
+        let plan = LogicalPlan::from(outer.data);
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        MaterializedCte: name=w
+          TableScan: test projection=[c]
+          Union
+            MaterializedCteScan: name=w
+            MaterializedCte: name=w
+              TableScan: test projection=[b]
+              MaterializedCteScan: name=w
+        "
+        )
     }
 
     fn observe(_plan: &LogicalPlan, _rule: &dyn OptimizerRule) {}

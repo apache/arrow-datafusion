@@ -546,15 +546,15 @@ fn with_return_type<O: ArrowPrimitiveType>(
     array: PrimitiveArray<O>,
     dt: &DataType,
 ) -> Result<PrimitiveArray<O>> {
-    let from = array.data_type().clone();
-    match (&from, dt) {
+    let from = array.data_type();
+    match (from, dt) {
         // Only the timezone may differ, which `with_data_type` adjusts in place.
         (DataType::Timestamp(from_unit, _), DataType::Timestamp(to_unit, _))
             if from_unit == to_unit =>
         {
             Ok(array.with_data_type(dt.clone()))
         }
-        _ if &from == dt => Ok(array),
+        _ if from == dt => Ok(array),
         _ => internal_err!("Cannot return {from} array as {dt}"),
     }
 }
