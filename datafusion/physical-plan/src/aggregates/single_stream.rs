@@ -25,7 +25,7 @@ use super::{AggregateExec, create_schema};
 use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
 use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
-use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
+use crate::stream::RecordBatchStreamAdapter;
 
 /// Hash aggregation can run the full logical aggregation in one operator. This
 /// stream implements the single stage for grouped hash aggregation.
@@ -267,7 +267,6 @@ impl SingleHashAggregateStream {
             stage,
         } = self;
         let schema = Arc::clone(&context.schema);
-        let metrics = context.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
             let mut stage = Some(stage);
             while let Some(current_stage) = stage {
@@ -294,10 +293,7 @@ impl SingleHashAggregateStream {
             }
             Ok(())
         });
-        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        // The hash table records the output it materializes; recording the
-        // slices it hands out here would count their shared buffers again.
-        Box::pin(ObservedStream::new(stream, metrics, None).without_output_metrics())
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
 

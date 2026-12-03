@@ -18,7 +18,7 @@ use super::aggregate_hash_table::{ClusteredAggregateTable, PartialMarker};
 use crate::aggregates::AggregateMode;
 use crate::aggregates::order::{GroupClustering, GroupClusteringMode};
 use crate::metrics::{BaselineMetrics, MetricBuilder, SpillMetrics};
-use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
+use crate::stream::RecordBatchStreamAdapter;
 use crate::{SendableRecordBatchStream, metrics};
 
 /// Partial aggregate stream for [`GroupClusteringMode::Partial`] and
@@ -269,7 +269,6 @@ impl ClusteredPartialAggregateStream {
             stage,
         } = self;
         let schema = Arc::clone(&context.schema);
-        let metrics = context.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
             let mut stage = Some(stage);
             while let Some(current_stage) = stage {
@@ -286,11 +285,7 @@ impl ClusteredPartialAggregateStream {
             }
             Ok(())
         });
-        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        // Output is recorded once per materialized batch; recording the
-        // zero-copy slices handed out here would count the buffers they share
-        // once per slice.
-        Box::pin(ObservedStream::new(stream, metrics, None).without_output_metrics())
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
 
