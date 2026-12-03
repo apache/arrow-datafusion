@@ -1,4 +1,4 @@
-# DataFusion vs Polars (and qe2) on TPC-H SF100: gap analysis
+# DataFusion vs Polars on TPC-H SF100: gap analysis
 
 Context: [apache/datafusion#26169](https://github.com/apache/datafusion/issues/26169).
 Branch: `andygrove/datafusion:polars-gap` (13 commits on apache/main `05b6de3e4`),
@@ -10,31 +10,31 @@ TPC-H SF100, Parquet, best of 3 iterations, wall-clock milliseconds. Hardware:
 AMD Ryzen 9 7950X (16 cores, 32 threads), 125 GB RAM. Both DataFusion builds
 use the `release` (LTO) profile.
 
-| query     |     DF main | DF `polars-gap` | Polars 2.2 (streaming) |        qe2 | branch vs main | branch vs Polars |
-| --------- | ----------: | --------------: | ---------------------: | ---------: | -------------: | ---------------: |
-| q1        |       6,085 |           2,512 |                  4,754 |      2,532 |           2.4× |            0.53× |
-| q2        |       1,668 |             589 |                    163 |        560 |           2.8× |             3.6× |
-| q3        |       4,698 |           3,050 |                  2,656 |      2,153 |           1.5× |            1.15× |
-| q4        |       1,307 |           1,244 |                  1,198 |        971 |           1.1× |            1.04× |
-| q5        |       7,989 |           3,164 |                  2,871 |      3,802 |           2.5× |            1.10× |
-| q6        |       1,494 |           1,051 |                  1,408 |        751 |           1.4× |            0.75× |
-| q7        |      13,390 |           3,297 |                  3,560 |      2,666 |           4.1× |            0.93× |
-| q8        |       8,711 |           4,340 |                  3,185 |      3,425 |           2.0× |            1.36× |
-| q9        |      15,276 |          10,339 |                  6,404 |      7,147 |           1.5× |            1.61× |
-| q10       |       6,579 |           4,581 |                  4,112 |      2,977 |           1.4× |            1.11× |
-| q11       |       1,753 |             725 |                    194 |        334 |           2.4× |             3.7× |
-| q12       |       1,462 |           1,112 |                    493 |        727 |           1.3× |             2.3× |
-| q13       |       4,174 |           3,815 |                  3,762 |      4,894 |           1.1× |            1.01× |
-| q14       |       2,815 |           1,750 |                  2,104 |      1,836 |           1.6× |            0.83× |
-| q15       |       5,863 |           2,047 |                  2,028 |      1,887 |           2.9× |            1.01× |
-| q16       |         943 |             836 |                    372 |        815 |           1.1× |             2.2× |
-| q17       |      14,394 |           2,496 |                  2,738 |      2,680 |           5.8× |            0.91× |
-| q18       |      11,001 |           4,952 |                  5,342 |      4,914 |           2.2× |            0.93× |
-| q19       |       3,558 |           1,778 |                  2,266 |      1,711 |           2.0× |            0.78× |
-| q20       |       5,159 |           2,410 |                  1,818 |      2,126 |           2.1× |            1.33× |
-| q21       |      15,130 |           7,039 |                  6,387 |      5,331 |           2.1× |            1.10× |
-| q22       |         680 |             690 |                    656 |        711 |           1.0× |            1.05× |
-| **total** | **134,131** |      **63,815** |             **58,471** | **54,950** |      **2.10×** |        **1.09×** |
+| query     |     DF main | DF `polars-gap` | Polars 2.2 (streaming) | branch vs main | branch vs Polars |
+| --------- | ----------: | --------------: | ---------------------: | -------------: | ---------------: |
+| q1        |       6,085 |           2,512 |                  4,754 |           2.4× |            0.53× |
+| q2        |       1,668 |             589 |                    163 |           2.8× |             3.6× |
+| q3        |       4,698 |           3,050 |                  2,656 |           1.5× |            1.15× |
+| q4        |       1,307 |           1,244 |                  1,198 |           1.1× |            1.04× |
+| q5        |       7,989 |           3,164 |                  2,871 |           2.5× |            1.10× |
+| q6        |       1,494 |           1,051 |                  1,408 |           1.4× |            0.75× |
+| q7        |      13,390 |           3,297 |                  3,560 |           4.1× |            0.93× |
+| q8        |       8,711 |           4,340 |                  3,185 |           2.0× |            1.36× |
+| q9        |      15,276 |          10,339 |                  6,404 |           1.5× |            1.61× |
+| q10       |       6,579 |           4,581 |                  4,112 |           1.4× |            1.11× |
+| q11       |       1,753 |             725 |                    194 |           2.4× |             3.7× |
+| q12       |       1,462 |           1,112 |                    493 |           1.3× |             2.3× |
+| q13       |       4,174 |           3,815 |                  3,762 |           1.1× |            1.01× |
+| q14       |       2,815 |           1,750 |                  2,104 |           1.6× |            0.83× |
+| q15       |       5,863 |           2,047 |                  2,028 |           2.9× |            1.01× |
+| q16       |         943 |             836 |                    372 |           1.1× |             2.2× |
+| q17       |      14,394 |           2,496 |                  2,738 |           5.8× |            0.91× |
+| q18       |      11,001 |           4,952 |                  5,342 |           2.2× |            0.93× |
+| q19       |       3,558 |           1,778 |                  2,266 |           2.0× |            0.78× |
+| q20       |       5,159 |           2,410 |                  1,818 |           2.1× |            1.33× |
+| q21       |      15,130 |           7,039 |                  6,387 |           2.1× |            1.10× |
+| q22       |         680 |             690 |                    656 |           1.0× |            1.05× |
+| **total** | **134,131** |      **63,815** |             **58,471** |      **2.10×** |        **1.09×** |
 
 On this suite the branch is 2.1× faster than DataFusion main, and its total is
 within 9% of Polars. It beats Polars on 7 queries. The remaining gap is
@@ -96,7 +96,7 @@ defaults.
    (`physical-plan/src/joins/hash_join/partitioned_hash_eval.rs`, `DF_LOOKUP_MIN_ROWS`, `DF_LOOKUP_MAX_KEPT`).
 
    - A `HashTableLookupExpr` counts the rows it sees and keeps.
-   - After 1M rows, if it kept more than 90% of them, it switches itself to `true` (Impala and qe2 do the same).
+   - After 1M rows, if it kept more than 90% of them, it switches itself to `true` (Impala does the same).
    - In q9, three of the four dynamic filters on `lineitem` keep everything but cost 14% of CPU in `contain_hashes`.
 
 5. **Better statistics for join ordering and build-side selection**
@@ -136,7 +136,7 @@ defaults.
    - q2's decorrelated subquery joins on `(p_partkey = ps_partkey, ps_supplycost = min(ps_supplycost))`.
    - Because one key is an aggregate output, the dynamic filter cannot pass the aggregate, so the full `partsupp ⋈ supplier ⋈ nation ⋈ region` aggregate (11.8M groups) was computed.
    - With that key moved into the join filter, the filter on `ps_partkey` reaches the `partsupp` scan. This works like magic-set decorrelation, without a new operator.
-   - q2 drops from 1.1 s to 0.57 s (qe2: 0.56 s).
+   - q2 drops from 1.1 s to 0.57 s.
 
 9. **`target_partitions` defaults to physical cores** (`common/src/utils`, `DF_PHYSICAL_PARTITIONS=0` to disable).
    - On Linux with SMT active it divides `available_parallelism` by the number of threads per core.
@@ -169,12 +169,12 @@ Correctness:
 
 ### 1. Plan shape
 
-| gap                                                       | queries      | Polars / qe2                                                                                     | DataFusion main                                      | status on branch                                                                                                                                         |
+| gap                                                       | queries      | Polars                                                                                           | DataFusion main                                      | status on branch                                                                                                                                         |
 | --------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Correlated scalar subquery evaluated over the whole table | q2, q17, q20 | Polars: magic-set style, aggregates only the keys that can match (via `CACHE` of the outer side) | Aggregates all of `partsupp` (q2) / `lineitem` (q17) | Fixed: dynamic filters now pass the aggregate (items 5 and 8).                                                                                           |
-| Common subexpressions computed twice                      | q15, q11     | Polars `CACHE`; qe2 materializes CTEs                                                            | View computed twice                                  | q15 fixed (item 7). q11's two copies differ after projection pruning: the outer one keeps `ps_partkey`. Matching modulo projection would fix it (0.5 s). |
-| Wrong build side from bad estimates                       | q9, q17, q8  | qe2: DPccp with sample-based estimates; Polars: picks the smaller side using runtime sizes       | Bytes-based choice and missing NDV/selectivity       | Partly fixed (item 5). q9 is now the right shape: 32.6M-row build, `orders` and `partsupp` probed with dynamic filters that prune 120M and 76M rows.     |
-| Runtime filter overhead                                   | q9, q18, q8  | qe2 drops Bloom filters that keep >90% of rows                                                   | Exact hash-table lookups per row, never disabled     | Fixed (item 4). A Bloom filter would make the surviving ones cheaper still.                                                                              |
+| Common subexpressions computed twice                      | q15, q11     | Polars `CACHE`                                                                                   | View computed twice                                  | q15 fixed (item 7). q11's two copies differ after projection pruning: the outer one keeps `ps_partkey`. Matching modulo projection would fix it (0.5 s). |
+| Wrong build side from bad estimates                       | q9, q17, q8  | Polars: picks the smaller side using runtime sizes                                               | Bytes-based choice and missing NDV/selectivity       | Partly fixed (item 5). q9 is now the right shape: 32.6M-row build, `orders` and `partsupp` probed with dynamic filters that prune 120M and 76M rows.     |
+| Runtime filter overhead                                   | q9, q18, q8  | Not compared                                                                                     | Exact hash-table lookups per row, never disabled     | Fixed (item 4). A Bloom filter would make the surviving ones cheaper still.                                                                              |
 
 ### 2. Optimizer statistics
 
@@ -183,19 +183,19 @@ Correctness:
   - `|L|·|R| / max(NDV)` for joins.
 - Primary keys only give NDVs for single-column keys (`add_key_distinct_counts`).
 - Filter selectivity was dropped once a filter was pushed into the scan.
-- Highest-value next step: sample-based NDV estimates, or HyperLogLog NDVs written by DataFusion's own parquet writer. qe2 samples.
+- Highest-value next step: sample-based NDV estimates, or HyperLogLog NDVs written by DataFusion's own parquet writer.
 
 ### 3. Execution
 
-| bottleneck                                              | evidence                                                                                             | status                                                                                                                                       |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| SMT oversubscription                                    | q1 at 32 partitions: 2× user CPU, 6.2 s vs 3.2 s at 16                                               | Fixed (item 9).                                                                                                                              |
-| Parquet decode is most of the CPU in scan-heavy queries | q15/q6 profiles: snappy 20%, dictionary decode 11%, `coerce_i64` (INT64 → Decimal128 widening) 5–25% | Open. Polars and qe2 keep `DECIMAL(15,2)` in 8 bytes; DataFusion widens to 16 bytes at decode, so every later kernel moves twice the memory. |
-| Late materialization decodes filter columns twice       | q6 with static pushdown: `coerce_i64` 4× the non-pushdown profile                                    | Avoided by `auto` (item 2). The root cause is in arrow-rs (predicate cache, mask decode) and needs more work.                                |
-| Sparse-mask decode                                      | `read_mask_batch` decoded unbounded runs                                                             | Fixed in arrow-rs (item 3).                                                                                                                  |
-| Hash join probe and build                               | q9: ~700 ns per probed row; build of 32.6M rows 6 s CPU; `take` of wide payloads                     | Open. The biggest remaining gap; see q9 below.                                                                                               |
-| Partial aggregation table larger than cache             | q18: 40 s CPU in group-id lookup for 150M groups                                                     | Fixed (item 6).                                                                                                                              |
-| Final aggregation hash table                            | q15: `GroupValuesPrimitive<Int64>` 25% of CPU for 1M groups                                          | Open: radix-partitioned or prefetching group tables.                                                                                         |
+| bottleneck                                              | evidence                                                                                             | status                                                                                                                                |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| SMT oversubscription                                    | q1 at 32 partitions: 2× user CPU, 6.2 s vs 3.2 s at 16                                               | Fixed (item 9).                                                                                                                       |
+| Parquet decode is most of the CPU in scan-heavy queries | q15/q6 profiles: snappy 20%, dictionary decode 11%, `coerce_i64` (INT64 → Decimal128 widening) 5–25% | Open. Polars keeps `DECIMAL(15,2)` in 8 bytes; DataFusion widens to 16 bytes at decode, so every later kernel moves twice the memory. |
+| Late materialization decodes filter columns twice       | q6 with static pushdown: `coerce_i64` 4× the non-pushdown profile                                    | Avoided by `auto` (item 2). The root cause is in arrow-rs (predicate cache, mask decode) and needs more work.                         |
+| Sparse-mask decode                                      | `read_mask_batch` decoded unbounded runs                                                             | Fixed in arrow-rs (item 3).                                                                                                           |
+| Hash join probe and build                               | q9: ~700 ns per probed row; build of 32.6M rows 6 s CPU; `take` of wide payloads                     | Open. The biggest remaining gap; see q9 below.                                                                                        |
+| Partial aggregation table larger than cache             | q18: 40 s CPU in group-id lookup for 150M groups                                                     | Fixed (item 6).                                                                                                                       |
+| Final aggregation hash table                            | q15: `GroupValuesPrimitive<Int64>` 25% of CPU for 1M groups                                          | Open: radix-partitioned or prefetching group tables.                                                                                  |
 
 ## Remaining gaps
 
@@ -210,11 +210,11 @@ Ranked by absolute gap to Polars (branch, LTO):
     - prefetching hash probes;
     - a narrower probe payload, carrying row ids and taking late.
 - **q8** (+1.2 s). Seven-way join. Not analyzed in depth; the profile is dominated by the same join-operator costs as q9.
-- **q21** (+0.7 s, +1.7 s vs qe2). Three `lineitem` scans with EXISTS/NOT EXISTS. Not analyzed in depth.
+- **q21** (+0.7 s). Three `lineitem` scans with EXISTS/NOT EXISTS. Not analyzed in depth.
 - **q12** (+0.6 s), **q16** (+0.5 s), **q20** (+0.6 s), **q11** (+0.5 s), **q2** (+0.4 s).
   - Small absolute gaps; per-query fixed costs (planning, footer and page-index reads) are a larger share here and were not profiled separately.
   - q11 is the common-subplan case that differs only by projection.
-- **q3** (+0.4 s), **q10** (+0.5 s; qe2 is 1.6 s faster). Join and aggregation over `orders`/`lineitem`; mostly the join operator again.
+- **q3** (+0.4 s), **q10** (+0.5 s). Join and aggregation over `orders`/`lineitem`; mostly the join operator again.
 
 ## Recommendations (upstream-able, roughly by value/effort)
 
@@ -248,5 +248,4 @@ Ranked by absolute gap to Polars (branch, LTO):
   - `summarize.py` prints the comparison tables;
   - `top.py`, `diffprof.py` and `planx.py` read profiles and EXPLAIN ANALYZE output.
 - Polars numbers come from `polars-2.0-benchmark`'s `bench.py` (Polars 2.2.0, streaming engine).
-- qe2 numbers come from `qe2 run --suite tpch --limit 64GiB` at commit `643fd86`.
 - All runs read the same SF100 Parquet files: 8 files per table, written by parquet-rs 60.0.0, snappy, no NDV statistics.

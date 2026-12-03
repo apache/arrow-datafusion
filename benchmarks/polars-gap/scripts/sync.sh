@@ -3,7 +3,7 @@
 # Applies this worktree's diff against BASE to a checkout on HOST, builds
 # dfbench (release-nonlto) there and copies it to ~/pg/bin/NAME.
 set -e
-HOST=${HOST:-kube2}
+HOST=${HOST:?set HOST to the benchmark machine}
 BASE=${BASE:-05b6de3e4}
 REMOTE_REPO=${REMOTE_REPO:-'~/git/apache/datafusion-polars-gap'}
 cd "$(git rev-parse --show-toplevel)"
