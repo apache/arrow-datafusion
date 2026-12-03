@@ -80,7 +80,8 @@ impl HashJoinExec {
     /// The implementation follows:
     /// 1. Choose `CollectLeft` if
     ///   - Required (e.g. from configuration)
-    ///   - Left side statistics is below configured size threshold
+    ///   - Left side statistics is below configured size threshold, unless there is
+    ///     existing co-partitioning
     /// 2. Otherwise use `Partitioned`
     ///
     /// # Public Only for Internal Use:
@@ -110,6 +111,13 @@ impl HashJoinExec {
                 .map(Some);
         }
 
+        if self.inputs_satisfy_partitioned_requirements()? {
+            return builder
+                .with_partition_mode(PartitionMode::Partitioned)
+                .build()
+                .map(Some);
+        }
+
         let collect_left = statistics
             .compute_arc(&self.left, &StatisticsArgs::new())
             .is_ok_and(|stats| can_collect(&stats, &config.optimizer));
@@ -119,6 +127,21 @@ impl HashJoinExec {
             PartitionMode::Partitioned
         };
         builder.with_partition_mode(mode).build().map(Some)
+    }
+
+    fn inputs_satisfy_partitioned_requirements(&self) -> Result<bool> {
+        let partitions = self.left.output_partitioning().partition_count();
+        if partitions <= 1 {
+            return Ok(false);
+        }
+
+        Ok(self
+            .partitioned_input_distribution_requirements()
+            .unsatisfied_co_partitioned_children(
+                self.name(),
+                &[self.left.as_ref(), self.right.as_ref()],
+            )?
+            .is_empty())
     }
 }
 
