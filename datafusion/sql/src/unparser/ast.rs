@@ -695,7 +695,7 @@ impl DerivedRelationBuilder {
             .alias
             .as_ref()
             .is_none_or(|alias| alias.columns.is_empty())
-            && let ast::SetExpr::Select(select) = subquery.body.as_mut()
+            && let Some(select) = leftmost_nested_select_mut(subquery.body.as_mut())
             && select.projection.len() == self.projection_names.len()
         {
             for (item, alias) in select.projection.iter_mut().zip(&self.projection_names)
@@ -736,6 +736,15 @@ impl DerivedRelationBuilder {
         }
     }
 }
+
+fn leftmost_nested_select_mut(body: &mut ast::SetExpr) -> Option<&mut ast::Select> {
+    match body {
+        ast::SetExpr::Select(select) => Some(select),
+        ast::SetExpr::SetOperation { left, .. } => leftmost_nested_select_mut(left),
+        _ => None,
+    }
+}
+
 impl Default for DerivedRelationBuilder {
     fn default() -> Self {
         Self::create_empty()
