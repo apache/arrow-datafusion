@@ -24,6 +24,7 @@ use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
+use crate::spill::gc_view_arrays;
 use crate::spill::spill_manager::SpillManager;
 use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
 use crate::statistics::{ChildStats, StatisticsArgs};
@@ -614,6 +615,7 @@ impl RepartitionExecState {
                 // preserve_order depends on partition index to start from 0
                 if preserve_order { 0 } else { i },
                 num_input_partitions,
+                preserve_order,
             ));
 
             // In a separate task, wait for each input to be done
@@ -637,6 +639,8 @@ impl RepartitionExecState {
 pub struct BatchPartitioner {
     state: BatchPartitionerState,
     timer: metrics::Time,
+    /// See [`Self::with_unshared_output`]
+    unshared_output: bool,
 }
 
 enum BatchPartitionerState {
@@ -1040,6 +1044,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            unshared_output: false,
         })
     }
 
@@ -1066,6 +1071,7 @@ impl BatchPartitioner {
                 next_idx: (input_partition * num_partitions) / num_input_partitions,
             },
             timer,
+            unshared_output: false,
         }
     }
 
@@ -1154,6 +1160,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            unshared_output: false,
         }
     }
 
@@ -1198,6 +1205,18 @@ impl BatchPartitioner {
                 not_impl_err!("Unsupported repartitioning scheme {other:?}")
             }
         }
+    }
+
+    /// Give each output batch its own buffers, instead of a slice of one batch
+    /// shared by all outputs.
+    ///
+    /// A batch is charged for every buffer it references, so a shared slice
+    /// is charged for the whole input. That matters when the consumer holds on
+    /// to batches, like the merge of an order-preserving [`RepartitionExec`].
+    /// The cost is copying the strings of view arrays.
+    pub(crate) fn with_unshared_output(mut self) -> Self {
+        self.unshared_output = true;
+        self
     }
 
     /// Partition the provided [`RecordBatch`] into one or more partitioned [`RecordBatch`]
@@ -1277,8 +1296,12 @@ impl BatchPartitioner {
                     // Finished building index-arrays for output partitions
                     timer.done();
 
-                    let partitioned_batches =
-                        Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                    let partitioned_batches = Self::partition_take(
+                        &batch,
+                        indices,
+                        &self.timer,
+                        self.unshared_output,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
@@ -1307,8 +1330,12 @@ impl BatchPartitioner {
                         // Finished building index-arrays for output partitions
                         timer.done();
 
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                        let partitioned_batches = Self::partition_take(
+                            &batch,
+                            indices,
+                            &self.timer,
+                            self.unshared_output,
+                        )?;
 
                         Box::new(partitioned_batches.into_iter())
                     }
@@ -1325,6 +1352,60 @@ impl BatchPartitioner {
             BatchPartitionerState::Hash { indices, .. }
             | BatchPartitionerState::Range { indices, .. } => indices.len(),
         }
+    }
+
+    fn partition_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        unshared_output: bool,
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        if unshared_output {
+            Self::partition_unshared_take(batch, indices, timer)
+        } else {
+            Self::partition_grouped_take(batch, indices, timer)
+        }
+    }
+
+    /// Like [`Self::partition_grouped_take`], but takes each partition
+    /// separately. See [`Self::with_unshared_output`].
+    fn partition_unshared_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        let _timer = timer.timer();
+        let compact = batch
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| may_compact(field.data_type()));
+        let mut batches = vec![];
+        for (partition, p_indices) in indices.iter_mut().enumerate() {
+            if p_indices.is_empty() {
+                continue;
+            }
+            if p_indices.len() == batch.num_rows() {
+                p_indices.clear();
+                batches.push(Ok((partition, batch.clone())));
+                continue;
+            }
+
+            let indices_array =
+                PrimitiveArray::<UInt32Type>::from_iter_values(p_indices.drain(..));
+            let columns = take_arrays(batch.columns(), &indices_array, None)?;
+            let options =
+                RecordBatchOptions::new().with_row_count(Some(indices_array.len()));
+            let taken =
+                RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
+            let taken = if compact {
+                gc_view_arrays(&taken)?
+            } else {
+                taken
+            };
+            batches.push(Ok((partition, taken)));
+        }
+        Ok(batches)
     }
 
     /// Build repartitioned hash/range output batches using one `take` per input batch.
@@ -1391,6 +1472,18 @@ impl BatchPartitioner {
 
         Ok(batches)
     }
+}
+
+/// Whether an array of `data_type` can hold anything [`gc_view_arrays`] compacts
+fn may_compact(data_type: &DataType) -> bool {
+    data_type.is_nested()
+        || matches!(
+            data_type,
+            DataType::Utf8View
+                | DataType::BinaryView
+                | DataType::Dictionary(_, _)
+                | DataType::RunEndEncoded(_, _)
+        )
 }
 
 /// Maps `N` input partitions to `M` output partitions based on a
@@ -2284,6 +2377,7 @@ impl RepartitionExec {
     /// output partitions based on the desired partitioning
     ///
     /// `output_channels` holds the output sending channels for each output partition
+    #[expect(clippy::too_many_arguments)]
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
         mut output_channels: HashMap<usize, OutputChannel>,
@@ -2292,6 +2386,7 @@ impl RepartitionExec {
         metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
+        preserve_order: bool,
     ) -> Result<()> {
         let mut partitioner = match (partitioning, range_router) {
             (Partitioning::Range(range_partitioning), Some(router)) => {
@@ -2311,6 +2406,9 @@ impl RepartitionExec {
                 num_input_partitions,
             )?,
         };
+        if preserve_order {
+            partitioner = partitioner.with_unshared_output();
+        }
 
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
@@ -2666,8 +2764,9 @@ mod tests {
         {collect, expressions::col},
     };
 
+    use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
-        Array, ArrayRef, Decimal128Array, Int64Array, StringArray,
+        Array, ArrayRef, Decimal128Array, Int64Array, StringArray, StringViewArray,
         TimestampNanosecondArray, UInt32Array,
     };
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -2869,6 +2968,61 @@ mod tests {
             err.contains("Hash repartition requires at least one partition"),
             "actual: {err}"
         );
+    }
+
+    #[test]
+    fn unshared_output_charges_each_partition_for_its_own_rows() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..8192)),
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..8192).map(|i| format!("{}{i}", "x".repeat(100))),
+                )),
+            ],
+        )?;
+        let input_size = get_record_batch_memory_size(&batch);
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let timer = MetricBuilder::new(&metrics).subset_time("test", 0);
+        let partition = |unshared: bool| -> Result<Vec<(usize, RecordBatch)>> {
+            let mut partitioner = BatchPartitioner::new_hash_partitioner(
+                vec![col("k", &schema)?],
+                8,
+                timer.clone(),
+            )?;
+            if unshared {
+                partitioner = partitioner.with_unshared_output();
+            }
+            partitioner.partition_iter(batch.clone())?.collect()
+        };
+        let total_size = |outputs: &[(usize, RecordBatch)]| -> usize {
+            outputs
+                .iter()
+                .map(|(_, batch)| get_record_batch_memory_size(batch))
+                .sum()
+        };
+
+        let shared = partition(false)?;
+        let unshared = partition(true)?;
+        assert_eq!(shared.len(), 8);
+        assert_eq!(shared, unshared);
+
+        assert!(
+            total_size(&shared) > 7 * input_size,
+            "{} vs input {input_size}",
+            total_size(&shared)
+        );
+        assert!(
+            total_size(&unshared) < input_size + input_size / 4,
+            "{} vs input {input_size}",
+            total_size(&unshared)
+        );
+        Ok(())
     }
 
     #[tokio::test]
