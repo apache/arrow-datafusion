@@ -24,8 +24,8 @@ use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::{
     Aggregate, Analyze, CreateMemoryTable, CreateView, DdlStatement, Distinct,
     DistinctOn, DmlStatement, Explain, Expr, Extension, Filter, Join, Limit,
-    MaterializedCte, MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort,
-    Statement, Subquery, SubqueryAlias, Union, Unnest, Window,
+    MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort, Statement,
+    Subquery, SubqueryAlias, Union, Unnest, Window,
 };
 
 use crate::common_subexpr_eliminate::CommonSubexprEliminate;
@@ -467,14 +467,8 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
             let r = f(Arc::make_mut(recursive_term))?;
             s || r
         }
-        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(MaterializedCte {
-            cte,
-            continuation,
-            ..
-        })) => {
-            let b = f(Arc::make_mut(cte))?;
-            let c = f(Arc::make_mut(continuation))?;
-            b || c
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            cte.map_inputs_mut(f)?
         }
         LogicalPlan::Statement(Statement::Prepare(p)) => f(Arc::make_mut(&mut p.input))?,
         LogicalPlan::Extension(Extension { node }) => {
@@ -832,6 +826,12 @@ mod tests {
         Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, col, lit,
     };
 
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    use datafusion_expr::{
+        MaterializedCte, MaterializedCteBuilder, MaterializedCtePlan, exists,
+    };
+
     use crate::optimizer::Optimizer;
     use crate::test::{test_table_scan, test_table_scan_with_name};
     use crate::{OptimizerConfig, OptimizerContext, OptimizerRule};
@@ -855,6 +855,141 @@ mod tests {
         );
 
         assert_eq!(documented, rules);
+    }
+
+    /// A bottom-up rule can break the scans of a CTE while it rewrites the
+    /// body, and repair them when it visits the CTE node. The optimizer
+    /// checks the scans only after the rule, with and without a subquery,
+    /// because the two cases use different traversals.
+    #[test]
+    fn bottom_up_rule_can_repair_cte_scans() -> Result<()> {
+        for wrap_in_exists in [false, true] {
+            let plan = cte_plan(wrap_in_exists)?;
+            let opt =
+                Optimizer::with_rules(vec![Arc::new(WidenCteBodyRule { repair: true })]);
+            let optimized = opt.optimize(plan, &OptimizerContext::new(), &observe)?;
+            let mut scan_types = vec![];
+            optimized.apply_with_subqueries(|node| {
+                if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) =
+                    node
+                {
+                    scan_types.push(scan.schema().field(0).data_type().clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(
+                scan_types,
+                vec![DataType::Int64],
+                "exists: {wrap_in_exists}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A rule that leaves the scans broken fails after that rule, with and
+    /// without a subquery. Debug builds check after each rule. Release builds
+    /// check after all rules.
+    #[test]
+    fn rule_that_breaks_cte_scans_fails() -> Result<()> {
+        for wrap_in_exists in [false, true] {
+            let plan = cte_plan(wrap_in_exists)?;
+            let opt =
+                Optimizer::with_rules(vec![Arc::new(WidenCteBodyRule { repair: false })]);
+            let err = opt
+                .optimize(plan, &OptimizerContext::new(), &observe)
+                .unwrap_err();
+            let err = err.to_string();
+            if cfg!(debug_assertions) {
+                assert_contains!(&err, "after Optimizer rule: widen_cte_body");
+            }
+            assert_contains!(
+                &err,
+                "A scan of the materialized CTE c does not have the schema of the CTE"
+            );
+        }
+        Ok(())
+    }
+
+    /// `WITH c AS MATERIALIZED (<x: Int32>) SELECT 1 FROM c`, optionally as
+    /// `SELECT * FROM test WHERE EXISTS (...)`.
+    fn cte_plan(wrap_in_exists: bool) -> Result<LogicalPlan> {
+        let body = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from_qualified_schema(
+                "c",
+                &Schema::new(vec![Field::new("x", DataType::Int32, true)]),
+            )?),
+        });
+        let builder = MaterializedCteBuilder::new("c", body);
+        let continuation = LogicalPlanBuilder::from(LogicalPlan::from(builder.scan()))
+            .project(vec![lit(1).alias("one")])?
+            .build()?;
+        let cte = LogicalPlan::from(builder.build(continuation)?);
+        if !wrap_in_exists {
+            return Ok(cte);
+        }
+        LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(exists(Arc::new(cte)))?
+            .build()
+    }
+
+    /// Changes the type of the body column `x` to `Int64`. With `repair`, it
+    /// gives the scans the new type when it visits the CTE node.
+    #[derive(Debug)]
+    struct WidenCteBodyRule {
+        repair: bool,
+    }
+
+    fn scans_are_stale(cte: &MaterializedCte) -> Result<bool> {
+        let body_type = cte.body().schema().field(0).data_type();
+        Ok(cte
+            .scans()?
+            .iter()
+            .any(|scan| scan.schema().field(0).data_type() != body_type))
+    }
+
+    impl OptimizerRule for WidenCteBodyRule {
+        fn name(&self) -> &str {
+            "widen_cte_body"
+        }
+
+        fn apply_order(&self) -> Option<ApplyOrder> {
+            Some(ApplyOrder::BottomUp)
+        }
+
+        fn rewrite(
+            &self,
+            plan: LogicalPlan,
+            _config: &dyn OptimizerConfig,
+        ) -> Result<Transformed<LogicalPlan>> {
+            match plan {
+                LogicalPlan::EmptyRelation(empty)
+                    if empty.schema.field(0).data_type() == &DataType::Int32 =>
+                {
+                    Ok(Transformed::yes(LogicalPlan::EmptyRelation(
+                        EmptyRelation {
+                            produce_one_row: false,
+                            schema: Arc::new(DFSchema::try_from_qualified_schema(
+                                "c",
+                                &Schema::new(vec![Field::new(
+                                    "x",
+                                    DataType::Int64,
+                                    true,
+                                )]),
+                            )?),
+                        },
+                    )))
+                }
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
+                    if self.repair && scans_are_stale(&cte)? =>
+                {
+                    Ok(Transformed::yes(
+                        cte.coerce_inputs(|plan| plan.recompute_schema())?.into(),
+                    ))
+                }
+                _ => Ok(Transformed::no(plan)),
+            }
+        }
     }
 
     #[test]

@@ -13,9 +13,12 @@ use datafusion_catalog::memory::MemorySourceConfig;
 use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
 };
+use datafusion_datasource::file::{FileSource, decode_extension_file_source};
 use datafusion_datasource::file_scan_config::FileScanConfig;
-use datafusion_datasource::sink::{DataSink, DataSinkExec};
-use datafusion_datasource::source::DataSourceExec;
+use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
+use datafusion_datasource::source::{
+    DataSource, DataSourceExec, decode_extension_data_source,
+};
 use datafusion_datasource_arrow::source::ArrowSource;
 #[cfg(feature = "avro")]
 use datafusion_datasource_avro::source::AvroSource;
@@ -2120,7 +2123,29 @@ fn required<'a, T>(field: Option<&'a T>, message: &str, name: &str) -> Result<&'
     })
 }
 
-/// Decode a `DataSourceExecNode`, dispatching on the built-in source types.
+/// The error for an `extension` arm whose name has no registered decoder.
+///
+/// Lists what is registered, because the usual cause is a session configured
+/// on the writing side but not on the reading one.
+fn unregistered_extension_err(
+    kind: &str,
+    name: &str,
+    mut registered: Vec<&str>,
+) -> DataFusionError {
+    registered.sort_unstable();
+    let registered = if registered.is_empty() {
+        "none".to_string()
+    } else {
+        registered.join(", ")
+    };
+    DataFusionError::Plan(format!(
+        "No decoder is registered for the extension {kind} '{name}'. Register \
+         it in the ProtoDecoderRegistry attached to the decoding session's \
+         SessionConfig. Registered extension {kind} names: {registered}"
+    ))
+}
+
+/// Decode a `DataSourceExecNode`, dispatching on the source type.
 fn decode_data_source(
     node: &protobuf::DataSourceExecNode,
     ctx: &ExecutionPlanDecodeCtx<'_>,
@@ -2149,7 +2174,24 @@ fn decode_data_source(
             MemorySourceConfig::try_from_proto_source(node, ctx)?,
         )),
         SourceType::Extension(ext) => {
-            not_impl_err!("No decoder for extension DataSource '{}'", ext.name)
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_source(registry, &ext.name, &ext.payload, ctx)
+            });
+            match decoded {
+                Some(source) => Ok(Arc::new(DataSourceExec::new(source?))),
+                None => Err(unregistered_extension_err(
+                    "DataSource",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSource>().collect())
+                        .unwrap_or_default(),
+                )),
+            }
         }
     }
 }
@@ -2191,7 +2233,33 @@ fn decode_file_scan(
             ArrowSource::try_from_proto_file_source(node, base, ctx)?
         }
         FileSourceType::Extension(ext) => {
-            return not_impl_err!("No decoder for extension FileSource '{}'", ext.name);
+            let table_schema = FileScanConfig::parse_table_schema_from_proto(base)?;
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_file_source(
+                    registry,
+                    &ext.name,
+                    &ext.payload,
+                    &table_schema,
+                    ctx,
+                )
+            });
+            match decoded {
+                Some(source) => source?,
+                None => {
+                    return Err(unregistered_extension_err(
+                        "FileSource",
+                        &ext.name,
+                        registry
+                            .as_deref()
+                            .map(|registry| registry.names::<dyn FileSource>().collect())
+                            .unwrap_or_default(),
+                    ));
+                }
+            }
         }
     };
     Ok(DataSourceExec::from_data_source(
@@ -2217,14 +2285,17 @@ fn decode_data_sink(
         .ok_or_else(|| proto_error("DataSinkExecNode is missing its sink"))?;
     build_data_sink(
         Some(input),
-        decode_sink_type(sink)?,
+        decode_sink_type(sink, ctx)?,
         sort_order.as_ref(),
         ctx,
     )
 }
 
-/// Decode one of the built-in sink types.
-fn decode_sink_type(sink: &SinkType) -> Result<Arc<dyn DataSink>> {
+/// Decode a `DataSinkNode` into its sink.
+fn decode_sink_type(
+    sink: &SinkType,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn DataSink>> {
     Ok(match sink {
         SinkType::Json(sink) => Arc::new(JsonSink::try_from(sink)?),
         SinkType::Csv(sink) => Arc::new(CsvSink::try_from(sink)?),
@@ -2235,7 +2306,24 @@ fn decode_sink_type(sink: &SinkType) -> Result<Arc<dyn DataSink>> {
             return not_impl_err!("ParquetSink requires the `parquet` feature");
         }
         SinkType::Extension(ext) => {
-            return not_impl_err!("No decoder for extension DataSink '{}'", ext.name);
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_sink(registry, &ext.name, &ext.payload, ctx)
+            });
+            return match decoded {
+                Some(sink) => sink,
+                None => Err(unregistered_extension_err(
+                    "DataSink",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSink>().collect())
+                        .unwrap_or_default(),
+                )),
+            };
         }
     })
 }
