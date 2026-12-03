@@ -819,331 +819,335 @@ example, to configure <code class="docutils literal notranslate"><span class="pr
 <td><p>true</p></td>
 <td><p>Should a <code class="docutils literal notranslate"><span class="pre">ListingTable</span></code> created through the <code class="docutils literal notranslate"><span class="pre">ListingTableFactory</span></code> infer table partitions from Hive compliant directories. Defaults to true (partition columns are inferred and will be represented in the table schema).</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.execution.listing_table_hive_default_partition_name</p></td>
+<tr class="row-even"><td><p>datafusion.execution.listing_table_strict_partitions</p></td>
+<td><p>false</p></td>
+<td><p>Should a <code class="docutils literal notranslate"><span class="pre">ListingTable</span></code> return an error, rather than skip the file, when a listed file’s directories do not match the table’s partition columns. When true, every file must be under one <code class="docutils literal notranslate"><span class="pre">key=value</span></code> directory per partition column, in the declared order, with no further <code class="docutils literal notranslate"><span class="pre">key=value</span></code> directories below them (this also applies to tables without partition columns). Defaults to false (non-matching files are skipped). Only files listed for a query are checked, so partition filters that narrow the listing prefix narrow the check, and a <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code> can stop the listing before it reaches a non-matching file. When <code class="docutils literal notranslate"><span class="pre">listing_table_ignore_subdirectory</span></code> is true, a file inside a directory whose name has no <code class="docutils literal notranslate"><span class="pre">=</span></code> is not listed, so it is not checked either. <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">INTO</span></code> lists every file in the table, so it also fails when any file does not match.</p></td>
+</tr>
+<tr class="row-odd"><td><p>datafusion.execution.listing_table_hive_default_partition_name</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">__HIVE_DEFAULT_PARTITION__</span></code></p></td>
 <td><p>The directory name Hive compliant writers use in place of a null partition value, e.g. <code class="docutils literal notranslate"><span class="pre">/table/date=__HIVE_DEFAULT_PARTITION__/data.parquet</span></code>. Partition values equal to this name are read as NULL, as Hive, Spark and Impala do, and partitioned writes reject them. Corresponds to Hive’s <code class="docutils literal notranslate"><span class="pre">hive.exec.default.partition.name</span></code>. Set this to the empty string to read and write such values as the literal directory name instead.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.execution.enable_recursive_ctes</p></td>
+<tr class="row-even"><td><p>datafusion.execution.enable_recursive_ctes</p></td>
 <td><p>true</p></td>
 <td><p>Should DataFusion support recursive CTEs</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.execution.split_file_groups_by_statistics</p></td>
+<tr class="row-odd"><td><p>datafusion.execution.split_file_groups_by_statistics</p></td>
 <td><p>false</p></td>
 <td><p>Attempt to eliminate sorts by packing &amp; sorting files with non-overlapping statistics into the same file groups. Currently experimental</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.execution.keep_partition_by_columns</p></td>
+<tr class="row-even"><td><p>datafusion.execution.keep_partition_by_columns</p></td>
 <td><p>false</p></td>
 <td><p>Should DataFusion keep the columns used for partition_by in the output RecordBatches</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.execution.enable_file_stream_work_stealing</p></td>
+<tr class="row-odd"><td><p>datafusion.execution.enable_file_stream_work_stealing</p></td>
 <td><p>true</p></td>
 <td><p>When <code class="docutils literal notranslate"><span class="pre">true</span></code> (the default), DataFusion’s built-in file scans dynamically rebalance files across partitions at query execution time: a partition that goes idle reads files (or byte-range morsels) originally assigned to a sibling partition, which keeps all partitions busy in a single process. Executors that depend on the plan-time partition assignment — such as Ballista and datafusion-distributed, which run each partition as an isolated task and never poll the siblings — should set this to <code class="docutils literal notranslate"><span class="pre">false</span></code> so each partition reads only its own file group and no runtime reassignment occurs.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.execution.skip_partial_aggregation_probe_ratio_threshold</p></td>
+<tr class="row-even"><td><p>datafusion.execution.skip_partial_aggregation_probe_ratio_threshold</p></td>
 <td><p>0.8</p></td>
 <td><p>Aggregation ratio (number of groups the partial aggregation creates / number of input rows) threshold for skipping partial aggregation. A key that returns after an early emit under memory pressure counts again. If the value is greater then partial aggregation will skip aggregation for further input</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.execution.skip_partial_aggregation_probe_rows_threshold</p></td>
+<tr class="row-odd"><td><p>datafusion.execution.skip_partial_aggregation_probe_rows_threshold</p></td>
 <td><p>100000</p></td>
 <td><p>Number of input rows partial aggregation partition should process, before aggregation ratio check and trying to switch to skipping aggregation mode</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.execution.use_row_number_estimates_to_optimize_partitioning</p></td>
+<tr class="row-even"><td><p>datafusion.execution.use_row_number_estimates_to_optimize_partitioning</p></td>
 <td><p>false</p></td>
 <td><p>Should DataFusion use row number estimates at the input to decide whether increasing parallelism is beneficial or not. By default, only exact row numbers (not estimates) are used for this decision. Setting this flag to <code class="docutils literal notranslate"><span class="pre">true</span></code> will likely produce better plans. if the source of statistics is accurate. We plan to make this the default in the future.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.execution.enforce_batch_size_in_joins</p></td>
+<tr class="row-odd"><td><p>datafusion.execution.enforce_batch_size_in_joins</p></td>
 <td><p>false</p></td>
 <td><p>Should DataFusion enforce batch size in joins or not. By default, DataFusion will not enforce batch size in joins. Enforcing batch size in joins can reduce memory usage when joining large tables with a highly-selective join filter, but is also slightly slower. Note: this option currently only applies to the symmetric hash join.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.execution.objectstore_writer_buffer_size</p></td>
+<tr class="row-even"><td><p>datafusion.execution.objectstore_writer_buffer_size</p></td>
 <td><p>10485760</p></td>
 <td><p>Size (bytes) of data buffer DataFusion uses when writing output files. This affects the size of the data chunks that are uploaded to remote object stores (e.g. AWS S3). If very large (&gt;= 100 GiB) output files are being written, it may be necessary to increase this size to avoid errors from the remote end point.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.execution.enable_ansi_mode</p></td>
+<tr class="row-odd"><td><p>datafusion.execution.enable_ansi_mode</p></td>
 <td><p>false</p></td>
 <td><p>Whether to enable ANSI SQL mode. The flag is experimental and relevant only for DataFusion Spark built-in functions When <code class="docutils literal notranslate"><span class="pre">enable_ansi_mode</span></code> is set to <code class="docutils literal notranslate"><span class="pre">true</span></code>, the query engine follows ANSI SQL semantics for expressions, casting, and error handling. This means: - <strong>Strict type coercion rules:</strong> implicit casts between incompatible types are disallowed. - <strong>Standard SQL arithmetic behavior:</strong> operations such as division by zero, numeric overflow, or invalid casts raise runtime errors rather than returning <code class="docutils literal notranslate"><span class="pre">NULL</span></code> or adjusted values. - <strong>Consistent ANSI behavior</strong> for string concatenation, comparisons, and <code class="docutils literal notranslate"><span class="pre">NULL</span></code> handling. When <code class="docutils literal notranslate"><span class="pre">enable_ansi_mode</span></code> is <code class="docutils literal notranslate"><span class="pre">false</span></code> (the default), the engine uses a more permissive, non-ANSI mode designed for user convenience and backward compatibility. In this mode: - Implicit casts between types are allowed (e.g., string to integer when possible). - Arithmetic operations are more lenient — for example, <code class="docutils literal notranslate"><span class="pre">abs()</span></code> on the minimum representable integer value returns the input value instead of raising overflow. - Division by zero or invalid casts may return <code class="docutils literal notranslate"><span class="pre">NULL</span></code> instead of failing. # Default <code class="docutils literal notranslate"><span class="pre">false</span></code> — ANSI SQL mode is disabled by default.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.execution.hash_join_buffering_capacity</p></td>
+<tr class="row-even"><td><p>datafusion.execution.hash_join_buffering_capacity</p></td>
 <td><p>0</p></td>
 <td><p>How many bytes to buffer in the probe side of hash joins while the build side is concurrently being built. Without this, hash joins will wait until the full materialization of the build side before polling the probe side. This is useful in scenarios where the query is not completely CPU bounded, allowing to do some early work concurrently and reducing the latency of the query. Note that when hash join buffering is enabled, the probe side will start eagerly polling data, not giving time for the producer side of dynamic filters to produce any meaningful predicate. Queries with dynamic filters might see performance degradation. Disabled by default, set to a number greater than 0 for enabling it.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_distinct_aggregation_soft_limit</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_distinct_aggregation_soft_limit</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will push a limit operation into grouped aggregations which have no aggregate expressions, as a soft limit, emitting groups once the limit is reached, before all rows in the group are read.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_round_robin_repartition</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_round_robin_repartition</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the physical plan optimizer will try to add round robin repartitioning to increase parallelism to leverage more CPU cores</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_topk_aggregation</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_topk_aggregation</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will attempt to perform limit operations during aggregations, if possible</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_window_limits</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_window_limits</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will attempt to push limit operations past window functions, if possible</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_window_topn</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_window_topn</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will replace Filter(rn&lt;=K) → Window(ROW_NUMBER, RANK or DENSE_RANK) → Sort patterns with a PartitionedTopKExec that keeps only the top K rows of each window partition, avoiding a full sort of the input.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_row_number_to_aggregate</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_row_number_to_aggregate</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the optimizer will rewrite a “top-1 per group” pattern of the form <code class="docutils literal notranslate"><span class="pre">Filter(row_number()</span> <span class="pre">=</span> <span class="pre">1)</span></code> over a <code class="docutils literal notranslate"><span class="pre">PARTITION</span> <span class="pre">BY</span></code> window into an <code class="docutils literal notranslate"><span class="pre">Aggregate(first_value(...</span> <span class="pre">ORDER</span> <span class="pre">BY</span> <span class="pre">...)</span> <span class="pre">GROUP</span> <span class="pre">BY</span> <span class="pre">partition)</span></code>. This avoids buffering / fully sorting the input, which is especially beneficial on wide payloads. Disabled by default because on nested/wide value types the aggregate only becomes memory efficient once the columnar nested-type <code class="docutils literal notranslate"><span class="pre">GroupsAccumulator</span></code> fast path is available; enabling it without that support can route wide payloads onto the slow per-group accumulator path.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_topk_repartition</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_topk_repartition</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will push TopK (Sort with fetch) below hash repartition when the partition key is a prefix of the sort key, reducing data volume before the shuffle.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_topk_dynamic_filter_pushdown</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_topk_dynamic_filter_pushdown</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will attempt to push down TopK dynamic filters into the file scan phase.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, uncorrelated scalar subqueries are left in the logical plan and executed by <code class="docutils literal notranslate"><span class="pre">ScalarSubqueryExec</span></code> during physical execution. When set to false, all scalar subqueries (including uncorrelated ones) are rewritten to left joins by the <code class="docutils literal notranslate"><span class="pre">ScalarSubqueryToJoin</span></code> optimizer rule. Note disabling this option is not recommended. It restores pre <a class="github reference external" href="https://github.com/apache/datafusion/pull/21240">apache/datafusion#21240</a> behavior, which silently produces incorrect results for multi-row subqueries and does not support scalar subqueries in ORDER BY / JOIN ON / aggregate-function arguments. This option is intended as a temporary escape hatch for distributed execution frameworks and is planned to be removed in a future DataFusion release.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_join_dynamic_filter_pushdown</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_join_dynamic_filter_pushdown</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will attempt to push down Join dynamic filters into the file scan phase.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will attempt to push down Aggregate dynamic filters into the file scan phase.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_dynamic_filter_pushdown</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_dynamic_filter_pushdown</p></td>
 <td><p>true</p></td>
 <td><p>When set to true attempts to push down dynamic filters generated by operators (TopK, Join &amp; Aggregate) into the file scan phase. For example, for a query such as <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">*</span> <span class="pre">FROM</span> <span class="pre">t</span> <span class="pre">ORDER</span> <span class="pre">BY</span> <span class="pre">timestamp</span> <span class="pre">DESC</span> <span class="pre">LIMIT</span> <span class="pre">10</span></code>, the optimizer will attempt to push down the current top 10 timestamps that the TopK operator references into the file scans. This means that if we already have 10 timestamps in the year 2025 any files that only have timestamps in the year 2024 can be skipped / pruned at various stages in the scan. The config will suppress <code class="docutils literal notranslate"><span class="pre">enable_join_dynamic_filter_pushdown</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_topk_dynamic_filter_pushdown</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">enable_aggregate_dynamic_filter_pushdown</span></code> So if you disable <code class="docutils literal notranslate"><span class="pre">enable_topk_dynamic_filter_pushdown</span></code>, then enable <code class="docutils literal notranslate"><span class="pre">enable_dynamic_filter_pushdown</span></code>, the <code class="docutils literal notranslate"><span class="pre">enable_topk_dynamic_filter_pushdown</span></code> will be overridden.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.filter_null_join_keys</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.filter_null_join_keys</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the optimizer will insert filters before a join between a nullable and non-nullable column to filter out nulls on the nullable side. This filter can add additional overhead when the file format does not fully support predicate push down.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.repartition_aggregations</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.repartition_aggregations</p></td>
 <td><p>true</p></td>
 <td><p>Should DataFusion repartition data using the aggregate keys to execute aggregates in parallel using the provided <code class="docutils literal notranslate"><span class="pre">target_partitions</span></code> level</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.repartition_file_min_size</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.repartition_file_min_size</p></td>
 <td><p>1048576</p></td>
 <td><p>Minimum total file size in bytes for file-group byte-range splitting to fire. Files (or merged file groups) smaller than this stay as one partition. Lower values produce more, smaller partitions — better at filling <code class="docutils literal notranslate"><span class="pre">target_partitions</span></code> worth of cores when files are modestly sized, at the cost of slightly more per-partition open / metadata-load overhead.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.repartition_joins</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.repartition_joins</p></td>
 <td><p>true</p></td>
 <td><p>Should DataFusion repartition data using the join keys to execute joins in parallel using the provided <code class="docutils literal notranslate"><span class="pre">target_partitions</span></code> level</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.allow_symmetric_joins_without_pruning</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.allow_symmetric_joins_without_pruning</p></td>
 <td><p>true</p></td>
 <td><p>Should DataFusion allow symmetric hash joins for unbounded data sources even when its inputs do not have any ordering or filtering If the flag is not enabled, the SymmetricHashJoin operator will be unable to prune its internal buffers, resulting in certain join types - such as Full, Left, LeftAnti, LeftSemi, Right, RightAnti, and RightSemi - being produced only at the end of the execution. This is not typical in stream processing. Additionally, without proper design for long runner execution, all types of joins may encounter out-of-memory errors.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.repartition_file_scans</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.repartition_file_scans</p></td>
 <td><p>true</p></td>
 <td><p>When set to <code class="docutils literal notranslate"><span class="pre">true</span></code>, datasource partitions will be repartitioned to achieve maximum parallelism. This applies to both in-memory partitions and FileSource’s file groups (1 group is 1 partition). For FileSources, only Parquet and CSV formats are currently supported. If set to <code class="docutils literal notranslate"><span class="pre">true</span></code> for a FileSource, all files will be repartitioned evenly (i.e., a single large file might be partitioned into smaller chunks) for parallel scanning. If set to <code class="docutils literal notranslate"><span class="pre">false</span></code> for a FileSource, different files will be read in parallel, but repartitioning won’t happen within a single file. If set to <code class="docutils literal notranslate"><span class="pre">true</span></code> for an in-memory source, all memtable’s partitions will have their batches repartitioned evenly to the desired number of <code class="docutils literal notranslate"><span class="pre">target_partitions</span></code>. Repartitioning can change the total number of partitions and batches per partition, but does not slice the initial record tables provided to the MemTable on creation.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.preserve_file_partitions</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.preserve_file_partitions</p></td>
 <td><p>0</p></td>
 <td><p>Minimum number of distinct partition values required to group files by their Hive partition column values (enabling output partitioning declaration). How the option is used: - preserve_file_partitions=0: Disable it. - preserve_file_partitions=1: Always enable it. - preserve_file_partitions=N, actual file partitions=M: Only enable when M &gt;= N. This threshold preserves I/O parallelism when file partitioning is below it. Note: This may reduce parallelism, rooting from the I/O level, if the number of distinct partitions is less than the target_partitions.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.repartition_windows</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.repartition_windows</p></td>
 <td><p>true</p></td>
 <td><p>Should DataFusion repartition data using the partitions keys to execute window functions in parallel using the provided <code class="docutils literal notranslate"><span class="pre">target_partitions</span></code> level</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.repartition_sorts</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.repartition_sorts</p></td>
 <td><p>true</p></td>
 <td><p>Should DataFusion execute sorts in a per-partition fashion and merge afterwards instead of coalescing first and sorting globally. With this flag is enabled, plans in the form below <code class="docutils literal notranslate"><span class="pre">text</span>&#160;&#160;&#160;&#160;&#160; <span class="pre">&quot;SortExec:</span> <span class="pre">[a&#64;0</span> <span class="pre">ASC]&quot;,</span>&#160;&#160;&#160;&#160;&#160; <span class="pre">&quot;</span>&#160; <span class="pre">CoalescePartitionsExec&quot;,</span>&#160;&#160;&#160;&#160;&#160; <span class="pre">&quot;</span>&#160;&#160;&#160; <span class="pre">RepartitionExec:</span> <span class="pre">partitioning=RoundRobinBatch(8),</span> <span class="pre">input_partitions=1&quot;,</span> </code> would turn into the plan below which performs better in multithreaded environments <code class="docutils literal notranslate"><span class="pre">text</span>&#160;&#160;&#160;&#160;&#160; <span class="pre">&quot;SortPreservingMergeExec:</span> <span class="pre">[a&#64;0</span> <span class="pre">ASC]&quot;,</span>&#160;&#160;&#160;&#160;&#160; <span class="pre">&quot;</span>&#160; <span class="pre">SortExec:</span> <span class="pre">[a&#64;0</span> <span class="pre">ASC]&quot;,</span>&#160;&#160;&#160;&#160;&#160; <span class="pre">&quot;</span>&#160;&#160;&#160; <span class="pre">RepartitionExec:</span> <span class="pre">partitioning=RoundRobinBatch(8),</span> <span class="pre">input_partitions=1&quot;,</span> </code></p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.subset_repartition_threshold</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.subset_repartition_threshold</p></td>
 <td><p>4</p></td>
 <td><p>Partition count threshold for subset satisfaction optimization. When the current partition count is &gt;= this threshold, DataFusion will skip repartitioning if the required partitioning expression is a subset of the current partition expression such as Hash(a) satisfies Hash(a, b). When the current partition count is &lt; this threshold, DataFusion will repartition to increase parallelism even when subset satisfaction applies. Set to 0 to always repartition (disable subset satisfaction optimization). Set to a high value to always use subset satisfaction. Example (subset_repartition_threshold = 4): <code class="docutils literal notranslate"><span class="pre">text</span>&#160;&#160;&#160;&#160; <span class="pre">Hash([a])</span> <span class="pre">satisfies</span> <span class="pre">Hash([a,</span> <span class="pre">b])</span> <span class="pre">because</span> <span class="pre">(Hash([a,</span> <span class="pre">b])</span> <span class="pre">is</span> <span class="pre">subset</span> <span class="pre">of</span> <span class="pre">Hash([a])</span>&#160;&#160;&#160;&#160; <span class="pre">If</span> <span class="pre">current</span> <span class="pre">partitions</span> <span class="pre">(3)</span> <span class="pre">&lt;</span> <span class="pre">threshold</span> <span class="pre">(4),</span> <span class="pre">repartition:</span>&#160;&#160;&#160;&#160; <span class="pre">AggregateExec:</span> <span class="pre">mode=FinalPartitioned,</span> <span class="pre">gby=[a,</span> <span class="pre">b],</span> <span class="pre">aggr=[SUM(x)]</span>&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">RepartitionExec:</span> <span class="pre">partitioning=Hash([a,</span> <span class="pre">b],</span> <span class="pre">8),</span> <span class="pre">input_partitions=3</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">AggregateExec:</span> <span class="pre">mode=Partial,</span> <span class="pre">gby=[a,</span> <span class="pre">b],</span> <span class="pre">aggr=[SUM(x)]</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">DataSourceExec:</span> <span class="pre">file_groups={...},</span> <span class="pre">output_partitioning=Hash([a],</span> <span class="pre">3)</span>&#160;&#160;&#160;&#160; <span class="pre">If</span> <span class="pre">current</span> <span class="pre">partitions</span> <span class="pre">(8)</span> <span class="pre">&gt;=</span> <span class="pre">threshold</span> <span class="pre">(4),</span> <span class="pre">use</span> <span class="pre">subset</span> <span class="pre">satisfaction:</span>&#160;&#160;&#160;&#160; <span class="pre">AggregateExec:</span> <span class="pre">mode=SinglePartitioned,</span> <span class="pre">gby=[a,</span> <span class="pre">b],</span> <span class="pre">aggr=[SUM(x)]</span>&#160;&#160;&#160;&#160;&#160;&#160; <span class="pre">DataSourceExec:</span> <span class="pre">file_groups={...},</span> <span class="pre">output_partitioning=Hash([a],</span> <span class="pre">8)</span> </code></p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.prefer_existing_sort</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.prefer_existing_sort</p></td>
 <td><p>false</p></td>
 <td><p>When true, DataFusion will opportunistically remove sorts when the data is already sorted, (i.e. setting <code class="docutils literal notranslate"><span class="pre">preserve_order</span></code> to true on <code class="docutils literal notranslate"><span class="pre">RepartitionExec</span></code> and using <code class="docutils literal notranslate"><span class="pre">SortPreservingMergeExec</span></code>) When false, DataFusion will maximize plan parallelism using <code class="docutils literal notranslate"><span class="pre">RepartitionExec</span></code> even if this requires subsequently resorting data using a <code class="docutils literal notranslate"><span class="pre">SortExec</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.skip_failed_rules</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.skip_failed_rules</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the logical plan optimizer will produce warning messages if any optimization rules produce errors and then proceed to the next rule. When set to false, any rules that produce errors will cause the query to fail</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.max_passes</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.max_passes</p></td>
 <td><p>3</p></td>
 <td><p>The logical optimizer applies rules in order for up to <code class="docutils literal notranslate"><span class="pre">max_passes</span></code> passes, stopping early if a pass leaves the plan unchanged or repeats an earlier plan. The physical optimizer always runs in one pass.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.top_down_join_key_reordering</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.top_down_join_key_reordering</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the physical plan optimizer will run a top down process to reorder the join keys</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.join_reordering</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.join_reordering</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the physical plan optimizer may swap join inputs based on statistics. When set to false, statistics-driven join input reordering is disabled and the original join order in the query is used.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.use_statistics_registry</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.use_statistics_registry</p></td>
 <td><p>false</p></td>
 <td><p>(Deprecated) Ignored: the physical plan optimizer always consults the session’s pluggable <code class="docutils literal notranslate"><span class="pre">StatisticsRegistry</span></code> (register providers on the <code class="docutils literal notranslate"><span class="pre">SessionState</span></code>; with none it is a no-op).</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.prefer_hash_join</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.prefer_hash_join</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the physical plan optimizer will prefer HashJoin over SortMergeJoin. HashJoin can work more efficiently than SortMergeJoin but consumes more memory</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_piecewise_merge_join</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_piecewise_merge_join</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, piecewise merge join is enabled. PiecewiseMergeJoin is currently experimental. Physical planner will opt for PiecewiseMergeJoin when there is only one range filter.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.hash_join_single_partition_threshold</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.hash_join_single_partition_threshold</p></td>
 <td><p>4194304</p></td>
 <td><p>The maximum estimated size in bytes for one input side of a HashJoin will be collected into a single partition. Partitioned joins also use it: an input below it is not used as the co-partitioning reference for an input above it.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.hash_join_single_partition_threshold_rows</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.hash_join_single_partition_threshold_rows</p></td>
 <td><p>131072</p></td>
 <td><p>The maximum estimated size in rows for one input side of a HashJoin will be collected into a single partition. Partitioned joins also use it: an input below it is not used as the co-partitioning reference for an input above it.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.hash_join_inlist_pushdown_max_size</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.hash_join_inlist_pushdown_max_size</p></td>
 <td><p>131072</p></td>
 <td><p>Maximum size in bytes for the build side of a hash join to be pushed down as an InList expression for dynamic filtering. Build sides larger than this will use hash table lookups instead. Set to 0 to always use hash table lookups. InList pushdown can be more efficient for small build sides because it can result in better statistics pruning as well as use any bloom filters present on the scan side. InList expressions are also more transparent and easier to serialize over the network in distributed uses of DataFusion. On the other hand InList pushdown requires making a copy of the data and thus adds some overhead to the build side and uses more memory. This setting is per-partition, so we may end up using <code class="docutils literal notranslate"><span class="pre">hash_join_inlist_pushdown_max_size</span></code> * <code class="docutils literal notranslate"><span class="pre">target_partitions</span></code> memory. The default is 128kB per partition. This should allow point lookup joins (e.g. joining on a unique primary key) to use InList pushdown in most cases but avoids excessive memory usage or overhead for larger joins.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values</p></td>
 <td><p>150</p></td>
 <td><p>Maximum number of distinct values (rows) in the build side of a hash join to be pushed down as an InList expression for dynamic filtering. Build sides with more rows than this will use hash table lookups instead. Set to 0 to always use hash table lookups. This provides an additional limit beyond <code class="docutils literal notranslate"><span class="pre">hash_join_inlist_pushdown_max_size</span></code> to prevent very large IN lists that might not provide much benefit over hash table lookups. This uses the deduplicated row count once the build side has been evaluated. The default is 150 values per partition. This is inspired by Trino’s <code class="docutils literal notranslate"><span class="pre">max-filter-keys-per-column</span></code> setting. See: <a class="reference external" href="https://trino.io/docs/current/admin/dynamic-filtering.html#dynamic-filter-collection-thresholds">https://trino.io/docs/current/admin/dynamic-filtering.html#dynamic-filter-collection-thresholds</a></p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.default_filter_selectivity</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.default_filter_selectivity</p></td>
 <td><p>20</p></td>
 <td><p>The default filter selectivity used by Filter Statistics when an exact selectivity cannot be determined. Valid values are between 0 (no selectivity) and 100 (all rows are selected).</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.prefer_existing_union</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.prefer_existing_union</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the optimizer will not attempt to convert Union to Interleave</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.expand_views_at_output</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.expand_views_at_output</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, if the returned type is a view type then the output will be coerced to a non-view. Coerces <code class="docutils literal notranslate"><span class="pre">Utf8View</span></code> to <code class="docutils literal notranslate"><span class="pre">LargeUtf8</span></code>, and <code class="docutils literal notranslate"><span class="pre">BinaryView</span></code> to <code class="docutils literal notranslate"><span class="pre">LargeBinary</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_sort_pushdown</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_sort_pushdown</p></td>
 <td><p>true</p></td>
 <td><p>Enable sort pushdown optimization. When enabled, attempts to push sort requirements down to data sources that can natively handle them (e.g., by reversing file/row group read order). Returns <strong>inexact ordering</strong>: Sort operator is kept for correctness, but optimized input enables early termination for TopK queries (ORDER BY … LIMIT N), providing significant speedup. Memory: No additional overhead (only changes read order). Future: Will add option to detect perfectly sorted data and eliminate Sort completely. Default: true</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.enable_leaf_expression_pushdown</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.enable_leaf_expression_pushdown</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the optimizer will extract leaf expressions (such as <code class="docutils literal notranslate"><span class="pre">get_field</span></code>) from filter/sort/join nodes into projections closer to the leaf table scans, and push those projections down towards the leaf nodes.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.optimizer.enable_unions_to_filter</p></td>
+<tr class="row-even"><td><p>datafusion.optimizer.enable_unions_to_filter</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the logical optimizer will rewrite <code class="docutils literal notranslate"><span class="pre">UNION</span> <span class="pre">DISTINCT</span></code> branches that read from the same source and differ only by filter predicates into a single branch with a combined filter. This optimization is conservative and only applies when the branches share the same source and compatible wrapper nodes such as identical projections or aliases.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.optimizer.single_distinct_prefer_native</p></td>
+<tr class="row-odd"><td><p>datafusion.optimizer.single_distinct_prefer_native</p></td>
 <td><p>false</p></td>
 <td><p>Prefer native grouped DISTINCT aggregation when target_partitions is 1 and every aggregate explicitly supports a specialized GroupsAccumulator for its DISTINCT argument types. Defaults to false, preserving the two-phase GROUP BY rewrite. The native plan can avoid materializing distinct (group, value) pairs, but can be slower for many groups with duplicate values. It must fit each group’s distinct values in memory, so queries that succeed by spilling with the rewrite may fail with this option enabled. One target partition can still have multiple input partitions and merge native states.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.explain.logical_plan_only</p></td>
+<tr class="row-even"><td><p>datafusion.explain.logical_plan_only</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the explain statement will only print logical plans</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.explain.physical_plan_only</p></td>
+<tr class="row-odd"><td><p>datafusion.explain.physical_plan_only</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the explain statement will only print physical plans</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.explain.show_statistics</p></td>
+<tr class="row-even"><td><p>datafusion.explain.show_statistics</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the explain statement will print operator statistics for physical plans</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.explain.show_sizes</p></td>
+<tr class="row-odd"><td><p>datafusion.explain.show_sizes</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, the explain statement will print the partition sizes</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.explain.show_schema</p></td>
+<tr class="row-even"><td><p>datafusion.explain.show_schema</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the explain statement will print schema information</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.explain.show_equivalences</p></td>
+<tr class="row-odd"><td><p>datafusion.explain.show_equivalences</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the explain statement will print the equivalence properties (orderings, equivalent expressions, and constants) of each physical plan node</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.explain.format</p></td>
+<tr class="row-even"><td><p>datafusion.explain.format</p></td>
 <td><p>indent</p></td>
 <td><p>Display format of explain. Default is “indent”. When set to “tree”, it will print the plan in a tree-rendered format.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.explain.tree_maximum_render_width</p></td>
+<tr class="row-odd"><td><p>datafusion.explain.tree_maximum_render_width</p></td>
 <td><p>240</p></td>
 <td><p>(format=tree only) Maximum total width of the rendered tree. When set to 0, the tree will have no width limit.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.explain.analyze_level</p></td>
+<tr class="row-even"><td><p>datafusion.explain.analyze_level</p></td>
 <td><p>dev</p></td>
 <td><p>Verbosity level for “EXPLAIN ANALYZE”. Default is “dev” “summary” shows common metrics for high-level insights. “dev” provides deep operator-level introspection for developers.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.explain.analyze_categories</p></td>
+<tr class="row-odd"><td><p>datafusion.explain.analyze_categories</p></td>
 <td><p>all</p></td>
 <td><p>Which metric categories to include in “EXPLAIN ANALYZE” output. Comma-separated list of: “rows”, “bytes”, “timing”, “uncategorized”. Use “none” to show plan structure only, or “all” (default) to show everything. Metrics without a declared category are treated as “uncategorized”.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.sql_parser.parse_float_as_decimal</p></td>
+<tr class="row-even"><td><p>datafusion.sql_parser.parse_float_as_decimal</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, SQL parser will parse float as decimal type</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.sql_parser.enable_ident_normalization</p></td>
+<tr class="row-odd"><td><p>datafusion.sql_parser.enable_ident_normalization</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, SQL parser will normalize ident (convert ident to lowercase when not quoted)</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.sql_parser.enable_options_value_normalization</p></td>
+<tr class="row-even"><td><p>datafusion.sql_parser.enable_options_value_normalization</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, SQL parser will normalize options value (convert value to lowercase). Note that this option is ignored and will be removed in the future. All case-insensitive values are normalized automatically.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.sql_parser.dialect</p></td>
+<tr class="row-odd"><td><p>datafusion.sql_parser.dialect</p></td>
 <td><p>generic</p></td>
 <td><p>Configure the SQL dialect used by DataFusion’s parser; supported values include: Generic, MySQL, PostgreSQL, Hive, SQLite, Snowflake, Redshift, MsSQL, ClickHouse, BigQuery, Ansi, DuckDB, Databricks, Spark.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.sql_parser.support_varchar_with_length</p></td>
+<tr class="row-even"><td><p>datafusion.sql_parser.support_varchar_with_length</p></td>
 <td><p>true</p></td>
 <td><p>If true, permit lengths for <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code> such as <code class="docutils literal notranslate"><span class="pre">VARCHAR(20)</span></code>, but ignore the length. If false, error if a <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code> with a length is specified. The Arrow type system does not have a notion of maximum string length and thus DataFusion can not enforce such limits.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.sql_parser.map_string_types_to_utf8view</p></td>
+<tr class="row-odd"><td><p>datafusion.sql_parser.map_string_types_to_utf8view</p></td>
 <td><p>true</p></td>
 <td><p>If true, string types (VARCHAR, CHAR, Text, and String) are mapped to <code class="docutils literal notranslate"><span class="pre">Utf8View</span></code> during SQL planning. If false, they are mapped to <code class="docutils literal notranslate"><span class="pre">Utf8</span></code>. Default is true.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.sql_parser.collect_spans</p></td>
+<tr class="row-even"><td><p>datafusion.sql_parser.collect_spans</p></td>
 <td><p>false</p></td>
 <td><p>When set to true, the source locations relative to the original SQL query (i.e. <a class="reference external" href="https://docs.rs/sqlparser/latest/sqlparser/tokenizer/struct.Span.html"><code class="docutils literal notranslate"><span class="pre">Span</span></code></a>) will be collected and recorded in the logical plan nodes.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.sql_parser.recursion_limit</p></td>
+<tr class="row-odd"><td><p>datafusion.sql_parser.recursion_limit</p></td>
 <td><p>51</p></td>
 <td><p>Specifies the recursion depth limit when parsing complex SQL Queries</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.sql_parser.default_null_ordering</p></td>
+<tr class="row-even"><td><p>datafusion.sql_parser.default_null_ordering</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nulls_max</span></code></p></td>
 <td><p>Specifies the default null ordering for query results. There are 4 options: - <code class="docutils literal notranslate"><span class="pre">nulls_max</span></code>: Nulls appear last in ascending order. - <code class="docutils literal notranslate"><span class="pre">nulls_min</span></code>: Nulls appear first in ascending order. - <code class="docutils literal notranslate"><span class="pre">nulls_first</span></code>: Nulls always be first in any order. - <code class="docutils literal notranslate"><span class="pre">nulls_last</span></code>: Nulls always be last in any order. By default, <code class="docutils literal notranslate"><span class="pre">nulls_max</span></code> is used to follow Postgres’s behavior. postgres rule: <a class="reference external" href="https://www.postgresql.org/docs/current/queries-order.html">https://www.postgresql.org/docs/current/queries-order.html</a></p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.sql_parser.enable_subquery_sort_elimination</p></td>
+<tr class="row-odd"><td><p>datafusion.sql_parser.enable_subquery_sort_elimination</p></td>
 <td><p>true</p></td>
 <td><p>When set to true, DataFusion may remove <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> clauses from subqueries or CTEs during SQL planning when their ordering cannot affect the result, such as when no <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code> or other order-sensitive operator depends on them. Disable this option to preserve explicit subquery ordering in the planned query.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.format.safe</p></td>
+<tr class="row-even"><td><p>datafusion.format.safe</p></td>
 <td><p>true</p></td>
 <td><p>If set to <code class="docutils literal notranslate"><span class="pre">true</span></code> any formatting errors will be written to the output instead of being converted into a [<code class="docutils literal notranslate"><span class="pre">std::fmt::Error</span></code>]</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.format.null</p></td>
+<tr class="row-odd"><td><p>datafusion.format.null</p></td>
 <td><p></p></td>
 <td><p>Format string for nulls</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.format.date_format</p></td>
+<tr class="row-even"><td><p>datafusion.format.date_format</p></td>
 <td><p>%Y-%m-%d</p></td>
 <td><p>Date format for date arrays</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.format.datetime_format</p></td>
+<tr class="row-odd"><td><p>datafusion.format.datetime_format</p></td>
 <td><p>%Y-%m-%dT%H:%M:%S%.f</p></td>
 <td><p>Format for DateTime arrays</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.format.timestamp_format</p></td>
+<tr class="row-even"><td><p>datafusion.format.timestamp_format</p></td>
 <td><p>%Y-%m-%dT%H:%M:%S%.f</p></td>
 <td><p>Timestamp format for timestamp arrays</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.format.timestamp_tz_format</p></td>
+<tr class="row-odd"><td><p>datafusion.format.timestamp_tz_format</p></td>
 <td><p>NULL</p></td>
 <td><p>Timestamp format for timestamp with timezone arrays. When <code class="docutils literal notranslate"><span class="pre">None</span></code>, ISO 8601 format is used.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.format.time_format</p></td>
+<tr class="row-even"><td><p>datafusion.format.time_format</p></td>
 <td><p>%H:%M:%S%.f</p></td>
 <td><p>Time format for time arrays</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.format.duration_format</p></td>
+<tr class="row-odd"><td><p>datafusion.format.duration_format</p></td>
 <td><p>pretty</p></td>
 <td><p>Duration format. Can be either <code class="docutils literal notranslate"><span class="pre">&quot;pretty&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;ISO8601&quot;</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.format.types_info</p></td>
+<tr class="row-even"><td><p>datafusion.format.types_info</p></td>
 <td><p>false</p></td>
 <td><p>Show types in visual representation batches</p></td>
 </tr>
