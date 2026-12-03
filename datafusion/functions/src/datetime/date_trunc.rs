@@ -1570,9 +1570,16 @@ mod tests {
 
     #[test]
     fn date_trunc_with_spans_reports_out_of_range_like_chrono_path() {
-        let tz: Tz = "America/New_York".parse().unwrap();
-        let spans = UtcOffsetSpans::for_timezone("America/New_York").unwrap();
-        for granularity in [DatePart::Hour, DatePart::Day, DatePart::Year] {
+        // Near `i64::MIN`, adding New York's offset overflows, while Tokyo's
+        // offset is added and the truncation overflows.
+        for (zone, granularity) in ["America/New_York", "Asia/Tokyo"]
+            .into_iter()
+            .flat_map(|zone| {
+                [DatePart::Hour, DatePart::Day, DatePart::Year].map(|g| (zone, g))
+            })
+        {
+            let tz: Tz = zone.parse().unwrap();
+            let spans = UtcOffsetSpans::for_timezone(zone).unwrap();
             // Beyond the nanosecond range, and truncated below it.
             for value in [i64::MAX / 2, i64::MIN / 1_000_000_000] {
                 let array = PrimitiveArray::<TimestampSecondType>::from(vec![value]);
@@ -1602,6 +1609,22 @@ mod tests {
                 .map_err(|e| e.strip_backtrace()),
             );
         }
+    }
+
+    /// America/Creston fell back at 1944-01-01 00:01, so midnight that day is
+    /// ambiguous. August (UTC-6) and November (UTC-7) both truncate to it on the
+    /// chrono path, which picks the instant with the input's offset.
+    #[test]
+    fn date_trunc_with_spans_reuses_chrono_result_only_for_same_offset() {
+        let tz: Tz = "America/Creston".parse().unwrap();
+        let spans = UtcOffsetSpans::for_timezone("America/Creston").unwrap();
+        // 1944-08-18T19:39:14Z and 1944-11-08T00:10:20Z
+        let array =
+            PrimitiveArray::<TimestampSecondType>::from(vec![-800_598_046, -793_583_380]);
+        let actual =
+            date_trunc_coarse_with_spans(&array, DatePart::Year, tz, &spans).unwrap();
+        // 1944-01-01T00:00-06:00 and 1944-01-01T00:00-07:00
+        assert_eq!(actual.values(), &[-820_519_200, -820_515_600]);
     }
 
     #[test]
