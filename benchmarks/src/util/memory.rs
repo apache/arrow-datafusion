@@ -4,10 +4,15 @@
 
 use datafusion::execution::memory_pool::{MemoryPool, PeakRecordingPool};
 
+/// `mi_option_purge_delay`, which `libmimalloc-sys` does not export.
+#[cfg(all(feature = "mimalloc", not(feature = "snmalloc")))]
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
 /// Stops mimalloc from returning freed memory to the OS. Call it first in
 /// each benchmark binary's `main`.
 ///
-/// By default mimalloc purges freed memory after a short delay. Whether an
+/// By default mimalloc purges freed memory after 1000 ms, which is close to the
+/// duration of many benchmark iterations. Whether an
 /// iteration then starts with memory the process already holds depends on how
 /// long the work before it took. With interleaved runs, that includes the
 /// iteration of the other process. Without purging, every iteration after the
@@ -15,8 +20,6 @@ use datafusion::execution::memory_pool::{MemoryPool, PeakRecordingPool};
 pub fn configure_allocator() {
     #[cfg(all(feature = "mimalloc", not(feature = "snmalloc")))]
     {
-        // `mi_option_purge_delay`, which `libmimalloc-sys` does not export.
-        const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
         // SAFETY: mimalloc options can be set at any time. `-1` means never purge.
         unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, -1) };
     }
@@ -89,8 +92,12 @@ fn print_allocator_stats() {
 mod tests {
     #[test]
     fn configure_allocator_disables_purging() {
-        super::configure_allocator();
         // SAFETY: reading a mimalloc option has no preconditions.
-        assert_eq!(unsafe { libmimalloc_sys::mi_option_get(15) }, -1);
+        let purge_delay =
+            || unsafe { libmimalloc_sys::mi_option_get(super::MI_OPTION_PURGE_DELAY) };
+        // The mimalloc default. This ties the index to `purge_delay`.
+        assert_eq!(purge_delay(), 1000);
+        super::configure_allocator();
+        assert_eq!(purge_delay(), -1);
     }
 }

@@ -11,8 +11,8 @@ alternates single iterations between them, in ABBA order:
 
     pair 0: A B    pair 1: B A    pair 2: A B ...
 
-Before the first pair, each side runs one warm-up iteration, A then B. Neither
-side uses its time.
+Before the first pair, each side runs one warm-up iteration, B then A. Neither
+side uses its time. With B first, the first A also follows an iteration of A.
 
 It stops a query only after an even number of pairs, so both sides have the same
 number of iterations. An iteration that follows one of the same side can be
@@ -182,13 +182,10 @@ def run_query(args, a, b, query, states):
     spent = 0.0
     pairs = 0
     active = [side for side in (a, b) if states[side.name] == "ready"]
-    warmed = set()
-    if len(active) == 2:
-        for side in (a, b):
-            if side.run_one() is None:
-                active.remove(side)
-            else:
-                warmed.add(side.name)
+    # B first, so that A in pair 0 also follows an iteration of A.
+    for side in (b, a):
+        if side in active and side.run_one() is None:
+            active.remove(side)
     while len(active) == 2 and not should_stop(args, pairs, spent, ratios):
         order = (a, b) if pairs % 2 == 0 else (b, a)
         for side in order:
@@ -206,10 +203,8 @@ def run_query(args, a, b, query, states):
         # file, so the remaining side runs at least one.
         for side in list(active):
             if not times[side.name]:
-                for _ in range(1 if side.name in warmed else 2):
-                    if side.run_one() is None:
-                        active.remove(side)
-                        break
+                if side.run_one() is None:
+                    active.remove(side)
     for side in active:
         side.stop()
     if len(active) < 2:
