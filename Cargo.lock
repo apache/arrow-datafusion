@@ -196,8 +196,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -240,8 +239,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c6bf2edf52662586214410c6030204215453eb86b8715037e8951326e173b19"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "bytes",
  "half",
@@ -274,8 +272,7 @@ dependencies = [
 [[package]]
 name = "arrow-cmp"
 version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e23e1092a61d7addfe57a69bf5cde7628b7b6685adea11731c19acdfd86695"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -300,8 +297,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -407,8 +403,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "bitflags",
  "serde",
@@ -419,8 +414,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d6a571e56e54b485b9f2d1dac4c3c34edcaffaa2668a23a7204108b66ef163d"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "ahash",
  "arrow-array",

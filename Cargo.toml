@@ -398,3 +398,12 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+# Temporary benchmark pin for apache/arrow-rs#12556.
+[patch.crates-io]
+arrow-array = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-buffer = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-cmp = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-data = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-schema = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-select = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
