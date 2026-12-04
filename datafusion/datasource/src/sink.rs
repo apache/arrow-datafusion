@@ -24,6 +24,11 @@ use datafusion_physical_plan::{
     ReplaceChildrenOptions, SendableRecordBatchStream, execute_input_stream,
 };
 
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionDataSinkFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_data_sink;
 use async_trait::async_trait;
 use datafusion_physical_plan::execution_plan::{EvaluationType, SchedulingType};
 use futures::StreamExt;
@@ -65,6 +70,8 @@ pub trait DataSink: Any + DisplayAs + Debug + Send + Sync {
     ///
     /// A sink defined outside DataFusion returns the `extension` arm, which
     /// carries a name and an opaque payload.
+    /// Implement [`ExtensionDataSinkFromProto`] and register it so that the
+    /// decoding session can rebuild the sink from that payload.
     ///
     /// The default returns `Ok(None)`. The caller then encodes the whole
     /// [`DataSinkExec`] with its extension codec.

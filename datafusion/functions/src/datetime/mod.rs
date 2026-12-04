@@ -26,6 +26,7 @@ pub mod to_local_time;
 pub mod to_time;
 pub mod to_timestamp;
 pub mod to_unixtime;
+pub(crate) mod utc_offsets;
 
 // create UDFs
 make_udf_function!(current_date::CurrentDateFunc, current_date);
