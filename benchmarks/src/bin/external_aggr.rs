@@ -221,7 +221,9 @@ impl ExternalAggrConfig {
             let result = self.execute_query(&ctx, sql).await?;
 
             let elapsed = start.elapsed(); //.as_secs_f64() * 1000.0;
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             let ms = elapsed.as_secs_f64() * 1000.0;
             millis.push(ms);
 

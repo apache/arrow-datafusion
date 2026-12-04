@@ -50,6 +50,7 @@ enum Options {
 // Main benchmark runner entrypoint
 #[tokio::main]
 pub async fn main() -> Result<()> {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
 
     let cli = Cli::parse();
