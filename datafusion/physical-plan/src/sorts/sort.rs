@@ -1901,10 +1901,13 @@ impl ExecutionPlan for SortExec {
             .clone();
         // Our dynamic filter, execution metrics, sort concurrency and count of
         // partitions reading input are the state we need to reset.
+        // The dynamic filter is reset in place rather than replaced: scans
+        // keep the filter they were given during pushdown, so a new one would
+        // not reach them, for example in a recursive query's next iteration.
         if let Some(filter) = &new_sort.filter {
             filter.read().expr().reset();
-            new_sort.filter = Some(new_sort.create_filter());
         }
+        new_sort.rebuild_filter_for_current_partitioning();
         new_sort.metrics_set = ExecutionPlanMetricsSet::new();
         new_sort.sort_concurrency = Arc::new(OnceLock::new());
         new_sort.partitions_reading_input = Arc::new(OnceLock::new());
@@ -4977,15 +4980,13 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for <https://github.com/apache/datafusion/issues/27130>
-    ///
-    /// Plans derived from the same TopK plan via `reset_state` must not share
-    /// dynamic filter state. This models a cached `LIMIT 1` plan that is reset
-    /// and executed by two queries at the same time: both copies are created
-    /// before either executes, and the first one to finish must not cause the
-    /// other to return an empty result.
+    /// `reset_state` keeps the dynamic filter a scan was given during
+    /// pushdown, so a recursive query's next iteration can still prune
+    /// (<https://github.com/apache/datafusion/issues/26642>). Plans derived
+    /// from the same plan therefore share that filter and must not run
+    /// concurrently (<https://github.com/apache/datafusion/issues/27130>).
     #[tokio::test]
-    async fn test_topk_reset_state_copies_are_independent() -> Result<()> {
+    async fn test_topk_reset_state_keeps_pushed_down_filter() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -5000,29 +5001,17 @@ mod tests {
             )
             .with_fetch(Some(1)),
         );
+        let pushed_down = sort.dynamic_expressions_produced();
+        assert_eq!(pushed_down.len(), 1);
 
-        // Both executions are prepared before either runs
-        let first = Arc::clone(&sort).reset_state()?;
-        let second = Arc::clone(&sort).reset_state()?;
+        let reset = Arc::clone(&sort).reset_state()?;
+        let reset_filters = reset.dynamic_expressions_produced();
+        assert_eq!(reset_filters.len(), 1);
+        assert!(Arc::ptr_eq(&pushed_down[0], &reset_filters[0]));
 
-        let task_ctx = Arc::new(TaskContext::default());
-        let first_result = collect(first, Arc::clone(&task_ctx)).await?;
-        let second_result = collect(second, task_ctx).await?;
-
-        assert_snapshot!(batches_to_string(&first_result), @r"
-        +---+
-        | a |
-        +---+
-        | 1 |
-        +---+
-        ");
-        assert_snapshot!(batches_to_string(&second_result), @r"
-        +---+
-        | a |
-        +---+
-        | 1 |
-        +---+
-        ");
+        // The reset plan still updates the filter the scan holds
+        collect(reset, Arc::new(TaskContext::default())).await?;
+        assert_snapshot!(pushed_down[0].to_string(), @"DynamicFilter [ a@0 IS NULL OR a@0 < 1 ]");
 
         Ok(())
     }
