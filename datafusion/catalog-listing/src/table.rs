@@ -336,12 +336,14 @@ impl ListingTable {
     /// Deprecated: Set the [`SchemaAdapterFactory`] for this [`ListingTable`]
     ///
     /// `SchemaAdapterFactory` has been removed. Use [`ListingTableConfig::with_expr_adapter_factory`]
-    /// and `PhysicalExprAdapterFactory` instead. See `upgrading.md` for more details.
+    /// and `PhysicalExprAdapterFactory` instead. See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     ///
     /// This method is a no-op and returns `self` unchanged.
     #[deprecated(
         since = "52.0.0",
-        note = "SchemaAdapterFactory has been removed. Use ListingTableConfig::with_expr_adapter_factory and PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use ListingTableConfig::with_expr_adapter_factory and PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     pub fn with_schema_adapter_factory(
@@ -369,12 +371,14 @@ impl ListingTable {
     /// Deprecated: Returns the [`SchemaAdapterFactory`] used by this [`ListingTable`].
     ///
     /// `SchemaAdapterFactory` has been removed. Use `PhysicalExprAdapterFactory` instead.
-    /// See `upgrading.md` for more details.
+    /// See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     ///
     /// Always returns `None`.
     #[deprecated(
         since = "52.0.0",
-        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     pub fn schema_adapter_factory(&self) -> Option<Arc<dyn SchemaAdapterFactory>> {
