@@ -35,7 +35,7 @@ use arrow::array::types::{
     BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, UInt64Type, Utf8Type,
 };
 use arrow::array::*;
-use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{
     self, BatchCoalescer, FilterBuilder, FilterPredicate, SortOptions, concat_batches,
     filter_record_batch, interleave,
@@ -680,9 +680,8 @@ fn gather_ranges(
     num_rows: usize,
 ) -> BufferedRows<'_> {
     if let [batch] = batches[..] {
-        // One row per range, as in a 1:1 or n:1 join
-        let single_rows = ranges.len() == num_rows;
-        let indices: Vec<u64> = if single_rows {
+        let indices: Vec<u64> = if ranges.len() == num_rows {
+            // One row per range, as in a 1:1 or n:1 join
             ranges.clone().map(|range| range.start as u64).collect()
         } else {
             let mut indices = Vec::with_capacity(num_rows);
@@ -692,18 +691,11 @@ fn gather_ranges(
             indices
         };
         let validity = nulls.then(|| {
-            let mut ranges = ranges;
-            NullBuffer::new(if single_rows {
-                BooleanBuffer::collect_bool(num_rows, |_| {
-                    ranges.next().is_some_and(|range| range.source.is_some())
-                })
-            } else {
-                let mut validity = BooleanBufferBuilder::new(num_rows);
-                for range in ranges {
-                    validity.append_n(range.len, range.source.is_some());
-                }
-                validity.finish()
-            })
+            let mut validity = BooleanBufferBuilder::new(num_rows);
+            for range in ranges {
+                validity.append_n(range.len, range.source.is_some());
+            }
+            NullBuffer::new(validity.finish())
         });
         return BufferedRows::Batch(batch, UInt64Array::new(indices.into(), validity));
     }
