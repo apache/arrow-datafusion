@@ -1235,7 +1235,7 @@ An alternative syntax is also supported:
 
 Returns the approximate most frequent (top-k) values with their estimated counts as a list of `{value, count}` structs. Values are ranked by estimated count, with lower-error estimates preferred when counts tie.
 
-Because the aggregate uses bounded memory, `count` is an upper-bound estimate. It is exact for values first seen while the summary still had room for them. A value first seen later starts from an estimate of how often it may already have occurred, and distributed merging may add an omission bound from partitions where that value was not tracked. Values whose frequency is far from the top-k boundary are the ones reported reliably; ties and near-ties may be resolved arbitrarily.
+Because the aggregate uses bounded memory, `count` is an upper-bound estimate. It is exact for a value that has been tracked since it was first seen. A value that starts being tracked later, because it was first seen after the summary filled up or because it was evicted and seen again, starts from an estimate of how often it may already have occurred, and distributed merging may add an omission bound from partitions where that value was not tracked. Values whose frequency is far from the top-k boundary are the ones reported reliably; ties and near-ties may be resolved arbitrarily.
 
 NULL values are skipped; an empty or all-NULL input returns an empty list `[]`. For float columns, -0.0 and +0.0 are treated as the same value, while different NaN representations are tracked separately.
 

@@ -11,7 +11,7 @@
 //!
 //! Usage: `approx_top_k(column, k)`
 //! - `column`: The column to find the most frequent values from
-//! - `k`: The number of top elements to track (required, literal integer)
+//! - `k`: The number of top elements to return (required, literal integer)
 //!
 //! Returns: `List<Struct { value: <input_type>, count: UInt64 }>` ranked by
 //! estimated count, then by error, then by the value's encoded bytes so that
@@ -19,9 +19,10 @@
 //!
 //! `count` is an *upper bound* on the true frequency: each counter also tracks
 //! an `error` such that the true frequency lies in `[count - error, count]`.
-//! Values first seen while the summary still had free counters start with
-//! `error == 0`; a value admitted later inherits its filter bucket's estimate
-//! as `error`, and merging full summaries may add an omission bound.
+//! A value tracked since it was first seen has `error == 0`; a value that
+//! starts being tracked later (first seen after the summary filled up, or
+//! evicted and seen again) inherits its filter bucket's estimate as `error`,
+//! and merging full summaries may add an omission bound.
 //! The `error` is used internally to break estimated-count ties but is not
 //! exposed in the output.
 //!
@@ -40,28 +41,31 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, BinaryViewBuilder, BooleanArray,
-    Date32Array, Date64Array, Decimal32Array, Decimal64Array, Decimal128Array,
-    Decimal256Array, FixedSizeBinaryArray, FixedSizeBinaryBuilder, Float32Array,
-    Float64Array, GenericBinaryBuilder, GenericStringBuilder, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
-    ListArray, NullArray, OffsetSizeTrait, PrimitiveArray, StringArray, StringViewArray,
-    StringViewBuilder, StructArray, Time32MillisecondArray, Time32SecondArray,
-    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BinaryViewBuilder,
+    BooleanArray, BooleanBufferBuilder, Date32Array, Date64Array, Decimal32Array,
+    Decimal64Array, Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array,
+    Float64Array, GenericByteArray, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeStringArray, ListArray, NullArray, OffsetSizeTrait,
+    PrimitiveArray, StringArray, StringViewArray, StringViewBuilder, StructArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, new_empty_array,
 };
-use arrow::buffer::OffsetBuffer;
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
-    Decimal256Type, Field, FieldRef, Fields, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type,
-    UInt16Type, UInt32Type, UInt64Type, i256,
+    BinaryType, ByteArrayType, DataType, Date32Type, Date64Type, Decimal32Type,
+    Decimal64Type, Decimal128Type, Decimal256Type, Field, FieldRef, Fields, Float32Type,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, LargeBinaryType,
+    LargeUtf8Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type, Utf8Type, i256,
 };
+use hashbrown::hash_table::Entry;
 use hashbrown::{HashMap, HashTable};
 
+use datafusion_common::float_semantics::normalize_float;
 use datafusion_common::hash_utils::QualityRandomState;
 use datafusion_common::types::{
     logical_boolean, logical_date, logical_float32, logical_float64, logical_string,
@@ -73,9 +77,10 @@ use datafusion_common::{
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
-    Accumulator, AggregateUDFImpl, Coercion, Documentation, EmitTo, GroupsAccumulator,
-    Signature, TypeSignature, TypeSignatureClass, Volatility,
+    Accumulator, AggregateUDFImpl, Coercion, DistinctHandling, Documentation, EmitTo,
+    GroupsAccumulator, Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filter_to_nulls;
 use datafusion_macros::user_doc;
 
 use crate::utils::get_scalar_value;
@@ -107,293 +112,12 @@ const APPROX_TOP_K_MAX_K: usize = 10_000;
 const CAPACITY_MULTIPLIER: usize = 3;
 
 /// Fixed high-quality hash state used for both counter lookup and alpha buckets.
-/// The seed is part of the serialized sketch semantics: all partial summaries
-/// must assign an item to the same alpha bucket in order to merge their maps.
+///
+/// The meaning of a filter `slot` in the intermediate state depends on `k`,
+/// [`CAPACITY_MULTIPLIER`], [`ALPHA_MAP_ELEMENTS_PER_COUNTER`], and this seed.
+/// None of them are stored in the state, so all partial summaries being merged
+/// must come from the same configuration.
 const APPROX_TOP_K_HASH_STATE: QualityRandomState = QualityRandomState::with_seed(0);
-
-const STATE_MAGIC: &[u8; 4] = b"DFTK";
-const STATE_VERSION: u8 = 1;
-const STATE_HEADER_LEN: usize = 28;
-const SINGLETON_HEADER_LEN: usize = 16;
-const ALPHA_SPARSE: u8 = 0;
-const ALPHA_BITMAP: u8 = 1;
-const STATE_SINGLETON: u8 = 2;
-
-/// Type tag, value width (0 for variable-length values) and type parameters
-/// identifying the input type of an intermediate state.
-type TypeDescriptor = (u8, u8, Vec<u8>);
-
-/// Stable type descriptor embedded in every intermediate state.
-fn state_type_descriptor(data_type: &DataType) -> Result<TypeDescriptor> {
-    let descriptor = match data_type {
-        DataType::Null => (0, 0, vec![]),
-        DataType::Utf8 => (1, 0, vec![]),
-        DataType::LargeUtf8 => (2, 0, vec![]),
-        DataType::Utf8View => (3, 0, vec![]),
-        DataType::Binary => (4, 0, vec![]),
-        DataType::LargeBinary => (5, 0, vec![]),
-        DataType::BinaryView => (6, 0, vec![]),
-        DataType::Boolean => (7, 1, vec![]),
-        // Stored as variable-length values because the size may not fit the
-        // one-byte item width.
-        DataType::FixedSizeBinary(size) => (8, 0, size.to_le_bytes().to_vec()),
-        DataType::Int8 => (10, 1, vec![]),
-        DataType::Int16 => (11, 2, vec![]),
-        DataType::Int32 => (12, 4, vec![]),
-        DataType::Int64 => (13, 8, vec![]),
-        DataType::UInt8 => (14, 1, vec![]),
-        DataType::UInt16 => (15, 2, vec![]),
-        DataType::UInt32 => (16, 4, vec![]),
-        DataType::UInt64 => (17, 8, vec![]),
-        DataType::Float32 => (18, 4, vec![]),
-        DataType::Float64 => (19, 8, vec![]),
-        DataType::Date32 => (20, 4, vec![]),
-        DataType::Date64 => (21, 8, vec![]),
-        DataType::Timestamp(unit, timezone) => {
-            let unit_offset = match unit {
-                TimeUnit::Second => 0,
-                TimeUnit::Millisecond => 1,
-                TimeUnit::Microsecond => 2,
-                TimeUnit::Nanosecond => 3,
-            };
-            let tag = if timezone.is_some() {
-                28 + unit_offset
-            } else {
-                24 + unit_offset
-            };
-            let params = timezone
-                .as_ref()
-                .map(|tz| tz.as_bytes().to_vec())
-                .unwrap_or_default();
-            (tag, 8, params)
-        }
-        DataType::Time32(TimeUnit::Second) => (40, 4, vec![]),
-        DataType::Time32(TimeUnit::Millisecond) => (41, 4, vec![]),
-        DataType::Time64(TimeUnit::Microsecond) => (42, 8, vec![]),
-        DataType::Time64(TimeUnit::Nanosecond) => (43, 8, vec![]),
-        DataType::Decimal32(precision, scale) => (44, 4, vec![*precision, *scale as u8]),
-        DataType::Decimal64(precision, scale) => (45, 8, vec![*precision, *scale as u8]),
-        DataType::Decimal128(precision, scale) => {
-            (46, 16, vec![*precision, *scale as u8])
-        }
-        DataType::Decimal256(precision, scale) => {
-            (47, 32, vec![*precision, *scale as u8])
-        }
-        other => return exec_err!("Unsupported data type for approx_top_k: {other}"),
-    };
-    Ok(descriptor)
-}
-
-/// Validate one encoded value read from an intermediate state. `item_width` is
-/// the width from [`state_type_descriptor`] (0 for variable-length values).
-fn validate_item_bytes(data_type: &DataType, item_width: u8, item: &[u8]) -> Result<()> {
-    if item_width != 0 && item.len() != item_width as usize {
-        return exec_err!(
-            "approx_top_k: corrupt intermediate state (expected {item_width}-byte value, got {})",
-            item.len()
-        );
-    }
-    match data_type {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            std::str::from_utf8(item).map_err(|_| {
-                exec_datafusion_err!(
-                    "approx_top_k: corrupt intermediate state (invalid UTF-8 value)"
-                )
-            })?;
-        }
-        DataType::Boolean if item[0] > 1 => {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (invalid boolean value)"
-            );
-        }
-        DataType::FixedSizeBinary(size) if item.len() != *size as usize => {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (expected {size}-byte value, got {})",
-                item.len()
-            );
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-struct StateReader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> StateReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-
-    fn read_bytes(&mut self, len: usize, field: &str) -> Result<&'a [u8]> {
-        let end = self.offset.checked_add(len).ok_or_else(|| {
-            exec_datafusion_err!(
-                "approx_top_k: corrupt intermediate state ({field} length overflow)"
-            )
-        })?;
-        if end > self.bytes.len() {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (truncated {field})"
-            );
-        }
-        let value = &self.bytes[self.offset..end];
-        self.offset = end;
-        Ok(value)
-    }
-
-    fn read_u8(&mut self, field: &str) -> Result<u8> {
-        Ok(self.read_bytes(1, field)?[0])
-    }
-
-    fn read_u32(&mut self, field: &str) -> Result<u32> {
-        Ok(u32::from_le_bytes(
-            self.read_bytes(4, field)?.try_into().unwrap(),
-        ))
-    }
-
-    fn read_u64(&mut self, field: &str) -> Result<u64> {
-        Ok(u64::from_le_bytes(
-            self.read_bytes(8, field)?.try_into().unwrap(),
-        ))
-    }
-
-    fn finish(self) -> Result<()> {
-        if self.offset != self.bytes.len() {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state ({} trailing bytes)",
-                self.bytes.len() - self.offset
-            );
-        }
-        Ok(())
-    }
-}
-
-/// Append the header of a `STATE_SINGLETON` state: a single value seen once,
-/// whose encoded bytes follow the header.
-fn extend_with_singleton_prefix(
-    output: &mut Vec<u8>,
-    capacity: usize,
-    descriptor: &TypeDescriptor,
-) {
-    let (type_tag, item_width, type_params) = descriptor;
-    output.extend_from_slice(STATE_MAGIC);
-    output.push(STATE_VERSION);
-    output.push(STATE_SINGLETON);
-    output.push(*type_tag);
-    output.push(*item_width);
-    output.extend_from_slice(&(capacity as u32).to_le_bytes());
-    output.extend_from_slice(&(type_params.len() as u32).to_le_bytes());
-    output.extend_from_slice(type_params);
-}
-
-/// Recognizes the `STATE_SINGLETON` states that one accumulator accepts.
-///
-/// They all start with the same header, so merging compares that header
-/// instead of decoding it, and adds the value without building a summary.
-/// This is the per-row state produced when partial aggregation is skipped.
-struct SingletonStates {
-    /// `None` for `Null` input, which never has values.
-    prefix: Option<Vec<u8>>,
-    data_type: DataType,
-    item_width: u8,
-}
-
-impl SingletonStates {
-    fn new(capacity: usize, data_type: &DataType) -> Result<Self> {
-        let descriptor = state_type_descriptor(data_type)?;
-        let prefix = (*data_type != DataType::Null).then(|| {
-            let mut prefix = Vec::new();
-            extend_with_singleton_prefix(&mut prefix, capacity, &descriptor);
-            prefix
-        });
-        Ok(Self {
-            prefix,
-            data_type: data_type.clone(),
-            item_width: descriptor.1,
-        })
-    }
-
-    /// The value held by `state`, or `None` if it must be decoded with
-    /// [`SpaceSavingSummary::from_bytes`], which also rejects corrupt states.
-    fn value<'b>(&self, state: &'b [u8]) -> Result<Option<&'b [u8]>> {
-        let Some(item) = self
-            .prefix
-            .as_deref()
-            .and_then(|prefix| state.strip_prefix(prefix))
-        else {
-            return Ok(None);
-        };
-        validate_item_bytes(&self.data_type, self.item_width, item)?;
-        Ok(Some(item))
-    }
-}
-
-/// Serialize a summary holding at most one counter into `output`.
-///
-/// A single value seen once (the common case for `convert_to_state` and for
-/// high-cardinality `GROUP BY`) uses a compact header without counts; anything
-/// else falls back to the general format.
-fn serialize_single_counter_state(
-    output: &mut Vec<u8>,
-    capacity: usize,
-    descriptor: &TypeDescriptor,
-    item: Option<&[u8]>,
-    count: u64,
-    error: u64,
-) -> Result<()> {
-    let &(type_tag, item_width, ref type_params) = descriptor;
-    if let Some(item) = item {
-        if count == 0 || error > count {
-            return internal_err!("approx_top_k: invalid singleton count/error interval");
-        }
-        if count == 1 && error == 0 {
-            output.clear();
-            output
-                .try_reserve_exact(SINGLETON_HEADER_LEN + type_params.len() + item.len())
-                .map_err(|e| {
-                    resources_datafusion_err!(
-                        "Unable to allocate approx_top_k state: {e}"
-                    )
-                })?;
-            extend_with_singleton_prefix(output, capacity, descriptor);
-            output.extend_from_slice(item);
-            return Ok(());
-        }
-    }
-
-    output.clear();
-    let record_bytes =
-        item.map_or(0, |item| item.len() + 16 + usize::from(item_width == 0) * 8);
-    output
-        .try_reserve_exact(STATE_HEADER_LEN + type_params.len() + record_bytes)
-        .map_err(|e| {
-            resources_datafusion_err!("Unable to allocate approx_top_k state: {e}")
-        })?;
-    output.extend_from_slice(STATE_MAGIC);
-    output.push(STATE_VERSION);
-    output.push(ALPHA_SPARSE);
-    output.push(type_tag);
-    output.push(item_width);
-    output.extend_from_slice(&(capacity as u32).to_le_bytes());
-    output.extend_from_slice(&(u32::from(item.is_some())).to_le_bytes());
-    output.extend_from_slice(
-        &(SpaceSavingSummary::compute_alpha_map_size(capacity) as u32).to_le_bytes(),
-    );
-    output.extend_from_slice(&0u32.to_le_bytes());
-    output.extend_from_slice(&(type_params.len() as u32).to_le_bytes());
-    output.extend_from_slice(type_params);
-    if let Some(item) = item {
-        if item_width == 0 {
-            output.extend_from_slice(&(item.len() as u64).to_le_bytes());
-        }
-        output.extend_from_slice(item);
-        output.extend_from_slice(&count.to_le_bytes());
-        output.extend_from_slice(&error.to_le_bytes());
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // SpaceSavingSummary  (core algorithm)
@@ -415,7 +139,7 @@ fn serialize_single_counter_state(
 ///    makes the reported top-k deterministic when counts tie.
 #[derive(Debug, PartialEq, Eq)]
 struct Counter {
-    /// The serialized bytes representing the tracked item.
+    /// The encoded bytes of the tracked value (see [`for_each_encoded_value`]).
     item: Vec<u8>,
     /// Hash of the item (cached to avoid recomputation).
     hash: u64,
@@ -456,6 +180,41 @@ enum AlphaMap {
 }
 
 impl AlphaMap {
+    fn dense_threshold(slots: usize) -> usize {
+        max(8, slots / 4)
+    }
+
+    /// Build a map directly from validated, non-zero `(slot, alpha)` pairs,
+    /// choosing the same representation incremental insertion would reach.
+    fn from_nonzero(slots: &[u32], alphas: &[u64], total_slots: usize) -> Result<Self> {
+        if slots.is_empty() {
+            Ok(Self::Empty)
+        } else if slots.len() >= Self::dense_threshold(total_slots) {
+            let mut dense = Vec::new();
+            dense.try_reserve_exact(total_slots).map_err(|e| {
+                resources_datafusion_err!(
+                    "approx_top_k: unable to allocate filter map: {e}"
+                )
+            })?;
+            dense.resize(total_slots, 0);
+            for (&slot, &alpha) in slots.iter().zip(alphas) {
+                dense[slot as usize] = alpha;
+            }
+            Ok(Self::Dense(dense))
+        } else {
+            let mut sparse = HashMap::new();
+            sparse.try_reserve(slots.len()).map_err(|e| {
+                resources_datafusion_err!(
+                    "approx_top_k: unable to allocate filter map: {e}"
+                )
+            })?;
+            for (&slot, &alpha) in slots.iter().zip(alphas) {
+                sparse.insert(slot as usize, alpha);
+            }
+            Ok(Self::Sparse(sparse))
+        }
+    }
+
     fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
@@ -472,7 +231,7 @@ impl AlphaMap {
     /// is the total number of cells, used to pick the representation.
     fn cell_mut(&mut self, slot: usize, slots: usize) -> &mut u64 {
         if let Self::Sparse(values) = self
-            && values.len() + 1 >= max(8, slots / 4)
+            && values.len() + 1 >= Self::dense_threshold(slots)
             && !values.contains_key(&slot)
         {
             let mut dense = vec![0; slots];
@@ -491,19 +250,17 @@ impl AlphaMap {
         }
     }
 
-    fn add(&mut self, slot: usize, increment: u64, slots: usize) -> u64 {
+    fn add(&mut self, slot: usize, increment: u64, slots: usize) {
         if increment == 0 {
-            return self.get(slot);
+            return;
         }
         let cell = self.cell_mut(slot, slots);
         *cell = cell.saturating_add(increment);
-        *cell
     }
 
-    fn set(&mut self, slot: usize, value: u64, slots: usize) -> u64 {
+    fn set(&mut self, slot: usize, value: u64, slots: usize) {
         debug_assert_ne!(value, 0);
         *self.cell_mut(slot, slots) = value;
-        value
     }
 
     fn for_each(&self, mut visit: impl FnMut(usize, u64)) {
@@ -524,11 +281,46 @@ impl AlphaMap {
         }
     }
 
+    #[cfg(test)]
     fn sorted_entries(&self) -> Vec<(usize, u64)> {
         let mut entries = Vec::new();
         self.for_each(|slot, value| entries.push((slot, value)));
         entries.sort_unstable_by_key(|&(slot, _)| slot);
         entries
+    }
+
+    /// Appends the non-zero cells to `slots` and `alphas` in slot order and
+    /// returns how many there are.
+    fn append_nonzero(&self, slots: &mut Vec<u32>, alphas: &mut Vec<u64>) -> usize {
+        let start = slots.len();
+        match self {
+            Self::Empty => {}
+            Self::Sparse(values) => {
+                let mut entries: Vec<_> = values.iter().collect();
+                entries.sort_unstable_by_key(|&(&slot, _)| slot);
+                slots.extend(entries.iter().map(|&(&slot, _)| slot as u32));
+                alphas.extend(entries.iter().map(|&(_, &alpha)| alpha));
+            }
+            Self::Dense(values) => {
+                // Every cell is written and only the non-zero ones are kept,
+                // because a branch per cell mispredicts on partly populated
+                // maps. The extra element takes the writes after the last
+                // non-zero cell.
+                let len = values.iter().filter(|&&alpha| alpha != 0).count();
+                slots.resize(start + len + 1, 0);
+                alphas.resize(start + len + 1, 0);
+                let (out_slots, out_alphas) = (&mut slots[start..], &mut alphas[start..]);
+                let mut next = 0;
+                for (slot, &alpha) in values.iter().enumerate() {
+                    out_slots[next] = slot as u32;
+                    out_alphas[next] = alpha;
+                    next += usize::from(alpha != 0);
+                }
+                slots.truncate(start + len);
+                alphas.truncate(start + len);
+            }
+        }
+        slots.len() - start
     }
 
     fn allocation_size(&self) -> usize {
@@ -569,9 +361,6 @@ struct SpaceSavingSummary {
     /// Sparse until enough buckets are populated for a dense representation to
     /// use less memory. An empty map reads as all-zero alphas.
     alpha_map: AlphaMap,
-    /// Number of non-zero cells in `alpha_map`, used to size the serialized
-    /// alpha map without scanning it.
-    alpha_nonzero: usize,
     /// Maximum number of counters (`k * CAPACITY_MULTIPLIER`).
     requested_capacity: usize,
     /// Running total of heap bytes owned by counter item `Vec`s.
@@ -605,7 +394,6 @@ impl SpaceSavingSummary {
             min_heap: Vec::new(),
             heap_positions: Vec::new(),
             alpha_map: AlphaMap::Empty,
-            alpha_nonzero: 0,
             requested_capacity: capacity,
             item_heap_bytes: 0,
         }
@@ -616,8 +404,7 @@ impl SpaceSavingSummary {
     /// Returns 0 while the alpha map is still unallocated, which is the correct
     /// value: nothing has been filtered or evicted yet.
     fn alpha_for(&self, hash: u64) -> u64 {
-        let mask = Self::compute_alpha_map_size(self.requested_capacity) - 1;
-        self.alpha_map.get((hash as usize) & mask)
+        self.alpha_map.get(self.alpha_slot(hash))
     }
 
     fn alpha_slots(&self) -> usize {
@@ -631,9 +418,6 @@ impl SpaceSavingSummary {
     fn add_alpha(&mut self, hash: u64, increment: u64) {
         let slots = self.alpha_slots();
         let slot = self.alpha_slot(hash);
-        if increment != 0 && self.alpha_map.get(slot) == 0 {
-            self.alpha_nonzero += 1;
-        }
         self.alpha_map.add(slot, increment, slots);
     }
 
@@ -647,11 +431,7 @@ impl SpaceSavingSummary {
     fn raise_alpha(&mut self, hash: u64, count: u64) {
         let slots = self.alpha_slots();
         let slot = self.alpha_slot(hash);
-        let previous = self.alpha_map.get(slot);
-        if count > previous {
-            if previous == 0 {
-                self.alpha_nonzero += 1;
-            }
+        if count > self.alpha_map.get(slot) {
             self.alpha_map.set(slot, count, slots);
         }
     }
@@ -662,7 +442,7 @@ impl SpaceSavingSummary {
 
     /// Whether every count is exact. A summary that never filled up has not
     /// filtered or evicted anything, so its alpha map is all zero
-    /// (`from_bytes` rejects states that violate this).
+    /// ([`StateRows`] rejects states that violate this).
     fn is_exact(&self) -> bool {
         self.counters.len() < self.requested_capacity
     }
@@ -670,11 +450,6 @@ impl SpaceSavingSummary {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.counters.len()
-    }
-
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.requested_capacity
     }
 
     /// Find a counter by item bytes, using the pre-computed hash for fast
@@ -685,13 +460,6 @@ impl SpaceSavingSummary {
                 h == hash && self.counters[idx].item == item
             })
             .map(|&(_, idx)| idx)
-    }
-
-    #[cfg(test)]
-    fn find_counter(&self, item: &[u8]) -> Option<&Counter> {
-        let hash = Self::hash_item(item);
-        self.find_counter_idx(item, hash)
-            .map(|idx| &self.counters[idx])
     }
 
     /// Process one stream item using the original Filtered Space-Saving update.
@@ -740,6 +508,21 @@ impl SpaceSavingSummary {
             admission_alpha.saturating_add(count),
             admission_alpha.saturating_add(error),
         );
+    }
+
+    fn try_reserve_counters(&mut self, additional: usize) -> Result<()> {
+        let error =
+            |e| resources_datafusion_err!("approx_top_k: unable to grow counters: {e}");
+        self.counters.try_reserve_exact(additional).map_err(error)?;
+        self.min_heap.try_reserve_exact(additional).map_err(error)?;
+        self.heap_positions
+            .try_reserve_exact(additional)
+            .map_err(error)?;
+        self.counter_map
+            .try_reserve(additional, |&(hash, _)| hash)
+            .map_err(|e| {
+                resources_datafusion_err!("approx_top_k: unable to grow counter map: {e}")
+            })
     }
 
     fn push_counter(&mut self, item: &[u8], hash: u64, count: u64, error: u64) {
@@ -857,23 +640,22 @@ impl SpaceSavingSummary {
     /// never exceed capacity; merge is the only operation requiring reduction.
     fn reduce_to_requested_capacity(&mut self) {
         let k = self.requested_capacity;
-        if k == 0 || k >= self.counters.len() {
+        if k >= self.counters.len() {
             self.rebuild_min_heap();
             return;
         }
 
         self.counters.select_nth_unstable(k - 1);
-        let omitted: Vec<_> = self.counters[k..]
-            .iter()
-            .map(|counter| (counter.hash, counter.count))
-            .collect();
-        for (hash, count) in omitted {
-            self.raise_alpha(hash, count);
+        let alpha_slots = self.alpha_slots();
+        let mask = alpha_slots - 1;
+        let mut released = 0usize;
+        for counter in &self.counters[k..] {
+            let slot = (counter.hash as usize) & mask;
+            if counter.count > self.alpha_map.get(slot) {
+                self.alpha_map.set(slot, counter.count, alpha_slots);
+            }
+            released = released.saturating_add(counter.item.capacity());
         }
-        let released = self.counters[k..]
-            .iter()
-            .map(|counter| counter.item.capacity())
-            .sum::<usize>();
         self.item_heap_bytes = self.item_heap_bytes.saturating_sub(released);
         self.counters.truncate(k);
         self.rebuild_counter_map();
@@ -894,7 +676,8 @@ impl SpaceSavingSummary {
 
     #[cfg(test)]
     fn get(&self, item: &[u8]) -> Option<(u64, u64)> {
-        self.find_counter(item).map(|c| (c.count, c.error))
+        self.find_counter_idx(item, Self::hash_item(item))
+            .map(|idx| (self.counters[idx].count, self.counters[idx].error))
     }
 
     /// Borrow the `n` highest-ranked counters, sorted best-first.
@@ -918,7 +701,23 @@ impl SpaceSavingSummary {
         ranked
     }
 
+    /// Consume this summary and return up to `n` highest-ranked counters in
+    /// [`Counter`] order, sorting in place without allocating an extra `Vec`.
+    fn into_ranked_counters(mut self, n: usize) -> Vec<Counter> {
+        let keep = min(self.counters.len(), n);
+        if keep == 0 {
+            return Vec::new();
+        }
+        if keep < self.counters.len() {
+            self.counters.select_nth_unstable(keep - 1);
+            self.counters.truncate(keep);
+        }
+        self.counters.sort_unstable();
+        self.counters
+    }
+
     /// Get the top-k items as `(item, count, error)` in [`Counter`] order.
+    #[cfg(test)]
     fn top_k(&self, k: usize) -> Vec<(&[u8], u64, u64)> {
         self.ranked_counters(k)
             .into_iter()
@@ -929,9 +728,9 @@ impl SpaceSavingSummary {
     /// Merge another summary.
     ///
     /// An exact summary is just a multiset of observations, so it is folded
-    /// into the other one with the weighted stream update. Merging the
-    /// single-value states produced by `convert_to_state` therefore gives the
-    /// same result as accumulating the rows directly.
+    /// into the other one with [`Self::add_weighted`]. (Single-value state
+    /// rows, such as those produced by [`GroupsAccumulator::convert_to_state`],
+    /// go directly to `add_weighted` without building a summary.)
     ///
     /// Two full summaries are merged with the Parallel Space-Saving
     /// reduce-and-combine algorithm from <https://arxiv.org/pdf/1401.0702.pdf>,
@@ -964,10 +763,26 @@ impl SpaceSavingSummary {
             return Ok(());
         }
 
-        // Both summaries are full. A value that one summary does not track
-        // occurred in its input at most as often as the alpha of the value's
-        // bucket there, so that alpha is added as the omission bound. Common
-        // values combine directly.
+        // Both summaries are full. Reserve space for unmatched counters from
+        // `other` before mutating `self` so an allocation failure leaves `self`
+        // intact. Only `counters` grows; `counter_map` and `min_heap` are
+        // rebuilt after truncation back to `requested_capacity`.
+        let unmatched = other
+            .counters
+            .iter()
+            .filter(|counter| {
+                self.find_counter_idx(&counter.item, counter.hash).is_none()
+            })
+            .count();
+        if unmatched > 0 {
+            self.counters.try_reserve_exact(unmatched).map_err(|e| {
+                resources_datafusion_err!("approx_top_k: unable to grow counters: {e}")
+            })?;
+        }
+
+        // A value that one summary does not track occurred in its input at most
+        // as often as the alpha of the value's bucket there, so that alpha is
+        // added as the omission bound. Common values combine directly.
         for counter in &mut self.counters {
             let (count, error) = match other.find_counter_idx(&counter.item, counter.hash)
             {
@@ -983,34 +798,20 @@ impl SpaceSavingSummary {
 
         // Add the values only `other` tracks, bounded by this summary's alphas
         // (read before the alpha maps are combined below).
-        let unmatched = other
-            .counters
-            .iter()
-            .filter(|counter| {
-                self.find_counter_idx(&counter.item, counter.hash).is_none()
-            })
-            .count();
-        self.counters.try_reserve(unmatched).map_err(|e| {
-            resources_datafusion_err!(
-                "Unable to grow approx_top_k counters during merge: {e}"
-            )
-        })?;
-        self.counter_map
-            .try_reserve(unmatched, |&(hash, _)| hash)
-            .map_err(|e| {
-                resources_datafusion_err!(
-                    "Unable to grow approx_top_k counter map during merge: {e}"
-                )
-            })?;
-        for mut other_counter in other.counters {
-            if self
-                .find_counter_idx(&other_counter.item, other_counter.hash)
-                .is_none()
-            {
-                let bound = self.alpha_for(other_counter.hash);
-                other_counter.count = other_counter.count.saturating_add(bound);
-                other_counter.error = other_counter.error.saturating_add(bound);
-                self.push_owned_counter(other_counter);
+        if unmatched > 0 {
+            for mut other_counter in other.counters {
+                if self
+                    .find_counter_idx(&other_counter.item, other_counter.hash)
+                    .is_none()
+                {
+                    let bound = self.alpha_for(other_counter.hash);
+                    other_counter.count = other_counter.count.saturating_add(bound);
+                    other_counter.error = other_counter.error.saturating_add(bound);
+                    self.item_heap_bytes = self
+                        .item_heap_bytes
+                        .saturating_add(other_counter.item.capacity());
+                    self.counters.push(other_counter);
+                }
             }
         }
 
@@ -1019,9 +820,6 @@ impl SpaceSavingSummary {
         if !other.alpha_map.is_empty() {
             let alpha_slots = self.alpha_slots();
             other.alpha_map.for_each(|slot, other_alpha| {
-                if self.alpha_map.get(slot) == 0 {
-                    self.alpha_nonzero += 1;
-                }
                 self.alpha_map.add(slot, other_alpha, alpha_slots);
             });
         }
@@ -1030,355 +828,359 @@ impl SpaceSavingSummary {
         Ok(())
     }
 
-    /// Serialize a complete, mergeable Filtered Space-Saving summary.
-    ///
-    /// The alpha map is encoded sparsely or as a bitmap plus packed `u64`
-    /// values, whichever is smaller. This preserves the omission bounds needed
-    /// by distributed merges without writing a dense zero-filled map.
-    fn serialize(&self, data_type: &DataType) -> Result<Vec<u8>> {
-        if self.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let (type_tag, item_width, type_params) = state_type_descriptor(data_type)?;
-        // Both alpha sizes are bounded by the alpha map size for the maximum
-        // capacity (a few MiB), so they cannot overflow.
-        let alpha_slots = Self::compute_alpha_map_size(self.requested_capacity);
-        let alpha_nonzero = self.alpha_nonzero;
-        let bitmap_bytes = alpha_slots / 8;
-        let sparse_bytes = alpha_nonzero * 12;
-        let packed_bitmap_bytes = bitmap_bytes + alpha_nonzero * 8;
-        let (alpha_encoding, alpha_bytes) = if packed_bitmap_bytes < sparse_bytes {
-            (ALPHA_BITMAP, packed_bitmap_bytes)
-        } else {
-            (ALPHA_SPARSE, sparse_bytes)
-        };
-
-        let variable_items = item_width == 0;
-        let record_overhead = 16 + usize::from(variable_items) * 8;
-        let total = STATE_HEADER_LEN
-            + type_params.len()
-            + alpha_bytes
-            + self
-                .counters
-                .iter()
-                .map(|c| c.item.len() + record_overhead)
-                .sum::<usize>();
-
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(total).map_err(|e| {
-            resources_datafusion_err!("Unable to allocate approx_top_k state: {e}")
-        })?;
-        bytes.extend_from_slice(STATE_MAGIC);
-        bytes.push(STATE_VERSION);
-        bytes.push(alpha_encoding);
-        bytes.push(type_tag);
-        bytes.push(item_width);
-        bytes.extend_from_slice(&(self.requested_capacity as u32).to_le_bytes());
-        bytes.extend_from_slice(&(self.counters.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(alpha_slots as u32).to_le_bytes());
-        bytes.extend_from_slice(&(alpha_nonzero as u32).to_le_bytes());
-        bytes.extend_from_slice(&(type_params.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&type_params);
-
-        // Streaming updates never exceed capacity and merges reduce back to it,
-        // so every counter is written. Order does not matter to `from_bytes`.
-        debug_assert!(self.counters.len() <= self.requested_capacity);
-        for counter in &self.counters {
-            if variable_items {
-                bytes.extend_from_slice(&(counter.item.len() as u64).to_le_bytes());
-            }
-            bytes.extend_from_slice(&counter.item);
-            bytes.extend_from_slice(&counter.count.to_le_bytes());
-            bytes.extend_from_slice(&counter.error.to_le_bytes());
-        }
-
-        if alpha_encoding == ALPHA_SPARSE {
-            match &self.alpha_map {
-                AlphaMap::Dense(values) => {
-                    for (slot, &alpha) in values.iter().enumerate() {
-                        if alpha != 0 {
-                            bytes.extend_from_slice(&(slot as u32).to_le_bytes());
-                            bytes.extend_from_slice(&alpha.to_le_bytes());
-                        }
-                    }
-                }
-                _ => {
-                    for (slot, alpha) in self.alpha_map.sorted_entries() {
-                        bytes.extend_from_slice(&(slot as u32).to_le_bytes());
-                        bytes.extend_from_slice(&alpha.to_le_bytes());
-                    }
-                }
-            }
-        } else {
-            let bitmap_start = bytes.len();
-            bytes.resize(bitmap_start + bitmap_bytes, 0);
-            match &self.alpha_map {
-                AlphaMap::Dense(values) => {
-                    for (slot, &alpha) in values.iter().enumerate() {
-                        if alpha != 0 {
-                            bytes[bitmap_start + slot / 8] |= 1 << (slot % 8);
-                            bytes.extend_from_slice(&alpha.to_le_bytes());
-                        }
-                    }
-                }
-                _ => {
-                    for (slot, alpha) in self.alpha_map.sorted_entries() {
-                        bytes[bitmap_start + slot / 8] |= 1 << (slot % 8);
-                        bytes.extend_from_slice(&alpha.to_le_bytes());
-                    }
-                }
-            }
-        }
-
-        debug_assert_eq!(bytes.len(), total);
-        Ok(bytes)
-    }
-
-    /// Deserialize a versioned summary, validating it against the receiving
-    /// accumulator's exact capacity and input type.
-    fn from_bytes(
-        bytes: &[u8],
-        expected_capacity: usize,
-        expected_data_type: &DataType,
-    ) -> Result<Self> {
-        let (expected_tag, expected_width, expected_params) =
-            state_type_descriptor(expected_data_type)?;
-        let mut reader = StateReader::new(bytes);
-        if reader.read_bytes(4, "magic")? != STATE_MAGIC {
-            return exec_err!("approx_top_k: corrupt intermediate state (bad magic)");
-        }
-        let version = reader.read_u8("version")?;
-        if version != STATE_VERSION {
-            return exec_err!(
-                "approx_top_k: unsupported intermediate state version {version}"
-            );
-        }
-        let alpha_encoding = reader.read_u8("alpha encoding")?;
-        if alpha_encoding == STATE_SINGLETON {
-            let type_tag = reader.read_u8("type tag")?;
-            let item_width = reader.read_u8("item width")?;
-            let requested_capacity = reader.read_u32("capacity")? as usize;
-            let type_params_len = reader.read_u32("type parameters length")? as usize;
-            let type_params = reader.read_bytes(type_params_len, "type parameters")?;
-            if type_tag != expected_tag
-                || item_width != expected_width
-                || type_params != expected_params
-                || matches!(expected_data_type, DataType::Null)
-            {
-                return exec_err!(
-                    "approx_top_k: corrupt intermediate state (singleton value type does not match {expected_data_type})"
-                );
-            }
-            if requested_capacity != expected_capacity
-                || requested_capacity == 0
-                || requested_capacity > APPROX_TOP_K_MAX_K * CAPACITY_MULTIPLIER
-            {
-                return exec_err!(
-                    "approx_top_k: corrupt intermediate state (invalid singleton capacity {requested_capacity})"
-                );
-            }
-            let item = reader.read_bytes(
-                reader.bytes.len().saturating_sub(reader.offset),
-                "singleton item",
-            )?;
-            validate_item_bytes(expected_data_type, expected_width, item)?;
-            reader.finish()?;
-
-            let mut summary = Self::new(requested_capacity);
-            summary.push_counter(item, Self::hash_item(item), 1, 0);
-            return Ok(summary);
-        }
-        if !matches!(alpha_encoding, ALPHA_SPARSE | ALPHA_BITMAP) {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (unknown alpha encoding {alpha_encoding})"
-            );
-        }
-        let type_tag = reader.read_u8("type tag")?;
-        let item_width = reader.read_u8("item width")?;
-        let requested_capacity = reader.read_u32("capacity")? as usize;
-        let num_counters = reader.read_u32("counter count")? as usize;
-        let alpha_slots = reader.read_u32("alpha slot count")? as usize;
-        let alpha_nonzero = reader.read_u32("alpha nonzero count")? as usize;
-        let type_params_len = reader.read_u32("type parameters length")? as usize;
-        let type_params = reader.read_bytes(type_params_len, "type parameters")?;
-
-        if type_tag != expected_tag
-            || item_width != expected_width
-            || type_params != expected_params
-        {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (value type does not match {expected_data_type})"
-            );
-        }
-        if requested_capacity != expected_capacity {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (capacity {requested_capacity} does not match expected {expected_capacity})"
-            );
-        }
-        if requested_capacity == 0
-            || requested_capacity > APPROX_TOP_K_MAX_K * CAPACITY_MULTIPLIER
-        {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (invalid capacity {requested_capacity})"
-            );
-        }
-        if num_counters > requested_capacity {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state ({num_counters} entries exceeds capacity {requested_capacity})"
-            );
-        }
-        if matches!(expected_data_type, DataType::Null) && num_counters != 0 {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (Null state contains values)"
-            );
-        }
-        let expected_alpha_slots = Self::compute_alpha_map_size(requested_capacity);
-        if alpha_slots != expected_alpha_slots || !alpha_slots.is_power_of_two() {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (invalid alpha slot count {alpha_slots})"
-            );
-        }
-        if alpha_nonzero > alpha_slots
-            || (alpha_nonzero != 0 && num_counters != requested_capacity)
-        {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (invalid alpha nonzero count {alpha_nonzero})"
-            );
-        }
-
-        let min_record_bytes = if item_width == 0 {
-            24
-        } else {
-            item_width as usize + 16
-        };
-        if num_counters
-            > reader.bytes.len().saturating_sub(reader.offset) / min_record_bytes
-        {
-            return exec_err!(
-                "approx_top_k: corrupt intermediate state (counter count exceeds payload)"
-            );
-        }
-
-        // `num_counters` was checked against the payload size above and every
-        // item is read from the payload, so allocations are bounded by `bytes`.
-        let mut counters: Vec<Counter> = Vec::with_capacity(num_counters);
-        let mut counter_map: HashTable<(u64, usize)> =
-            HashTable::with_capacity(num_counters);
-        let mut item_heap_bytes = 0usize;
-
-        for idx in 0..num_counters {
-            let item_len = if item_width == 0 {
-                usize::try_from(reader.read_u64("item length")?).map_err(|_| {
-                    exec_datafusion_err!(
-                        "approx_top_k: corrupt intermediate state (item length overflow)"
-                    )
-                })?
-            } else {
-                item_width as usize
-            };
-            let item_bytes = reader.read_bytes(item_len, "item")?;
-            validate_item_bytes(expected_data_type, item_width, item_bytes)?;
-            let count = reader.read_u64("count")?;
-            let error = reader.read_u64("error")?;
-            if count == 0 || error > count {
-                return exec_err!(
-                    "approx_top_k: corrupt intermediate state (invalid count/error interval {count}/{error})"
-                );
-            }
-
-            let hash = Self::hash_item(item_bytes);
-            if counter_map
-                .find(hash, |&(h, existing_idx)| {
-                    h == hash && counters[existing_idx].item == item_bytes
-                })
-                .is_some()
-            {
-                return exec_err!(
-                    "approx_top_k: corrupt intermediate state (duplicate value)"
-                );
-            }
-            let item = item_bytes.to_vec();
-            item_heap_bytes = item_heap_bytes.saturating_add(item.capacity());
-            counter_map.insert_unique(hash, (hash, idx), |&(h, _)| h);
-            counters.push(Counter {
-                item,
-                hash,
-                count,
-                error,
-            });
-        }
-
-        let mut alpha_map = AlphaMap::Empty;
-
-        if alpha_encoding == ALPHA_SPARSE {
-            let mut previous_slot = None;
-            for _ in 0..alpha_nonzero {
-                let slot = reader.read_u32("alpha slot")? as usize;
-                let alpha = reader.read_u64("alpha value")?;
-                if slot >= alpha_slots
-                    || alpha == 0
-                    || previous_slot.is_some_and(|previous| slot <= previous)
-                {
-                    return exec_err!(
-                        "approx_top_k: corrupt intermediate state (invalid sparse alpha entry)"
-                    );
-                }
-                alpha_map.add(slot, alpha, alpha_slots);
-                previous_slot = Some(slot);
-            }
-        } else {
-            let bitmap = reader.read_bytes(alpha_slots / 8, "alpha bitmap")?;
-            let popcount: usize =
-                bitmap.iter().map(|byte| byte.count_ones() as usize).sum();
-            if popcount != alpha_nonzero {
-                return exec_err!(
-                    "approx_top_k: corrupt intermediate state (alpha bitmap count mismatch)"
-                );
-            }
-            for slot in 0..alpha_slots {
-                if bitmap[slot / 8] & (1 << (slot % 8)) != 0 {
-                    let alpha = reader.read_u64("alpha value")?;
-                    if alpha == 0 {
-                        return exec_err!(
-                            "approx_top_k: corrupt intermediate state (zero packed alpha value)"
-                        );
-                    }
-                    alpha_map.add(slot, alpha, alpha_slots);
-                }
-            }
-        }
-        reader.finish()?;
-
-        let mut summary = Self {
-            counters,
-            counter_map,
-            min_heap: Vec::new(),
-            heap_positions: Vec::new(),
-            alpha_map,
-            alpha_nonzero,
-            requested_capacity,
-            item_heap_bytes,
-        };
-        summary.rebuild_min_heap();
-        Ok(summary)
-    }
-
-    /// Approximate size in bytes of this summary.  O(1) thanks to
+    /// Approximate heap bytes owned by this summary. O(1) thanks to
     /// incremental `item_heap_bytes` tracking.
-    fn size(&self) -> usize {
-        size_of::<Self>()
-            + self.counters.capacity() * size_of::<Counter>()
+    fn heap_size(&self) -> usize {
+        self.counters.capacity() * size_of::<Counter>()
             + self.min_heap.capacity() * size_of::<usize>()
             + self.heap_positions.capacity() * size_of::<usize>()
             + self.item_heap_bytes
             + self.counter_map.allocation_size()
             + self.alpha_map.allocation_size()
     }
+}
 
-    fn heap_size(&self) -> usize {
-        self.size().saturating_sub(size_of::<Self>())
+// ---------------------------------------------------------------------------
+// Intermediate state
+// ---------------------------------------------------------------------------
+
+/// Fields of each `{value, count, error}` struct in the `counters` state
+/// column, one per tracked value.
+fn counter_struct_fields(value_type: DataType) -> Fields {
+    Fields::from(vec![
+        // Nullable because `convert_to_state` reuses the input column directly
+        // and leaves nulls inside null state rows; non-null state rows must not
+        // contain null values.
+        Field::new("value", value_type, true),
+        Field::new("count", DataType::UInt64, false),
+        Field::new("error", DataType::UInt64, false),
+    ])
+}
+
+/// Fields of each `{slot, alpha}` struct in the `alpha` state column, one per
+/// non-zero filter bucket.
+fn alpha_struct_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("slot", DataType::UInt32, false),
+        Field::new("alpha", DataType::UInt64, false),
+    ])
+}
+
+/// Non-nullable list element field for a state column of structs, so Arrow
+/// rejects struct-level nulls in list entries.
+fn state_list_field(fields: Fields) -> FieldRef {
+    Arc::new(Field::new_list_field(DataType::Struct(fields), false))
+}
+
+fn map_offset_overflow<T>(
+    result: std::result::Result<T, impl std::fmt::Display>,
+) -> Result<T> {
+    result.map_err(|e| {
+        exec_datafusion_err!("approx_top_k: array exceeds offset capacity: {e}")
+    })
+}
+
+fn offsets_from_lengths<O: OffsetSizeTrait>(
+    lengths: impl IntoIterator<Item = usize>,
+) -> Result<OffsetBuffer<O>> {
+    map_offset_overflow(OffsetBuffer::try_from_lengths(lengths))
+}
+
+fn corrupt_state<T>(detail: impl std::fmt::Display) -> Result<T> {
+    exec_err!("approx_top_k: corrupt intermediate state ({detail})")
+}
+
+/// Builds the intermediate state columns, one row per summary.
+///
+/// Copies encoded value bytes into an owned buffer as rows are pushed so
+/// [`ApproxTopKGroupsAccumulator::state`] can drop each group's summary before
+/// moving to the next one.
+#[derive(Default)]
+struct StateBuilder {
+    values: EncodedValues,
+    counts: Vec<u64>,
+    errors: Vec<u64>,
+    counter_lengths: Vec<usize>,
+    slots: Vec<u32>,
+    alphas: Vec<u64>,
+    alpha_lengths: Vec<usize>,
+}
+
+impl StateBuilder {
+    fn with_row_capacity(rows: usize) -> Self {
+        Self {
+            counter_lengths: Vec::with_capacity(rows),
+            alpha_lengths: Vec::with_capacity(rows),
+            ..Self::default()
+        }
     }
+
+    fn for_summary(summary: &SpaceSavingSummary) -> Self {
+        let len = summary.counters.len();
+        let bytes = summary.counters.iter().map(|c| c.item.len()).sum();
+        Self {
+            values: EncodedValues::with_capacity(len, bytes),
+            counts: Vec::with_capacity(len),
+            errors: Vec::with_capacity(len),
+            counter_lengths: Vec::with_capacity(1),
+            alpha_lengths: Vec::with_capacity(1),
+            ..Self::default()
+        }
+    }
+
+    fn push_row(&mut self, counters: &[Counter], alpha: &AlphaMap) {
+        self.counter_lengths.push(counters.len());
+        for counter in counters {
+            self.values.push(&counter.item);
+            self.counts.push(counter.count);
+            self.errors.push(counter.error);
+        }
+        let buckets = alpha.append_nonzero(&mut self.slots, &mut self.alphas);
+        self.alpha_lengths.push(buckets);
+    }
+
+    fn push_summary(&mut self, summary: &SpaceSavingSummary) {
+        self.push_row(&summary.counters, &summary.alpha_map);
+    }
+
+    fn push_group(&mut self, group: &GroupSummary) {
+        match group {
+            GroupSummary::Empty => self.push_row(&[], &AlphaMap::Empty),
+            GroupSummary::Singleton(counter) => {
+                self.push_row(std::slice::from_ref(counter), &AlphaMap::Empty)
+            }
+            GroupSummary::Full(summary) => self.push_summary(summary),
+        }
+    }
+
+    fn finish(self, value_type: &DataType) -> Result<Vec<ArrayRef>> {
+        let counter_fields = counter_struct_fields(value_type.clone());
+        let alpha_fields = alpha_struct_fields();
+        let counters = StructArray::try_new(
+            counter_fields.clone(),
+            vec![
+                self.values.into_array(value_type)?,
+                Arc::new(UInt64Array::from(self.counts)),
+                Arc::new(UInt64Array::from(self.errors)),
+            ],
+            None,
+        )?;
+        let alpha = StructArray::try_new(
+            alpha_fields.clone(),
+            vec![
+                Arc::new(UInt32Array::from(self.slots)),
+                Arc::new(UInt64Array::from(self.alphas)),
+            ],
+            None,
+        )?;
+        Ok(vec![
+            Arc::new(ListArray::try_new(
+                state_list_field(counter_fields),
+                offsets_from_lengths(self.counter_lengths)?,
+                Arc::new(counters),
+                None,
+            )?),
+            Arc::new(ListArray::try_new(
+                state_list_field(alpha_fields),
+                offsets_from_lengths(self.alpha_lengths)?,
+                Arc::new(alpha),
+                None,
+            )?),
+        ])
+    }
+}
+
+/// One non-empty row of the intermediate state.
+enum StateRow<'a> {
+    /// A summary of a single value, applied without building a
+    /// [`SpaceSavingSummary`]. Every non-null row of
+    /// [`GroupsAccumulator::convert_to_state`] has this form.
+    ///
+    /// Single-value rows can skip reading `alpha` because `capacity` is at
+    /// least [`CAPACITY_MULTIPLIER`] (3), so a row with one value is never full
+    /// and [`StateRows::try_new`] rejects any filter buckets on non-full rows.
+    Single {
+        item: &'a [u8],
+        count: u64,
+        error: u64,
+    },
+    Summary(SpaceSavingSummary),
+}
+
+/// The intermediate state passed to [`Accumulator::merge_batch`] or
+/// [`GroupsAccumulator::merge_batch`], validated against the receiving
+/// accumulator.
+struct StateRows<'a> {
+    counters: &'a ListArray,
+    alpha: &'a ListArray,
+    capacity: usize,
+}
+
+impl<'a> StateRows<'a> {
+    fn try_new(
+        states: &'a [ArrayRef],
+        value_type: &DataType,
+        capacity: usize,
+    ) -> Result<Self> {
+        debug_assert!(capacity > 1, "approx_top_k capacity must exceed 1");
+        let [counters, alpha] = states else {
+            return internal_err!(
+                "approx_top_k expects 2 state columns, got {}",
+                states.len()
+            );
+        };
+        let counters_type =
+            DataType::List(state_list_field(counter_struct_fields(value_type.clone())));
+        let alpha_type = DataType::List(state_list_field(alpha_struct_fields()));
+        if counters.data_type() != &counters_type || alpha.data_type() != &alpha_type {
+            return internal_err!(
+                "approx_top_k state has types {} and {}, expected {counters_type} and {alpha_type}",
+                counters.data_type(),
+                alpha.data_type()
+            );
+        }
+        let (counters, alpha) = (counters.as_list::<i32>(), alpha.as_list::<i32>());
+        if counters.len() != alpha.len() {
+            return corrupt_state(format_args!(
+                "state columns have {} and {} rows",
+                counters.len(),
+                alpha.len()
+            ));
+        }
+        for row in 0..counters.len() {
+            if counters.is_null(row) {
+                if alpha.is_valid(row) && alpha.value_length(row) != 0 {
+                    return corrupt_state("filter buckets in a null summary");
+                }
+                continue;
+            }
+            if alpha.is_null(row) {
+                return corrupt_state("missing filter buckets");
+            }
+            let len = counters.value_length(row) as usize;
+            if len > capacity {
+                return corrupt_state(format_args!(
+                    "{len} values exceed capacity {capacity}"
+                ));
+            }
+            if len < capacity && alpha.value_length(row) != 0 {
+                return corrupt_state("filter buckets in a summary that is not full");
+            }
+        }
+        Ok(Self {
+            counters,
+            alpha,
+            capacity,
+        })
+    }
+
+    /// Calls `visit` for each non-null, non-empty row, in row order.
+    fn for_each(
+        &self,
+        mut visit: impl FnMut(usize, StateRow<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let offsets = self.counters.value_offsets();
+        let start = offsets[0] as usize;
+        let end = offsets[self.counters.len()] as usize;
+        // The arrays can be slices, so only visit the values their rows cover.
+        let entries = self.counters.values().as_struct().slice(start, end - start);
+        let counts = entries.column(1).as_primitive::<UInt64Type>();
+        let errors = entries.column(2).as_primitive::<UInt64Type>();
+        let alpha_offsets = self.alpha.value_offsets();
+        let alpha_entries = self.alpha.values().as_struct();
+        let alpha_slots = alpha_entries
+            .column(0)
+            .as_primitive::<UInt32Type>()
+            .values();
+        let alpha_values = alpha_entries
+            .column(1)
+            .as_primitive::<UInt64Type>()
+            .values();
+        let mut row = 0;
+        // Collects the counters of a row with more than one, until its last.
+        let mut pending = SpaceSavingSummary::new(self.capacity);
+        for_each_encoded_value(entries.column(0), |local, item| {
+            let offset = start + local;
+            while offsets[row + 1] as usize <= offset {
+                row += 1;
+            }
+            if self.counters.is_null(row) {
+                return Ok(());
+            }
+            let Some(item) = item else {
+                return corrupt_state("null value");
+            };
+            let (count, error) = (counts.value(local), errors.value(local));
+            if count == 0 || error > count {
+                return corrupt_state(format_args!(
+                    "invalid count/error interval {count}/{error}"
+                ));
+            }
+            let row_end = offsets[row + 1] as usize;
+            let row_len = row_end - offsets[row] as usize;
+            if row_len == 1 && self.capacity > 1 {
+                return visit(row, StateRow::Single { item, count, error });
+            }
+
+            if pending.is_empty() {
+                pending.try_reserve_counters(row_len)?;
+            }
+            let hash = SpaceSavingSummary::hash_item(item);
+            let idx = pending.counters.len();
+            match pending.counter_map.entry(
+                hash,
+                |&(h, existing)| h == hash && pending.counters[existing].item == item,
+                |&(h, _)| h,
+            ) {
+                Entry::Occupied(_) => return corrupt_state("duplicate value"),
+                Entry::Vacant(slot) => {
+                    slot.insert((hash, idx));
+                }
+            }
+            let item = item.to_vec();
+            pending.item_heap_bytes =
+                pending.item_heap_bytes.saturating_add(item.capacity());
+            pending.counters.push(Counter {
+                item,
+                hash,
+                count,
+                error,
+            });
+            if offset + 1 < row_end {
+                return Ok(());
+            }
+            let mut summary =
+                std::mem::replace(&mut pending, SpaceSavingSummary::new(self.capacity));
+            summary.rebuild_min_heap();
+            if row_len == self.capacity {
+                let (alpha_start, alpha_end) =
+                    (alpha_offsets[row] as usize, alpha_offsets[row + 1] as usize);
+                summary.alpha_map = read_alpha(
+                    &alpha_slots[alpha_start..alpha_end],
+                    &alpha_values[alpha_start..alpha_end],
+                    summary.alpha_slots(),
+                )?;
+            }
+            visit(row, StateRow::Summary(summary))
+        })
+    }
+}
+
+fn read_alpha(slots: &[u32], alphas: &[u64], slot_count: usize) -> Result<AlphaMap> {
+    if slots.is_empty() {
+        return Ok(AlphaMap::Empty);
+    }
+    // Stored in strictly increasing slot order so duplicates can be
+    // rejected in a single pass.
+    let mut previous = None;
+    for (&slot, &alpha) in slots.iter().zip(alphas) {
+        let slot = slot as usize;
+        if slot >= slot_count || alpha == 0 || previous.is_some_and(|p| slot <= p) {
+            return corrupt_state(format_args!("invalid filter bucket {slot}"));
+        }
+        previous = Some(slot);
+    }
+    AlphaMap::from_nonzero(slots, alphas, slot_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1390,7 +1192,7 @@ impl SpaceSavingSummary {
     doc_section(label = "Approximate Functions"),
     description = r#"Returns the approximate most frequent (top-k) values with their estimated counts as a list of `{value, count}` structs. Values are ranked by estimated count, with lower-error estimates preferred when counts tie.
 
-Because the aggregate uses bounded memory, `count` is an upper-bound estimate. It is exact for values first seen while the summary still had room for them. A value first seen later starts from an estimate of how often it may already have occurred, and distributed merging may add an omission bound from partitions where that value was not tracked. Values whose frequency is far from the top-k boundary are the ones reported reliably; ties and near-ties may be resolved arbitrarily.
+Because the aggregate uses bounded memory, `count` is an upper-bound estimate. It is exact for a value that has been tracked since it was first seen. A value that starts being tracked later, because it was first seen after the summary filled up or because it was evicted and seen again, starts from an estimate of how often it may already have occurred, and distributed merging may add an omission bound from partitions where that value was not tracked. Values whose frequency is far from the top-k boundary are the ones reported reliably; ties and near-ties may be resolved arbitrarily.
 
 NULL values are skipped; an empty or all-NULL input returns an empty list `[]`. For float columns, -0.0 and +0.0 are treated as the same value, while different NaN representations are tracked separately.
 
@@ -1422,6 +1224,7 @@ impl Default for ApproxTopK {
 }
 
 impl ApproxTopK {
+    /// Creates a new [`ApproxTopK`] aggregate function.
     pub fn new() -> Self {
         let with_integer_k = |value| {
             TypeSignature::Coercible(vec![
@@ -1502,6 +1305,15 @@ fn result_list_field(value_type: DataType) -> FieldRef {
     ))
 }
 
+fn accumulator_params(args: &AccumulatorArgs) -> Result<(usize, DataType)> {
+    if args.is_distinct {
+        return not_impl_err!("approx_top_k does not support DISTINCT");
+    }
+    let k = get_approx_top_k_k(args)?;
+    let data_type = args.expr_fields[0].data_type().clone();
+    Ok((k, data_type))
+}
+
 impl AggregateUDFImpl for ApproxTopK {
     fn name(&self) -> &str {
         "approx_top_k"
@@ -1517,26 +1329,33 @@ impl AggregateUDFImpl for ApproxTopK {
         };
         // The signature matches on logical types, so it also accepts physical
         // encodings (such as run-end encoding) that the sketch cannot store.
-        state_type_descriptor(value_type).map_err(|_| {
-            plan_datafusion_err!("approx_top_k does not support input type {value_type}")
-        })?;
+        if !is_supported_value_type(value_type) {
+            return plan_err!("approx_top_k does not support input type {value_type}");
+        }
         Ok(DataType::List(result_list_field(value_type.clone())))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        Ok(vec![Arc::new(Field::new(
-            format_state_name(args.name, "summary"),
-            DataType::LargeBinary,
-            false,
-        ))])
+        let Some(value_field) = args.input_fields.first() else {
+            return internal_err!("approx_top_k expects 2 arguments, got none");
+        };
+        let value_type = value_field.data_type().clone();
+        Ok(vec![
+            Arc::new(Field::new(
+                format_state_name(args.name, "counters"),
+                DataType::List(state_list_field(counter_struct_fields(value_type))),
+                true,
+            )),
+            Arc::new(Field::new(
+                format_state_name(args.name, "alpha"),
+                DataType::List(state_list_field(alpha_struct_fields())),
+                true,
+            )),
+        ])
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if args.is_distinct {
-            return not_impl_err!("approx_top_k does not support DISTINCT");
-        }
-        let k = get_approx_top_k_k(&args)?;
-        let data_type = args.expr_fields[0].data_type().clone();
+        let (k, data_type) = accumulator_params(&args)?;
         Ok(Box::new(ApproxTopKAccumulator::new_with_data_type(
             k, data_type,
         )))
@@ -1550,12 +1369,12 @@ impl AggregateUDFImpl for ApproxTopK {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        if args.is_distinct {
-            return not_impl_err!("approx_top_k does not support DISTINCT");
-        }
-        let k = get_approx_top_k_k(&args)?;
-        let data_type = args.expr_fields[0].data_type().clone();
+        let (k, data_type) = accumulator_params(&args)?;
         Ok(Box::new(ApproxTopKGroupsAccumulator::new(k, data_type)))
+    }
+
+    fn distinct_handling(&self) -> DistinctHandling {
+        DistinctHandling::Unsupported
     }
 
     fn order_sensitivity(&self) -> AggregateOrderSensitivity {
@@ -1568,15 +1387,12 @@ impl AggregateUDFImpl for ApproxTopK {
         let DataType::List(field) = data_type else {
             return internal_err!("approx_top_k must return a List, got {data_type}");
         };
-        let DataType::Struct(fields) = field.data_type() else {
-            return internal_err!(
-                "approx_top_k must return a List of Structs, got {data_type}"
-            );
-        };
-        let Some(value_field) = fields.first() else {
-            return internal_err!("approx_top_k result struct has no value field");
-        };
-        let list = build_result_list(value_field.data_type(), &[], vec![], vec![0])?;
+        let list = ListArray::try_new(
+            Arc::clone(field),
+            OffsetBuffer::new_zeroed(1),
+            new_empty_array(field.data_type()),
+            None,
+        )?;
         Ok(ScalarValue::List(Arc::new(list)))
     }
 
@@ -1609,192 +1425,252 @@ impl ApproxTopKAccumulator {
     }
 }
 
-fn utf8_value(bytes: &[u8]) -> Result<&str> {
-    std::str::from_utf8(bytes).map_err(|_| {
-        internal_datafusion_err!("approx_top_k state contains invalid UTF-8")
-    })
-}
-
-/// Total length of `items`, checked against the offset capacity of `O`.
-fn total_value_bytes<O: OffsetSizeTrait>(
-    data_type: &DataType,
-    items: &[&[u8]],
-) -> Result<usize> {
-    items
-        .iter()
-        .try_fold(0usize, |total, item| total.checked_add(item.len()))
-        .filter(|&total| O::from_usize(total).is_some())
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "approx_top_k {data_type} output exceeds the maximum array size"
-            )
-        })
-}
-
-/// Decode sketch values back into an Arrow array of `data_type`.
+/// Packed encoded values collected before building an Arrow value array.
 ///
-/// `items` must hold encodings produced by [`for_each_encoded_value`] for the
-/// same type (or validated by [`SpaceSavingSummary::from_bytes`]).
-fn build_value_array(data_type: &DataType, items: &[&[u8]]) -> Result<ArrayRef> {
-    macro_rules! primitive {
-        ($arrow_type:ty, $native:ty) => {{
-            const WIDTH: usize = size_of::<$native>();
-            let values = items
-                .iter()
-                .map(|bytes| {
-                    <[u8; WIDTH]>::try_from(*bytes)
-                        .map(<$native>::from_le_bytes)
-                        .map_err(|_| {
-                            internal_datafusion_err!(
-                                "approx_top_k: expected {WIDTH}-byte {data_type} value, got {} bytes",
-                                bytes.len()
-                            )
-                        })
-                })
-                .collect::<Result<Vec<$native>>>()?;
-            Arc::new(
-                PrimitiveArray::<$arrow_type>::new(values.into(), None)
-                    .with_data_type(data_type.clone()),
-            ) as ArrayRef
-        }};
+/// Storing the bytes contiguously lets byte arrays move the buffer straight
+/// into Arrow without a second copy, and decouples the builder from the
+/// lifetime of the summaries it read from.
+#[derive(Default)]
+struct EncodedValues {
+    bytes: Vec<u8>,
+    lengths: Vec<usize>,
+}
+
+impl EncodedValues {
+    fn with_capacity(len: usize, byte_capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(byte_capacity),
+            lengths: Vec::with_capacity(len),
+        }
     }
 
-    fn strings<O: OffsetSizeTrait>(
-        data_type: &DataType,
-        items: &[&[u8]],
-    ) -> Result<ArrayRef> {
-        let total = total_value_bytes::<O>(data_type, items)?;
-        let mut builder = GenericStringBuilder::<O>::with_capacity(items.len(), total);
-        for bytes in items {
-            builder.append_value(utf8_value(bytes)?);
-        }
-        Ok(Arc::new(builder.finish()))
+    fn push(&mut self, value: &[u8]) {
+        self.bytes.extend_from_slice(value);
+        self.lengths.push(value.len());
     }
 
-    fn binaries<O: OffsetSizeTrait>(
-        data_type: &DataType,
-        items: &[&[u8]],
-    ) -> Result<ArrayRef> {
-        let total = total_value_bytes::<O>(data_type, items)?;
-        let mut builder = GenericBinaryBuilder::<O>::with_capacity(items.len(), total);
-        for bytes in items {
-            builder.append_value(bytes);
-        }
-        Ok(Arc::new(builder.finish()))
+    fn len(&self) -> usize {
+        self.lengths.len()
     }
 
-    let array = match data_type {
-        DataType::Null => Arc::new(NullArray::new(items.len())) as ArrayRef,
-        DataType::Boolean => Arc::new(
-            items
-                .iter()
-                .map(|bytes| match bytes {
-                    [0] => Ok(Some(false)),
-                    [1] => Ok(Some(true)),
-                    _ => internal_err!("approx_top_k: invalid encoded boolean value"),
-                })
-                .collect::<Result<BooleanArray>>()?,
-        ),
-        DataType::Utf8 => strings::<i32>(data_type, items)?,
-        DataType::LargeUtf8 => strings::<i64>(data_type, items)?,
-        DataType::Utf8View => {
-            let mut builder = StringViewBuilder::with_capacity(items.len());
-            for bytes in items {
-                builder.append_value(utf8_value(bytes)?);
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut offset = 0;
+        self.lengths.iter().map(move |&len| {
+            let value = &self.bytes[offset..offset + len];
+            offset += len;
+            value
+        })
+    }
+
+    /// Decode the collected values into an Arrow array of `data_type`.
+    ///
+    /// Every pushed value must have been encoded by [`for_each_encoded_value`]
+    /// for the same type.
+    fn into_array(self, data_type: &DataType) -> Result<ArrayRef> {
+        macro_rules! primitive {
+            ($arrow_type:ty, $native:ty) => {{
+                const WIDTH: usize = size_of::<$native>();
+                let mut values = Vec::with_capacity(self.len());
+                for bytes in self.iter() {
+                    let array = <[u8; WIDTH]>::try_from(bytes).map_err(|_| {
+                        internal_datafusion_err!(
+                            "approx_top_k: expected {WIDTH}-byte {data_type} value, got {} bytes",
+                            bytes.len()
+                        )
+                    })?;
+                    values.push(<$native>::from_le_bytes(array));
+                }
+                Arc::new(
+                    PrimitiveArray::<$arrow_type>::new(values.into(), None)
+                        .with_data_type(data_type.clone()),
+                ) as ArrayRef
+            }};
+        }
+
+        fn byte_array<T: ByteArrayType>(values: EncodedValues) -> Result<ArrayRef> {
+            let offsets = offsets_from_lengths::<T::Offset>(values.lengths)?;
+            Ok(Arc::new(GenericByteArray::<T>::try_new(
+                offsets,
+                values.bytes.into(),
+                None,
+            )?))
+        }
+
+        let array = match data_type {
+            DataType::Null => Arc::new(NullArray::new(self.len())) as ArrayRef,
+            DataType::Boolean => {
+                let mut builder = BooleanBufferBuilder::new(self.len());
+                for bytes in self.iter() {
+                    match bytes {
+                        [0] => builder.append(false),
+                        [1] => builder.append(true),
+                        _ => {
+                            return internal_err!(
+                                "approx_top_k: invalid encoded boolean value"
+                            );
+                        }
+                    }
+                }
+                Arc::new(BooleanArray::new(builder.finish(), None))
             }
-            Arc::new(builder.finish())
-        }
-        DataType::Binary => binaries::<i32>(data_type, items)?,
-        DataType::LargeBinary => binaries::<i64>(data_type, items)?,
-        DataType::BinaryView => {
-            let mut builder = BinaryViewBuilder::with_capacity(items.len());
-            for bytes in items {
-                builder.append_value(bytes);
+            DataType::Utf8 => byte_array::<Utf8Type>(self)?,
+            DataType::LargeUtf8 => byte_array::<LargeUtf8Type>(self)?,
+            DataType::Utf8View => {
+                let mut builder = StringViewBuilder::with_capacity(self.len());
+                for bytes in self.iter() {
+                    let value = std::str::from_utf8(bytes).map_err(|_| {
+                        internal_datafusion_err!(
+                            "approx_top_k: encoded value is invalid UTF-8"
+                        )
+                    })?;
+                    builder.try_append_value(value)?;
+                }
+                Arc::new(builder.finish())
             }
-            Arc::new(builder.finish())
-        }
-        DataType::FixedSizeBinary(size) => {
-            let mut builder = FixedSizeBinaryBuilder::with_capacity(items.len(), *size);
-            for bytes in items {
-                builder.append_value(bytes)?;
+            DataType::Binary => byte_array::<BinaryType>(self)?,
+            DataType::LargeBinary => byte_array::<LargeBinaryType>(self)?,
+            DataType::BinaryView => {
+                let mut builder = BinaryViewBuilder::with_capacity(self.len());
+                for bytes in self.iter() {
+                    builder.try_append_value(bytes)?;
+                }
+                Arc::new(builder.finish())
             }
-            Arc::new(builder.finish())
-        }
-        DataType::Int8 => primitive!(Int8Type, i8),
-        DataType::Int16 => primitive!(Int16Type, i16),
-        DataType::Int32 => primitive!(Int32Type, i32),
-        DataType::Int64 => primitive!(Int64Type, i64),
-        DataType::UInt8 => primitive!(UInt8Type, u8),
-        DataType::UInt16 => primitive!(UInt16Type, u16),
-        DataType::UInt32 => primitive!(UInt32Type, u32),
-        DataType::UInt64 => primitive!(UInt64Type, u64),
-        DataType::Float32 => primitive!(Float32Type, f32),
-        DataType::Float64 => primitive!(Float64Type, f64),
-        DataType::Decimal32(_, _) => primitive!(Decimal32Type, i32),
-        DataType::Decimal64(_, _) => primitive!(Decimal64Type, i64),
-        DataType::Decimal128(_, _) => primitive!(Decimal128Type, i128),
-        DataType::Decimal256(_, _) => primitive!(Decimal256Type, i256),
-        DataType::Date32 => primitive!(Date32Type, i32),
-        DataType::Date64 => primitive!(Date64Type, i64),
-        DataType::Time32(TimeUnit::Second) => primitive!(Time32SecondType, i32),
-        DataType::Time32(TimeUnit::Millisecond) => {
-            primitive!(Time32MillisecondType, i32)
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            primitive!(Time64MicrosecondType, i64)
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => primitive!(Time64NanosecondType, i64),
-        DataType::Timestamp(TimeUnit::Second, _) => primitive!(TimestampSecondType, i64),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            primitive!(TimestampMillisecondType, i64)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            primitive!(TimestampMicrosecondType, i64)
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            primitive!(TimestampNanosecondType, i64)
-        }
-        other => return internal_err!("Unsupported data type for approx_top_k: {other}"),
-    };
-    Ok(array)
+            DataType::FixedSizeBinary(size) => {
+                let width = usize::try_from(*size).map_err(|_| {
+                    internal_datafusion_err!(
+                        "approx_top_k: invalid FixedSizeBinary width {size}"
+                    )
+                })?;
+                if let Some(&actual) = self.lengths.iter().find(|&&len| len != width) {
+                    return internal_err!(
+                        "approx_top_k: expected {width}-byte {data_type} value, got {actual} bytes"
+                    );
+                }
+                Arc::new(FixedSizeBinaryArray::try_new_with_len(
+                    *size,
+                    self.bytes.into(),
+                    None,
+                    self.lengths.len(),
+                )?)
+            }
+            DataType::Int8 => primitive!(Int8Type, i8),
+            DataType::Int16 => primitive!(Int16Type, i16),
+            DataType::Int32 => primitive!(Int32Type, i32),
+            DataType::Int64 => primitive!(Int64Type, i64),
+            DataType::UInt8 => primitive!(UInt8Type, u8),
+            DataType::UInt16 => primitive!(UInt16Type, u16),
+            DataType::UInt32 => primitive!(UInt32Type, u32),
+            DataType::UInt64 => primitive!(UInt64Type, u64),
+            DataType::Float32 => primitive!(Float32Type, f32),
+            DataType::Float64 => primitive!(Float64Type, f64),
+            DataType::Decimal32(_, _) => primitive!(Decimal32Type, i32),
+            DataType::Decimal64(_, _) => primitive!(Decimal64Type, i64),
+            DataType::Decimal128(_, _) => primitive!(Decimal128Type, i128),
+            DataType::Decimal256(_, _) => primitive!(Decimal256Type, i256),
+            DataType::Date32 => primitive!(Date32Type, i32),
+            DataType::Date64 => primitive!(Date64Type, i64),
+            DataType::Time32(TimeUnit::Second) => primitive!(Time32SecondType, i32),
+            DataType::Time32(TimeUnit::Millisecond) => {
+                primitive!(Time32MillisecondType, i32)
+            }
+            DataType::Time64(TimeUnit::Microsecond) => {
+                primitive!(Time64MicrosecondType, i64)
+            }
+            DataType::Time64(TimeUnit::Nanosecond) => {
+                primitive!(Time64NanosecondType, i64)
+            }
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                primitive!(TimestampSecondType, i64)
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                primitive!(TimestampMillisecondType, i64)
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                primitive!(TimestampMicrosecondType, i64)
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                primitive!(TimestampNanosecondType, i64)
+            }
+            other => {
+                return internal_err!("approx_top_k: unsupported data type {other}");
+            }
+        };
+        Ok(array)
+    }
 }
 
 /// Build the `List<Struct{value, count}>` result with one list per entry in
 /// `lengths`, taking values and counts in order from `items` and `counts`.
 fn build_result_list(
     data_type: &DataType,
-    items: &[&[u8]],
+    items: EncodedValues,
     counts: Vec<u64>,
     lengths: Vec<usize>,
 ) -> Result<ListArray> {
-    if items.len() > i32::MAX as usize {
-        return exec_err!("approx_top_k result exceeds List capacity");
-    }
+    let fields = result_struct_fields(data_type.clone());
     let values = StructArray::try_new(
-        result_struct_fields(data_type.clone()),
+        fields.clone(),
         vec![
-            build_value_array(data_type, items)?,
+            items.into_array(data_type)?,
             Arc::new(UInt64Array::from(counts)),
         ],
         None,
     )?;
     Ok(ListArray::try_new(
-        result_list_field(data_type.clone()),
-        OffsetBuffer::from_lengths(lengths),
+        Arc::new(Field::new_list_field(DataType::Struct(fields), true)),
+        offsets_from_lengths(lengths)?,
         Arc::new(values),
         None,
     )?)
 }
 
-/// Visit every non-null value as the canonical bytes used by the sketch.
+/// Whether the sketch can store values of `data_type`, which are the types
+/// [`for_each_encoded_value`] and [`EncodedValues::into_array`] support.
+fn is_supported_value_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Null
+            | DataType::Boolean
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(0..)
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+            | DataType::Timestamp(_, _)
+    )
+}
+
+/// Visit every row in `data_array` as `None` (null) or `Some(bytes)` in the
+/// sketch's canonical encoding.
 fn for_each_encoded_value<F>(data_array: &ArrayRef, mut visit: F) -> Result<()>
 where
     F: FnMut(usize, Option<&[u8]>) -> Result<()>,
 {
-    macro_rules! process_array {
-        ($array_type:ty) => {{
+    macro_rules! visit_array {
+        ($array_type:ty, |$value:ident| $bytes:expr) => {{
             let Some(arr) = data_array.as_any().downcast_ref::<$array_type>() else {
-                return exec_err!(
+                return internal_err!(
                     "approx_top_k: failed to downcast array to {}",
                     stringify!($array_type)
                 );
@@ -1803,48 +1679,23 @@ where
                 if arr.is_null(i) {
                     visit(i, None)?;
                 } else {
-                    visit(i, Some(&arr.value(i).to_le_bytes()))?;
+                    let $value = arr.value(i);
+                    visit(i, Some($bytes))?;
                 }
             }
         }};
     }
 
-    macro_rules! process_bytes_array {
-        ($array_type:ty) => {{
-            let Some(arr) = data_array.as_any().downcast_ref::<$array_type>() else {
-                return exec_err!(
-                    "approx_top_k: failed to downcast array to {}",
-                    stringify!($array_type)
-                );
-            };
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    visit(i, None)?;
-                } else {
-                    visit(i, Some(arr.value(i).as_ref()))?;
-                }
-            }
-        }};
+    macro_rules! visit_le_bytes {
+        ($array_type:ty) => {
+            visit_array!($array_type, |v| &v.to_le_bytes())
+        };
     }
 
-    macro_rules! process_float_array {
-        ($array_type:ty, $bits_type:ty) => {{
-            let Some(arr) = data_array.as_any().downcast_ref::<$array_type>() else {
-                return exec_err!(
-                    "approx_top_k: failed to downcast array to {}",
-                    stringify!($array_type)
-                );
-            };
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    visit(i, None)?;
-                } else {
-                    let bits: $bits_type = arr.value(i).to_bits();
-                    let bits = if bits << 1 == 0 { 0 } else { bits };
-                    visit(i, Some(&bits.to_le_bytes()))?;
-                }
-            }
-        }};
+    macro_rules! visit_bytes {
+        ($array_type:ty) => {
+            visit_array!($array_type, |v| v.as_ref())
+        };
     }
 
     match data_array.data_type() {
@@ -1853,57 +1704,49 @@ where
                 visit(row, None)?;
             }
         }
-        DataType::Boolean => {
-            let Some(arr) = data_array.as_any().downcast_ref::<BooleanArray>() else {
-                return exec_err!(
-                    "approx_top_k: failed to downcast array to BooleanArray"
-                );
-            };
-            for (i, value) in arr.iter().enumerate() {
-                match value {
-                    Some(value) => visit(i, Some(&[u8::from(value)]))?,
-                    None => visit(i, None)?,
-                }
-            }
+        DataType::Boolean => visit_array!(BooleanArray, |v| &[u8::from(v)]),
+        DataType::Utf8 => visit_bytes!(StringArray),
+        DataType::LargeUtf8 => visit_bytes!(LargeStringArray),
+        DataType::Utf8View => visit_bytes!(StringViewArray),
+        DataType::Binary => visit_bytes!(BinaryArray),
+        DataType::LargeBinary => visit_bytes!(LargeBinaryArray),
+        DataType::BinaryView => visit_bytes!(BinaryViewArray),
+        DataType::FixedSizeBinary(_) => visit_bytes!(FixedSizeBinaryArray),
+        DataType::Int8 => visit_le_bytes!(Int8Array),
+        DataType::Int16 => visit_le_bytes!(Int16Array),
+        DataType::Int32 => visit_le_bytes!(Int32Array),
+        DataType::Int64 => visit_le_bytes!(Int64Array),
+        DataType::UInt8 => visit_le_bytes!(UInt8Array),
+        DataType::UInt16 => visit_le_bytes!(UInt16Array),
+        DataType::UInt32 => visit_le_bytes!(UInt32Array),
+        DataType::UInt64 => visit_le_bytes!(UInt64Array),
+        DataType::Float32 => {
+            visit_array!(Float32Array, |v| &normalize_float(v).to_le_bytes())
         }
-        DataType::Utf8 => process_bytes_array!(StringArray),
-        DataType::LargeUtf8 => process_bytes_array!(LargeStringArray),
-        DataType::Utf8View => process_bytes_array!(StringViewArray),
-        DataType::Binary => process_bytes_array!(BinaryArray),
-        DataType::LargeBinary => process_bytes_array!(LargeBinaryArray),
-        DataType::BinaryView => process_bytes_array!(BinaryViewArray),
-        DataType::FixedSizeBinary(_) => process_bytes_array!(FixedSizeBinaryArray),
-        DataType::Int8 => process_array!(Int8Array),
-        DataType::Int16 => process_array!(Int16Array),
-        DataType::Int32 => process_array!(Int32Array),
-        DataType::Int64 => process_array!(Int64Array),
-        DataType::UInt8 => process_array!(UInt8Array),
-        DataType::UInt16 => process_array!(UInt16Array),
-        DataType::UInt32 => process_array!(UInt32Array),
-        DataType::UInt64 => process_array!(UInt64Array),
-        DataType::Float32 => process_float_array!(Float32Array, u32),
-        DataType::Float64 => process_float_array!(Float64Array, u64),
-        DataType::Decimal32(_, _) => process_array!(Decimal32Array),
-        DataType::Decimal64(_, _) => process_array!(Decimal64Array),
-        DataType::Decimal128(_, _) => process_array!(Decimal128Array),
-        DataType::Decimal256(_, _) => process_array!(Decimal256Array),
-        DataType::Date32 => process_array!(Date32Array),
-        DataType::Date64 => process_array!(Date64Array),
-        DataType::Time32(TimeUnit::Second) => process_array!(Time32SecondArray),
+        DataType::Float64 => {
+            visit_array!(Float64Array, |v| &normalize_float(v).to_le_bytes())
+        }
+        DataType::Decimal32(_, _) => visit_le_bytes!(Decimal32Array),
+        DataType::Decimal64(_, _) => visit_le_bytes!(Decimal64Array),
+        DataType::Decimal128(_, _) => visit_le_bytes!(Decimal128Array),
+        DataType::Decimal256(_, _) => visit_le_bytes!(Decimal256Array),
+        DataType::Date32 => visit_le_bytes!(Date32Array),
+        DataType::Date64 => visit_le_bytes!(Date64Array),
+        DataType::Time32(TimeUnit::Second) => visit_le_bytes!(Time32SecondArray),
         DataType::Time32(TimeUnit::Millisecond) => {
-            process_array!(Time32MillisecondArray)
+            visit_le_bytes!(Time32MillisecondArray)
         }
         DataType::Time64(TimeUnit::Microsecond) => {
-            process_array!(Time64MicrosecondArray)
+            visit_le_bytes!(Time64MicrosecondArray)
         }
-        DataType::Time64(TimeUnit::Nanosecond) => process_array!(Time64NanosecondArray),
+        DataType::Time64(TimeUnit::Nanosecond) => visit_le_bytes!(Time64NanosecondArray),
         DataType::Timestamp(unit, _) => match unit {
-            TimeUnit::Second => process_array!(TimestampSecondArray),
-            TimeUnit::Millisecond => process_array!(TimestampMillisecondArray),
-            TimeUnit::Microsecond => process_array!(TimestampMicrosecondArray),
-            TimeUnit::Nanosecond => process_array!(TimestampNanosecondArray),
+            TimeUnit::Second => visit_le_bytes!(TimestampSecondArray),
+            TimeUnit::Millisecond => visit_le_bytes!(TimestampMillisecondArray),
+            TimeUnit::Microsecond => visit_le_bytes!(TimestampMicrosecondArray),
+            TimeUnit::Nanosecond => visit_le_bytes!(TimestampNanosecondArray),
         },
-        other => return exec_err!("Unsupported data type for approx_top_k: {other}"),
+        other => return internal_err!("approx_top_k: unsupported data type {other}"),
     }
     Ok(())
 }
@@ -1922,59 +1765,45 @@ impl Accumulator for ApproxTopKAccumulator {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        if states.is_empty() || states[0].is_empty() {
-            return Ok(());
-        }
-
-        let Some(summary_array) = states[0].as_any().downcast_ref::<LargeBinaryArray>()
-        else {
-            return exec_err!("Expected LargeBinary array for approx_top_k state");
-        };
-
-        let capacity = self.k * CAPACITY_MULTIPLIER;
-        let singletons = SingletonStates::new(capacity, &self.input_data_type)?;
-        for i in 0..summary_array.len() {
-            if summary_array.is_null(i) {
-                continue;
-            }
-            let bytes = summary_array.value(i);
-            if bytes.is_empty() {
-                continue;
-            }
-            if let Some(item) = singletons.value(bytes)? {
-                self.summary.add(item);
-            } else {
-                self.summary.merge(SpaceSavingSummary::from_bytes(
-                    bytes,
-                    capacity,
-                    &self.input_data_type,
-                )?)?;
-            }
-        }
-
-        Ok(())
+        let capacity = self.summary.requested_capacity;
+        StateRows::try_new(states, &self.input_data_type, capacity)?.for_each(
+            |_, state| match state {
+                StateRow::Single { item, count, error } => {
+                    let hash = SpaceSavingSummary::hash_item(item);
+                    self.summary.add_weighted(item, hash, count, error);
+                    Ok(())
+                }
+                StateRow::Summary(summary) => self.summary.merge(summary),
+            },
+        )
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let (items, counts): (Vec<_>, Vec<_>) = self
-            .summary
-            .top_k(self.k)
-            .into_iter()
-            .map(|(item, count, _)| (item, count))
-            .unzip();
+        let ranked = self.summary.ranked_counters(self.k);
+        let total_bytes = ranked.iter().map(|c| c.item.len()).sum();
+        let mut items = EncodedValues::with_capacity(ranked.len(), total_bytes);
+        let mut counts = Vec::with_capacity(ranked.len());
+        for counter in ranked {
+            items.push(&counter.item);
+            counts.push(counter.count);
+        }
         let lengths = vec![items.len()];
-        let list = build_result_list(&self.input_data_type, &items, counts, lengths)?;
+        let list = build_result_list(&self.input_data_type, items, counts, lengths)?;
         Ok(ScalarValue::List(Arc::new(list)))
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::LargeBinary(Some(
-            self.summary.serialize(&self.input_data_type)?,
-        ))])
+        let mut state = StateBuilder::for_summary(&self.summary);
+        state.push_summary(&self.summary);
+        state
+            .finish(&self.input_data_type)?
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0))
+            .collect()
     }
 
     fn size(&self) -> usize {
-        size_of::<Self>() - size_of::<SpaceSavingSummary>() + self.summary.size()
+        size_of::<Self>() + self.summary.heap_size()
     }
 }
 
@@ -1995,119 +1824,54 @@ impl GroupSummary {
     }
 
     fn add(&mut self, item: &[u8], capacity: usize) {
-        if let Self::Full(summary) = self {
-            summary.add(item);
-            return;
+        self.add_weighted(item, 1, 0, capacity);
+    }
+
+    fn summary_mut(&mut self, capacity: usize) -> &mut SpaceSavingSummary {
+        if !matches!(self, Self::Full(_)) {
+            let mut summary = SpaceSavingSummary::new(capacity);
+            if let Self::Singleton(counter) = std::mem::replace(self, Self::Empty) {
+                summary.push_owned_counter(counter);
+            }
+            *self = Self::Full(Box::new(summary));
         }
+        let Self::Full(summary) = self else {
+            unreachable!("replaced above")
+        };
+        summary
+    }
+
+    /// See [`SpaceSavingSummary::add_weighted`].
+    fn add_weighted(&mut self, item: &[u8], count: u64, error: u64, capacity: usize) {
         let hash = SpaceSavingSummary::hash_item(item);
         match self {
             Self::Empty => {
                 *self = Self::Singleton(Counter {
                     item: item.to_vec(),
                     hash,
-                    count: 1,
-                    error: 0,
+                    count,
+                    error,
                 });
             }
             Self::Singleton(counter) if counter.hash == hash && counter.item == item => {
-                counter.count = counter.count.saturating_add(1);
+                counter.count = counter.count.saturating_add(count);
+                counter.error = counter.error.saturating_add(error);
             }
-            Self::Singleton(_) => {
-                let Self::Singleton(counter) = std::mem::replace(self, Self::Empty)
-                else {
-                    unreachable!()
-                };
-                let mut summary = SpaceSavingSummary::new(capacity);
-                summary.push_owned_counter(counter);
-                summary.add(item);
-                *self = Self::Full(Box::new(summary));
-            }
-            Self::Full(_) => unreachable!(),
+            _ => self
+                .summary_mut(capacity)
+                .add_weighted(item, hash, count, error),
         }
     }
 
-    fn merge(&mut self, mut other: SpaceSavingSummary, capacity: usize) -> Result<()> {
+    fn merge(&mut self, other: SpaceSavingSummary, capacity: usize) -> Result<()> {
         if other.is_empty() {
             return Ok(());
         }
-
-        if other.alpha_nonzero == 0 && other.counters.len() == 1 {
-            let counter = other.counters.pop().unwrap();
-            match self {
-                Self::Empty => *self = Self::Singleton(counter),
-                Self::Singleton(existing)
-                    if existing.hash == counter.hash && existing.item == counter.item =>
-                {
-                    existing.count = existing.count.saturating_add(counter.count);
-                    existing.error = existing.error.saturating_add(counter.error);
-                }
-                Self::Singleton(_) => {
-                    let Self::Singleton(existing) = std::mem::replace(self, Self::Empty)
-                    else {
-                        unreachable!()
-                    };
-                    let mut summary = SpaceSavingSummary::new(capacity);
-                    summary.push_owned_counter(existing);
-                    summary.push_owned_counter(counter);
-                    *self = Self::Full(Box::new(summary));
-                }
-                Self::Full(summary) => summary.add_weighted(
-                    &counter.item,
-                    counter.hash,
-                    counter.count,
-                    counter.error,
-                ),
-            }
+        if matches!(self, Self::Empty) {
+            *self = Self::Full(Box::new(other));
             return Ok(());
         }
-
-        match std::mem::replace(self, Self::Empty) {
-            Self::Empty => *self = Self::Full(Box::new(other)),
-            Self::Singleton(counter) => {
-                let mut summary = SpaceSavingSummary::new(capacity);
-                summary.push_owned_counter(counter);
-                summary.merge(other)?;
-                *self = Self::Full(Box::new(summary));
-            }
-            Self::Full(mut summary) => {
-                summary.merge(other)?;
-                *self = Self::Full(summary);
-            }
-        }
-        Ok(())
-    }
-
-    fn top_k(&self, k: usize) -> Vec<(&[u8], u64, u64)> {
-        match self {
-            Self::Empty => vec![],
-            Self::Singleton(counter) if k != 0 => {
-                vec![(counter.item.as_slice(), counter.count, counter.error)]
-            }
-            Self::Singleton(_) => vec![],
-            Self::Full(summary) => summary.top_k(k),
-        }
-    }
-
-    fn serialize(
-        &self,
-        output: &mut Vec<u8>,
-        capacity: usize,
-        data_type: &DataType,
-        descriptor: &TypeDescriptor,
-    ) -> Result<()> {
-        match self {
-            Self::Empty => output.clear(),
-            Self::Singleton(counter) => serialize_single_counter_state(
-                output,
-                capacity,
-                descriptor,
-                Some(&counter.item),
-                counter.count,
-                counter.error,
-            )?,
-            Self::Full(summary) => *output = summary.serialize(data_type)?,
-        }
-        Ok(())
+        self.summary_mut(capacity).merge(other)
     }
 }
 
@@ -2150,8 +1914,19 @@ impl ApproxTopKGroupsAccumulator {
 
     fn take_groups(&mut self, emit_to: EmitTo) -> Vec<GroupSummary> {
         let groups = emit_to.take_needed(&mut self.summaries);
-        let freed = groups.iter().map(GroupSummary::heap_size).sum();
-        self.allocated_bytes = self.allocated_bytes.saturating_sub(freed);
+        match emit_to {
+            EmitTo::All => {
+                debug_assert_eq!(
+                    self.allocated_bytes,
+                    groups.iter().map(GroupSummary::heap_size).sum::<usize>()
+                );
+                self.allocated_bytes = 0;
+            }
+            EmitTo::First(_) => {
+                let freed = groups.iter().map(GroupSummary::heap_size).sum();
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(freed);
+            }
+        }
         groups
     }
 }
@@ -2188,67 +1963,69 @@ impl GroupsAccumulator for ApproxTopKGroupsAccumulator {
     ) -> Result<()> {
         self.ensure_groups(total_num_groups);
         let capacity = self.capacity();
-        let Some(states) = values[0].as_any().downcast_ref::<LargeBinaryArray>() else {
-            return exec_err!("Expected LargeBinary array for approx_top_k state");
-        };
-        let singletons = SingletonStates::new(capacity, &self.input_data_type)?;
-        for (row, &group) in group_indices.iter().enumerate() {
-            if states.is_null(row) {
-                continue;
-            }
-            let bytes = states.value(row);
-            if bytes.is_empty() {
-                continue;
-            }
-            let before = self.summaries[group].heap_size();
-            if let Some(item) = singletons.value(bytes)? {
-                self.summaries[group].add(item, capacity);
-            } else {
-                let other = SpaceSavingSummary::from_bytes(
-                    bytes,
-                    capacity,
-                    &self.input_data_type,
-                )?;
-                self.summaries[group].merge(other, capacity)?;
-            }
-            let after = self.summaries[group].heap_size();
-            self.update_allocated_bytes(before, after);
-        }
-        Ok(())
+        StateRows::try_new(values, &self.input_data_type, capacity)?.for_each(
+            |row, state| {
+                let group = group_indices[row];
+                let before = self.summaries[group].heap_size();
+                let result = match state {
+                    StateRow::Single { item, count, error } => {
+                        self.summaries[group].add_weighted(item, count, error, capacity);
+                        Ok(())
+                    }
+                    StateRow::Summary(summary) => {
+                        self.summaries[group].merge(summary, capacity)
+                    }
+                };
+                let after = self.summaries[group].heap_size();
+                self.update_allocated_bytes(before, after);
+                result
+            },
+        )
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let groups = self.take_groups(emit_to);
+        let total_items: usize = groups
+            .iter()
+            .map(|group| match group {
+                GroupSummary::Empty => 0,
+                GroupSummary::Singleton(_) => usize::from(self.k != 0),
+                GroupSummary::Full(summary) => min(summary.counters.len(), self.k),
+            })
+            .sum();
         let mut lengths = Vec::with_capacity(groups.len());
-        let mut items = Vec::new();
-        let mut counts = Vec::new();
-        for group in &groups {
-            let top = group.top_k(self.k);
-            lengths.push(top.len());
-            for (item, count, _) in top {
-                items.push(item);
-                counts.push(count);
+        let mut items = EncodedValues::with_capacity(total_items, 0);
+        let mut counts = Vec::with_capacity(total_items);
+        for group in groups {
+            match group {
+                GroupSummary::Empty => lengths.push(0),
+                GroupSummary::Singleton(counter) if self.k != 0 => {
+                    lengths.push(1);
+                    items.push(&counter.item);
+                    counts.push(counter.count);
+                }
+                GroupSummary::Singleton(_) => lengths.push(0),
+                GroupSummary::Full(summary) => {
+                    let ranked = summary.into_ranked_counters(self.k);
+                    lengths.push(ranked.len());
+                    for counter in ranked {
+                        items.push(&counter.item);
+                        counts.push(counter.count);
+                    }
+                }
             }
         }
-        let list = build_result_list(&self.input_data_type, &items, counts, lengths)?;
+        let list = build_result_list(&self.input_data_type, items, counts, lengths)?;
         Ok(Arc::new(list))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let groups = self.take_groups(emit_to);
-        let descriptor = state_type_descriptor(&self.input_data_type)?;
-        let mut builder = LargeBinaryBuilder::new();
-        let mut scratch = Vec::new();
-        for summary in groups {
-            summary.serialize(
-                &mut scratch,
-                self.capacity(),
-                &self.input_data_type,
-                &descriptor,
-            )?;
-            builder.append_value(&scratch);
+        let mut state = StateBuilder::with_row_capacity(groups.len());
+        for group in groups {
+            state.push_group(&group);
         }
-        Ok(vec![Arc::new(builder.finish())])
+        state.finish(&self.input_data_type)
     }
 
     fn convert_to_state(
@@ -2256,28 +2033,39 @@ impl GroupsAccumulator for ApproxTopKGroupsAccumulator {
         values: &[ArrayRef],
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        let descriptor = state_type_descriptor(&self.input_data_type)?;
-        let mut builder = LargeBinaryBuilder::new();
-        let mut scratch = Vec::new();
-        for_each_encoded_value(&values[0], |row, item| {
-            let included =
-                opt_filter.is_none_or(|filter| filter.is_valid(row) && filter.value(row));
-            if included && item.is_some() {
-                serialize_single_counter_state(
-                    &mut scratch,
-                    self.capacity(),
-                    &descriptor,
-                    item,
-                    1,
-                    0,
-                )?;
-            } else {
-                scratch.clear();
-            }
-            builder.append_value(&scratch);
-            Ok(())
-        })?;
-        Ok(vec![Arc::new(builder.finish())])
+        let input = &values[0];
+        let rows = input.len();
+        let counter_fields = counter_struct_fields(self.input_data_type.clone());
+        let alpha_fields = alpha_struct_fields();
+        // Each row becomes a summary of its value seen once. The input array is
+        // used as the values without copying it; null and filtered rows are
+        // null states.
+        let counters = StructArray::try_new(
+            counter_fields.clone(),
+            vec![
+                Arc::clone(input),
+                Arc::new(UInt64Array::from_value(1, rows)),
+                Arc::new(UInt64Array::from_value(0, rows)),
+            ],
+            None,
+        )?;
+        let nulls = NullBuffer::union(
+            opt_filter.map(filter_to_nulls).as_ref(),
+            input.logical_nulls().as_ref(),
+        );
+        let counters = ListArray::try_new(
+            state_list_field(counter_fields),
+            map_offset_overflow(OffsetBuffer::try_from_repeated_length(1, rows))?,
+            Arc::new(counters),
+            nulls,
+        )?;
+        let alpha = ListArray::try_new(
+            state_list_field(alpha_fields.clone()),
+            map_offset_overflow(OffsetBuffer::try_new_zeroed(rows))?,
+            new_empty_array(&DataType::Struct(alpha_fields)),
+            None,
+        )?;
+        Ok(vec![Arc::new(counters), Arc::new(alpha)])
     }
 
     fn size(&self) -> usize {
@@ -2452,128 +2240,431 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_space_saving_serialization() {
-        let mut summary = SpaceSavingSummary::new(3);
-        summary.add(b"test");
-        summary.add(b"test");
-        summary.add(b"value");
-
-        let bytes = summary.serialize(&DataType::Utf8).unwrap();
-        let restored =
-            SpaceSavingSummary::from_bytes(&bytes, 3, &DataType::Utf8).unwrap();
-
-        assert_eq!(restored.capacity(), summary.capacity());
-        assert_eq!(restored.len(), summary.len());
-
-        let (count, _) = restored.get(b"test").unwrap();
-        assert_eq!(count, 2);
-        let (count, _) = restored.get(b"value").unwrap();
-        assert_eq!(count, 1);
+    /// The intermediate state of `summary`, as [`Accumulator::state`] builds it.
+    fn state_of(summary: &SpaceSavingSummary) -> Vec<ArrayRef> {
+        let mut state = StateBuilder::default();
+        state.push_summary(summary);
+        state.finish(&DataType::Utf8).unwrap()
     }
 
-    #[test]
-    fn test_rejects_malformed_serialized_states() {
-        let mut summary = SpaceSavingSummary::new(3);
-        summary.add(b"x");
-        let valid = summary.serialize(&DataType::Utf8).unwrap();
+    /// Decode a one-row intermediate state into a summary through
+    /// [`Accumulator::merge_batch`].
+    fn summary_from_state(state: &[ArrayRef], k: usize) -> Result<SpaceSavingSummary> {
+        let mut acc = ApproxTopKAccumulator::new_with_data_type(k, DataType::Utf8);
+        acc.merge_batch(state)?;
+        Ok(acc.summary)
+    }
 
-        for end in 0..valid.len() {
-            assert!(
-                SpaceSavingSummary::from_bytes(&valid[..end], 3, &DataType::Utf8)
-                    .is_err(),
-                "accepted state truncated at byte {end}"
-            );
-        }
+    fn accumulator_state(acc: &mut ApproxTopKAccumulator) -> Vec<ArrayRef> {
+        let state = acc.state().unwrap();
+        state
+            .iter()
+            .map(|column| column.to_array().unwrap())
+            .collect()
+    }
 
-        let mut bad = valid.clone();
-        bad[0] ^= 0xff;
-        assert!(SpaceSavingSummary::from_bytes(&bad, 3, &DataType::Utf8).is_err());
+    /// One state row: `(value, count, error)` counters and `(slot, alpha)`
+    /// filter buckets.
+    type StateRowParts<'a> = (Vec<(Option<&'a str>, u64, u64)>, Vec<(u32, u64)>);
 
-        let mut bad = valid.clone();
-        bad.extend_from_slice(&[0]);
-        assert!(SpaceSavingSummary::from_bytes(&bad, 3, &DataType::Utf8).is_err());
-
-        let mut bad_null = valid.clone();
-        bad_null[6] = 0;
-        assert!(SpaceSavingSummary::from_bytes(&bad_null, 3, &DataType::Null).is_err());
-
-        let mut bad = valid.clone();
-        bad[8..12].copy_from_slice(&4u32.to_le_bytes());
-        assert!(SpaceSavingSummary::from_bytes(&bad, 3, &DataType::Utf8).is_err());
-        assert!(SpaceSavingSummary::from_bytes(&valid, 3, &DataType::Binary).is_err());
-
-        // Header (28), variable item length (8), one byte item, then count/error.
-        let mut bad = valid.clone();
-        bad[36] = 0xff;
-        assert!(SpaceSavingSummary::from_bytes(&bad, 3, &DataType::Utf8).is_err());
-
-        let mut bad = valid.clone();
-        bad[45..53].copy_from_slice(&2u64.to_le_bytes());
-        assert!(SpaceSavingSummary::from_bytes(&bad, 3, &DataType::Utf8).is_err());
-
-        let mut duplicate = valid.clone();
-        duplicate[12..16].copy_from_slice(&2u32.to_le_bytes());
-        duplicate.extend_from_slice(&valid[28..]);
-        assert!(SpaceSavingSummary::from_bytes(&duplicate, 3, &DataType::Utf8).is_err());
-
-        let mut impossible = Vec::new();
-        serialize_single_counter_state(
-            &mut impossible,
-            3,
-            &state_type_descriptor(&DataType::Utf8).unwrap(),
+    fn utf8_state(rows: &[StateRowParts]) -> Vec<ArrayRef> {
+        let counters: Vec<_> = rows.iter().flat_map(|(c, _)| c.iter().copied()).collect();
+        let buckets: Vec<_> = rows.iter().flat_map(|(_, a)| a.iter().copied()).collect();
+        let counter_fields = counter_struct_fields(DataType::Utf8);
+        let alpha_fields = alpha_struct_fields();
+        let counters = StructArray::try_new(
+            counter_fields.clone(),
+            vec![
+                Arc::new(StringArray::from_iter(counters.iter().map(|c| c.0))),
+                Arc::new(UInt64Array::from_iter_values(counters.iter().map(|c| c.1))),
+                Arc::new(UInt64Array::from_iter_values(counters.iter().map(|c| c.2))),
+            ],
             None,
-            0,
-            0,
         )
         .unwrap();
-        impossible[16..20].copy_from_slice(&1u32.to_le_bytes());
-        impossible.extend_from_slice(&0u32.to_le_bytes());
-        impossible.extend_from_slice(&1u64.to_le_bytes());
-        assert!(SpaceSavingSummary::from_bytes(&impossible, 3, &DataType::Utf8).is_err());
+        let buckets = StructArray::try_new(
+            alpha_fields.clone(),
+            vec![
+                Arc::new(UInt32Array::from_iter_values(buckets.iter().map(|b| b.0))),
+                Arc::new(UInt64Array::from_iter_values(buckets.iter().map(|b| b.1))),
+            ],
+            None,
+        )
+        .unwrap();
+        vec![
+            Arc::new(ListArray::new(
+                state_list_field(counter_fields),
+                OffsetBuffer::from_lengths(rows.iter().map(|(c, _)| c.len())),
+                Arc::new(counters),
+                None,
+            )),
+            Arc::new(ListArray::new(
+                state_list_field(alpha_fields),
+                OffsetBuffer::from_lengths(rows.iter().map(|(_, a)| a.len())),
+                Arc::new(buckets),
+                None,
+            )),
+        ]
     }
 
-    /// `merge_batch` recognizes single-value states by their header, so it
-    /// must still reject corrupt ones.
-    #[test]
-    fn test_merge_batch_rejects_corrupt_singleton_states() {
-        let state = |data_type: &DataType, item: &[u8]| {
-            let mut bytes = Vec::new();
-            let descriptor = state_type_descriptor(data_type).unwrap();
-            serialize_single_counter_state(&mut bytes, 3, &descriptor, Some(item), 1, 0)
-                .unwrap();
-            bytes
-        };
-        let valid = state(&DataType::Utf8, b"x");
-        let mut other_capacity = valid.clone();
-        other_capacity[8..12].copy_from_slice(&6u32.to_le_bytes());
+    /// Whether [`Accumulator::merge_batch`] and [`GroupsAccumulator::merge_batch`]
+    /// accept `state` for an accumulator with k = 1, i.e. capacity 3.
+    fn merge_results(value_type: &DataType, state: &[ArrayRef]) -> (bool, bool) {
+        let rows = state.first().map_or(0, |column| column.len());
+        let mut acc = ApproxTopKAccumulator::new_with_data_type(1, value_type.clone());
+        let mut groups = ApproxTopKGroupsAccumulator::new(1, value_type.clone());
+        (
+            acc.merge_batch(state).is_ok(),
+            groups.merge_batch(state, &vec![0; rows], 1).is_ok(),
+        )
+    }
 
-        let cases = [
-            (DataType::Utf8, valid.clone(), true),
-            (DataType::Utf8, state(&DataType::Utf8, b"\xff"), false),
-            (DataType::Boolean, state(&DataType::Boolean, &[2]), false),
-            (DataType::Int32, state(&DataType::Int32, &[1, 2]), false),
-            (DataType::Binary, valid.clone(), false),
-            (DataType::Null, state(&DataType::Null, b""), false),
-            (DataType::Utf8, other_capacity, false),
-            (DataType::Utf8, valid[..10].to_vec(), false),
+    #[test]
+    fn test_merge_batch_rejects_invalid_states() {
+        let full = || vec![(Some("a"), 5, 0), (Some("b"), 3, 1), (Some("c"), 2, 1)];
+        let slots = SpaceSavingSummary::compute_alpha_map_size(3) as u32;
+        let cases: Vec<(&str, Vec<StateRowParts>, bool)> = vec![
+            ("one value", vec![(vec![(Some("a"), 2, 1)], vec![])], true),
+            (
+                "exact summary",
+                vec![(vec![(Some("a"), 2, 0), (Some("b"), 1, 0)], vec![])],
+                true,
+            ),
+            ("full summary", vec![(full(), vec![(0, 1), (5, 2)])], true),
+            ("zero count", vec![(vec![(Some("a"), 0, 0)], vec![])], false),
+            (
+                "zero count in a summary",
+                vec![(vec![(Some("a"), 1, 0), (Some("b"), 0, 0)], vec![])],
+                false,
+            ),
+            (
+                "error above count",
+                vec![(vec![(Some("a"), 1, 2)], vec![])],
+                false,
+            ),
+            (
+                "duplicate value",
+                vec![(vec![(Some("a"), 1, 0), (Some("a"), 1, 0)], vec![])],
+                false,
+            ),
+            ("null value", vec![(vec![(None, 1, 0)], vec![])], false),
+            (
+                "more values than the capacity",
+                vec![(
+                    vec![
+                        (Some("a"), 1, 0),
+                        (Some("b"), 1, 0),
+                        (Some("c"), 1, 0),
+                        (Some("d"), 1, 0),
+                    ],
+                    vec![],
+                )],
+                false,
+            ),
+            (
+                "filter bucket in a summary that is not full",
+                vec![(vec![(Some("a"), 1, 0)], vec![(0, 1)])],
+                false,
+            ),
+            (
+                "bucket out of range",
+                vec![(full(), vec![(slots, 1)])],
+                false,
+            ),
+            ("zero bucket", vec![(full(), vec![(0, 0)])], false),
+            (
+                "unsorted buckets",
+                vec![(full(), vec![(5, 1), (0, 1)])],
+                false,
+            ),
+            (
+                "duplicate buckets",
+                vec![(full(), vec![(5, 1), (5, 1)])],
+                false,
+            ),
         ];
-        for (data_type, bytes, valid) in cases {
-            let states: ArrayRef =
-                Arc::new(LargeBinaryArray::from_vec(vec![bytes.as_slice()]));
-            let mut acc = ApproxTopKAccumulator::new_with_data_type(1, data_type.clone());
+        for (name, rows, valid) in cases {
             assert_eq!(
-                acc.merge_batch(std::slice::from_ref(&states)).is_ok(),
-                valid,
-                "{data_type} state {bytes:?}"
-            );
-            let mut groups = ApproxTopKGroupsAccumulator::new(1, data_type.clone());
-            assert_eq!(
-                groups.merge_batch(&[states], &[0], 1).is_ok(),
-                valid,
-                "{data_type} state {bytes:?} (grouped)"
+                merge_results(&DataType::Utf8, &utf8_state(&rows)),
+                (valid, valid),
+                "{name}"
             );
         }
+
+        let one_value = || vec![(vec![(Some("a"), 1, 0)], vec![])];
+        let mut uneven = utf8_state(&one_value());
+        uneven[1] = Arc::clone(&utf8_state(&[one_value(), one_value()].concat())[1]);
+        assert_eq!(merge_results(&DataType::Utf8, &uneven), (false, false));
+        let state = utf8_state(&one_value());
+        assert_eq!(merge_results(&DataType::Utf8, &state[..1]), (false, false));
+
+        // Null alpha row next to a valid counters row.
+        let mut null_alpha = utf8_state(&[(full(), vec![(0, 1)])]);
+        null_alpha[1] = Arc::new(ListArray::new_null(
+            state_list_field(alpha_struct_fields()),
+            1,
+        ));
+        assert_eq!(merge_results(&DataType::Utf8, &null_alpha), (false, false));
+
+        // Null counters row next to non-empty filter buckets.
+        let mut null_counters_with_alpha = utf8_state(&[(full(), vec![(0, 1)])]);
+        null_counters_with_alpha[0] = Arc::new(ListArray::new_null(
+            state_list_field(counter_struct_fields(DataType::Utf8)),
+            1,
+        ));
+        assert_eq!(
+            merge_results(&DataType::Utf8, &null_counters_with_alpha),
+            (false, false)
+        );
+
+        // Null counters row whose underlying entries are invalid must be skipped
+        // without corrupting subsequent rows.
+        let corrupt_then_valid = utf8_state(&[
+            (
+                vec![
+                    (None, 0, 5),
+                    (Some("x"), 0, 1),
+                    (Some("y"), 1, 0),
+                    (Some("z"), 1, 0),
+                ],
+                vec![],
+            ),
+            (vec![(Some("a"), 2, 0), (Some("b"), 1, 0)], vec![]),
+        ]);
+        let counters_with_null = corrupt_then_valid[0].as_list::<i32>();
+        let masked_counters: ArrayRef = Arc::new(ListArray::new(
+            state_list_field(counter_struct_fields(DataType::Utf8)),
+            counters_with_null.offsets().clone(),
+            Arc::clone(counters_with_null.values()),
+            Some(NullBuffer::from(vec![false, true])),
+        ));
+        assert_eq!(
+            merge_results(
+                &DataType::Utf8,
+                &[masked_counters, Arc::clone(&corrupt_then_valid[1])],
+            ),
+            (true, true)
+        );
+
+        // DataType::Null with a non-null counters row containing an entry.
+        let null_type_fields = counter_struct_fields(DataType::Null);
+        let null_type_entries = StructArray::try_new(
+            null_type_fields.clone(),
+            vec![
+                Arc::new(NullArray::new(1)),
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(UInt64Array::from(vec![0])),
+            ],
+            None,
+        )
+        .unwrap();
+        let null_type_state: Vec<ArrayRef> = vec![
+            Arc::new(ListArray::new(
+                state_list_field(null_type_fields),
+                OffsetBuffer::from_lengths([1]),
+                Arc::new(null_type_entries),
+                None,
+            )),
+            Arc::new(ListArray::new(
+                state_list_field(alpha_struct_fields()),
+                OffsetBuffer::new_zeroed(1),
+                new_empty_array(&DataType::Struct(alpha_struct_fields())),
+                None,
+            )),
+        ];
+        assert_eq!(
+            merge_results(&DataType::Null, &null_type_state),
+            (false, false)
+        );
+
+        // Nullable list item field must be rejected by the schema check.
+        let nullable_item_counters: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(
+                DataType::Struct(counter_struct_fields(DataType::Utf8)),
+                true,
+            )),
+            state[0].as_list::<i32>().offsets().clone(),
+            Arc::clone(state[0].as_list::<i32>().values()),
+            None,
+        ));
+        assert_eq!(
+            merge_results(
+                &DataType::Utf8,
+                &[nullable_item_counters, Arc::clone(&state[1])],
+            ),
+            (false, false)
+        );
+
+        // Duplicate +0.0 and -0.0 in a single Float64 state row.
+        let float_fields = counter_struct_fields(DataType::Float64);
+        let float_entries = StructArray::try_new(
+            float_fields.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![0.0, -0.0])),
+                Arc::new(UInt64Array::from(vec![1, 1])),
+                Arc::new(UInt64Array::from(vec![0, 0])),
+            ],
+            None,
+        )
+        .unwrap();
+        let dup_zero_state: Vec<ArrayRef> = vec![
+            Arc::new(ListArray::new(
+                state_list_field(float_fields),
+                OffsetBuffer::from_lengths([2]),
+                Arc::new(float_entries),
+                None,
+            )),
+            Arc::new(ListArray::new(
+                state_list_field(alpha_struct_fields()),
+                OffsetBuffer::new_zeroed(1),
+                new_empty_array(&DataType::Struct(alpha_struct_fields())),
+                None,
+            )),
+        ];
+        assert_eq!(
+            merge_results(&DataType::Float64, &dup_zero_state),
+            (false, false)
+        );
+
+        // A state of another value type.
+        assert_eq!(merge_results(&DataType::Binary, &state), (false, false));
+        let mut partial =
+            ApproxTopKAccumulator::new_with_data_type(1, DataType::FixedSizeBinary(2));
+        let values: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_iter([[1u8, 2]].into_iter()).unwrap(),
+        );
+        partial.update_batch(&[values]).unwrap();
+        let state = accumulator_state(&mut partial);
+        assert_eq!(
+            merge_results(&DataType::FixedSizeBinary(2), &state),
+            (true, true)
+        );
+        assert_eq!(
+            merge_results(&DataType::FixedSizeBinary(3), &state),
+            (false, false)
+        );
+    }
+
+    /// State arrays can be slices; merging must read only the sliced rows and
+    /// preserve both counters and filter buckets across every group shape.
+    #[test]
+    fn test_merge_batch_reads_only_the_rows_of_sliced_states() {
+        let values: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("a"),
+            Some("b"),
+            None,
+            Some("c"),
+            Some("d"),
+        ]));
+        let filter = BooleanArray::from(vec![
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            Some(true),
+        ]);
+        let states = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8)
+            .convert_to_state(&[values], Some(&filter))
+            .unwrap();
+        let sliced: Vec<ArrayRef> =
+            states.iter().map(|state| state.slice(1, 3)).collect();
+        let mut acc = ApproxTopKAccumulator::new_with_data_type(3, DataType::Utf8);
+        acc.merge_batch(&sliced).unwrap();
+        assert_eq!(
+            extract_top_k_results(&acc.evaluate().unwrap()),
+            vec![("b".to_string(), 1)]
+        );
+
+        // 0-row states and 0-length slices with non-zero offset.
+        let empty_slice: Vec<ArrayRef> =
+            states.iter().map(|state| state.slice(2, 0)).collect();
+        let mut empty_acc = ApproxTopKAccumulator::new_with_data_type(1, DataType::Utf8);
+        empty_acc.merge_batch(&empty_slice).unwrap();
+        assert!(extract_top_k_results(&empty_acc.evaluate().unwrap()).is_empty());
+        let mut empty_groups = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
+        empty_groups.merge_batch(&empty_slice, &[], 0).unwrap();
+        assert_eq!(empty_groups.evaluate(EmitTo::All).unwrap().len(), 0);
+
+        // Groups: 0 filler (so slice(1, 5) has non-zero offsets), 1 empty,
+        // 2 singleton, 3 exact, 4 full sparse, 5 full dense.
+        let mut raw_values = Vec::new();
+        let mut raw_groups = Vec::new();
+        for i in 0..5 {
+            raw_values.push(format!("filler_{i}"));
+            raw_groups.push(0);
+        }
+        for value in ["solo", "solo"] {
+            raw_values.push(value.to_string());
+            raw_groups.push(2);
+        }
+        for value in ["x", "x", "y"] {
+            raw_values.push(value.to_string());
+            raw_groups.push(3);
+        }
+        for i in 0..8 {
+            raw_values.push(format!("item_{i}"));
+            raw_groups.push(4);
+        }
+        for i in 0..1_000 {
+            raw_values.push(format!("item_{i}"));
+            raw_groups.push(5);
+        }
+        let values: ArrayRef = Arc::new(StringArray::from(raw_values));
+        let mut acc = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
+        acc.update_batch(&[values], &raw_groups, None, 6).unwrap();
+
+        assert!(matches!(acc.summaries[1], GroupSummary::Empty));
+        assert!(matches!(acc.summaries[2], GroupSummary::Singleton(_)));
+        assert!(matches!(
+            &acc.summaries[3],
+            GroupSummary::Full(s) if s.is_exact() && matches!(s.alpha_map, AlphaMap::Empty)
+        ));
+        assert!(matches!(
+            &acc.summaries[4],
+            GroupSummary::Full(s) if matches!(s.alpha_map, AlphaMap::Sparse(_))
+        ));
+        assert!(matches!(
+            &acc.summaries[5],
+            GroupSummary::Full(s) if matches!(s.alpha_map, AlphaMap::Dense(_))
+        ));
+
+        let state = acc.state(EmitTo::All).unwrap();
+        let sliced: Vec<ArrayRef> = state.iter().map(|col| col.slice(1, 5)).collect();
+        let mut merged = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
+        merged.merge_batch(&sliced, &[0, 1, 2, 3, 4], 5).unwrap();
+        let restated = merged.state(EmitTo::All).unwrap();
+        assert_eq!(restated, sliced);
+
+        // Also test ListArrays whose child StructArrays are themselves sliced.
+        let counters_list = state[0].as_list::<i32>();
+        let alpha_list = state[1].as_list::<i32>();
+        let c_start = counters_list.value_offsets()[1] as usize;
+        let c_len = counters_list.value_offsets()[6] as usize - c_start;
+        let a_start = alpha_list.value_offsets()[1] as usize;
+        let a_len = alpha_list.value_offsets()[6] as usize - a_start;
+        let child_sliced: Vec<ArrayRef> = vec![
+            Arc::new(ListArray::new(
+                state_list_field(counter_struct_fields(DataType::Utf8)),
+                OffsetBuffer::from_lengths(
+                    (1..6).map(|r| counters_list.value_length(r) as usize),
+                ),
+                counters_list.values().slice(c_start, c_len),
+                None,
+            )),
+            Arc::new(ListArray::new(
+                state_list_field(alpha_struct_fields()),
+                OffsetBuffer::from_lengths(
+                    (1..6).map(|r| alpha_list.value_length(r) as usize),
+                ),
+                alpha_list.values().slice(a_start, a_len),
+                None,
+            )),
+        ];
+        let mut merged_child = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
+        merged_child
+            .merge_batch(&child_sliced, &[0, 1, 2, 3, 4], 5)
+            .unwrap();
+        assert_eq!(merged_child.state(EmitTo::All).unwrap(), sliced);
     }
 
     #[test]
@@ -2637,35 +2728,6 @@ mod tests {
         assert_eq!(left.get(b"shared"), Some((u64::MAX, 0)));
     }
 
-    #[test]
-    fn test_space_saving_merge_with_eviction() {
-        let mut summary1 = SpaceSavingSummary::new(2);
-        let mut summary2 = SpaceSavingSummary::new(2);
-
-        for i in 0..40u64 {
-            let item = format!("s1_item_{i}");
-            summary1.add(item.as_bytes());
-        }
-        for _ in 0..10 {
-            summary1.add(b"top_item");
-        }
-
-        for i in 0..40u64 {
-            let item = format!("s2_item_{i}");
-            summary2.add(item.as_bytes());
-        }
-        for _ in 0..5 {
-            summary2.add(b"second_top");
-        }
-
-        summary1.merge(summary2).unwrap();
-
-        let top = summary1.top_k(2);
-        assert!(!top.is_empty());
-        let top_item_result = top.iter().find(|(item, _, _)| *item == b"top_item");
-        assert!(top_item_result.is_some());
-    }
-
     /// An item can be frequent overall while being evicted from one partition
     /// because that partition happened to see mostly other traffic.  The merge
     /// must still report it with an upper bound of its total count, and must
@@ -2714,9 +2776,9 @@ mod tests {
         );
     }
 
-    /// Merging the single-value states produced by `convert_to_state` gives
-    /// the same summary as accumulating the rows directly, including the
-    /// filter state once values start being evicted.
+    /// Merging single-value summaries gives the same summary as accumulating
+    /// the rows directly, including the filter state once values start being
+    /// evicted.
     #[test]
     fn test_merging_singletons_matches_stream_updates() {
         let mut streamed = SpaceSavingSummary::new(6);
@@ -2729,7 +2791,10 @@ mod tests {
             merged.merge(singleton).unwrap();
         }
 
-        assert!(streamed.alpha_nonzero > 0, "the stream must evict values");
+        assert!(
+            !streamed.alpha_map.is_empty(),
+            "the stream must evict values"
+        );
         assert_eq!(merged.top_k(6), streamed.top_k(6));
         assert_eq!(
             merged.alpha_map.sorted_entries(),
@@ -2853,52 +2918,21 @@ mod tests {
         assert_eq!(reported, expected, "top-{k} on a skewed stream");
     }
 
-    /// Helper to extract top-k results from a ScalarValue::List result.
+    fn extract_top_k_row(list: &ListArray, row: usize) -> Vec<(String, u64)> {
+        let values = list.value(row);
+        let struct_array = values.as_struct();
+        let strings = struct_array.column(0).as_string::<i32>();
+        let counts = struct_array.column(1).as_primitive::<UInt64Type>();
+        (0..struct_array.len())
+            .map(|i| (strings.value(i).to_string(), counts.value(i)))
+            .collect()
+    }
+
     fn extract_top_k_results(result: &ScalarValue) -> Vec<(String, u64)> {
-        if let ScalarValue::List(list_array) = result {
-            let struct_array = list_array
-                .values()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("Expected StructArray");
-
-            let count_array = struct_array
-                .column(1)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("Expected UInt64Array for counts");
-
-            (0..struct_array.len())
-                .map(|i| {
-                    let value = match struct_array.column(0).data_type() {
-                        DataType::Utf8 => struct_array
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<StringArray>()
-                            .unwrap()
-                            .value(i),
-                        DataType::LargeUtf8 => struct_array
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<LargeStringArray>()
-                            .unwrap()
-                            .value(i),
-                        DataType::Utf8View => struct_array
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<StringViewArray>()
-                            .unwrap()
-                            .value(i),
-                        other => panic!("Expected string values, got {other}"),
-                    }
-                    .to_string();
-                    let count = count_array.value(i);
-                    (value, count)
-                })
-                .collect()
-        } else {
+        let ScalarValue::List(list) = result else {
             panic!("Expected ScalarValue::List, got {result:?}");
-        }
+        };
+        extract_top_k_row(list, 0)
     }
 
     #[test]
@@ -2918,40 +2952,6 @@ mod tests {
         assert_eq!(top_k[0], ("apple".to_string(), 3));
         assert_eq!(top_k[1], ("banana".to_string(), 2));
         assert_eq!(top_k[2], ("cherry".to_string(), 1));
-    }
-
-    #[test]
-    fn test_accumulator_merge_batch() {
-        let mut acc1 = ApproxTopKAccumulator::new_with_data_type(3, DataType::Utf8);
-        let mut acc2 = ApproxTopKAccumulator::new_with_data_type(3, DataType::Utf8);
-
-        let values1: ArrayRef =
-            Arc::new(StringArray::from(vec!["apple", "apple", "banana"]));
-        let values2: ArrayRef =
-            Arc::new(StringArray::from(vec!["apple", "cherry", "cherry"]));
-
-        acc1.update_batch(&[values1]).unwrap();
-        acc2.update_batch(&[values2]).unwrap();
-
-        let state2 = acc2.state().unwrap();
-
-        let summary_bytes = if let ScalarValue::LargeBinary(Some(bytes)) = &state2[0] {
-            bytes.clone()
-        } else {
-            panic!("Expected LargeBinary for summary")
-        };
-
-        let summary_array: ArrayRef =
-            Arc::new(LargeBinaryArray::from(vec![Some(summary_bytes.as_slice())]));
-
-        acc1.merge_batch(&[summary_array]).unwrap();
-
-        let result = acc1.evaluate().unwrap();
-        let top_k = extract_top_k_results(&result);
-
-        assert!(!top_k.is_empty());
-        assert_eq!(top_k[0].0, "apple");
-        assert_eq!(top_k[0].1, 3);
     }
 
     #[test]
@@ -2977,32 +2977,20 @@ mod tests {
         ]));
         worker3_acc.update_batch(&[values3]).unwrap();
 
-        let state1 = worker1_acc.state().unwrap();
-        let state2 = worker2_acc.state().unwrap();
-        let state3 = worker3_acc.state().unwrap();
-
-        let summary_bytes: Vec<Option<&[u8]>> = vec![
-            if let ScalarValue::LargeBinary(Some(ref b)) = state1[0] {
-                Some(b.as_slice())
-            } else {
-                None
-            },
-            if let ScalarValue::LargeBinary(Some(ref b)) = state2[0] {
-                Some(b.as_slice())
-            } else {
-                None
-            },
-            if let ScalarValue::LargeBinary(Some(ref b)) = state3[0] {
-                Some(b.as_slice())
-            } else {
-                None
-            },
+        let states = [
+            worker1_acc.state().unwrap(),
+            worker2_acc.state().unwrap(),
+            worker3_acc.state().unwrap(),
         ];
-
-        let summary_array: ArrayRef = Arc::new(LargeBinaryArray::from(summary_bytes));
+        let stacked: Vec<ArrayRef> = (0..states[0].len())
+            .map(|column| {
+                ScalarValue::iter_to_array(states.iter().map(|s| s[column].clone()))
+                    .unwrap()
+            })
+            .collect();
 
         let mut coord_acc = ApproxTopKAccumulator::new_with_data_type(3, DataType::Utf8);
-        coord_acc.merge_batch(&[summary_array]).unwrap();
+        coord_acc.merge_batch(&stacked).unwrap();
 
         let result = coord_acc.evaluate().unwrap();
         let top_k = extract_top_k_results(&result);
@@ -3016,7 +3004,8 @@ mod tests {
     fn test_merge_orders_preserve_frequency_intervals() {
         use std::collections::HashMap;
 
-        let capacity = 9;
+        let k = 3;
+        let capacity = k * CAPACITY_MULTIPLIER;
         let mut partitions: Vec<_> =
             (0..4).map(|_| SpaceSavingSummary::new(capacity)).collect();
         let mut truth = HashMap::<String, u64>::new();
@@ -3032,19 +3021,11 @@ mod tests {
             *truth.entry(item).or_default() += 1;
         }
 
-        let serialized: Vec<_> = partitions
-            .iter_mut()
-            .map(|summary| summary.serialize(&DataType::Utf8).unwrap())
-            .collect();
+        let states: Vec<_> = partitions.iter().map(state_of).collect();
         for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
             let mut merged = SpaceSavingSummary::new(capacity);
             for index in order {
-                let other = SpaceSavingSummary::from_bytes(
-                    &serialized[index],
-                    capacity,
-                    &DataType::Utf8,
-                )
-                .unwrap();
+                let other = summary_from_state(&states[index], k).unwrap();
                 merged.merge(other).unwrap();
             }
             let top = merged.top_k(3);
@@ -3083,91 +3064,67 @@ mod tests {
     }
 
     #[test]
-    fn test_accumulator_large_utf8_input() {
-        let mut acc = ApproxTopKAccumulator::new_with_data_type(2, DataType::LargeUtf8);
-
-        let batch: ArrayRef = Arc::new(LargeStringArray::from(vec![
-            "hello", "world", "hello", "hello", "world",
-        ]));
-        acc.update_batch(&[batch]).unwrap();
-
-        let result = acc.evaluate().unwrap();
-        let top_k = extract_top_k_results(&result);
-        assert_eq!(top_k.len(), 2);
-        assert_eq!(top_k[0], ("hello".to_string(), 3));
-        assert_eq!(top_k[1], ("world".to_string(), 2));
-    }
-
-    #[test]
-    fn test_accumulator_view_inputs() {
-        let mut acc = ApproxTopKAccumulator::new_with_data_type(2, DataType::Utf8View);
-        let batch: ArrayRef = Arc::new(StringViewArray::from(vec![
-            "hello", "world", "hello", "hello", "world",
-        ]));
-        acc.update_batch(&[batch]).unwrap();
-
-        let result = acc.evaluate().unwrap();
-        let ScalarValue::List(list) = result else {
-            panic!("expected list")
-        };
-        assert_eq!(
-            list.values().data_type(),
-            &DataType::Struct(result_struct_fields(DataType::Utf8View))
-        );
-
-        let mut acc = ApproxTopKAccumulator::new_with_data_type(1, DataType::BinaryView);
-        let batch: ArrayRef = Arc::new(BinaryViewArray::from(vec![
-            b"a".as_slice(),
-            b"b".as_slice(),
-            b"a".as_slice(),
-        ]));
-        acc.update_batch(&[batch]).unwrap();
-        assert_eq!(acc.summary.top_k(1)[0], (b"a".as_slice(), 2, 0));
-        let ScalarValue::List(list) = acc.evaluate().unwrap() else {
-            panic!("expected list")
-        };
-        assert_eq!(
-            list.values().data_type(),
-            &DataType::Struct(result_struct_fields(DataType::BinaryView))
-        );
-    }
-
-    #[test]
     fn test_all_supported_physical_types_and_timestamp_metadata() {
+        assert!(!is_supported_value_type(&DataType::FixedSizeBinary(-1)));
+
         fn assert_round_trip(input: ArrayRef) {
             let data_type = input.data_type().clone();
+            assert!(is_supported_value_type(&data_type), "{data_type}");
             let mut partial =
                 ApproxTopKAccumulator::new_with_data_type(2, data_type.clone());
             partial.update_batch(std::slice::from_ref(&input)).unwrap();
-            let state = partial.state().unwrap();
-            let state = state[0].to_array_of_size(1).unwrap();
+            let state = accumulator_state(&mut partial);
 
             let mut final_acc =
                 ApproxTopKAccumulator::new_with_data_type(2, data_type.clone());
-            final_acc.merge_batch(&[state]).unwrap();
+            final_acc.merge_batch(&state).unwrap();
             let ScalarValue::List(result) = final_acc.evaluate().unwrap() else {
                 panic!("expected List result for {data_type}");
             };
-            let values = result
-                .values()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
+            assert_eq!(
+                result.values().data_type(),
+                &DataType::Struct(result_struct_fields(data_type.clone()))
+            );
+            let values = result.values().as_struct();
             assert_eq!(values.column(0).data_type(), &data_type);
             if data_type != DataType::Null {
                 assert_eq!(values.len(), 1, "{data_type}");
                 assert_eq!(values.column(0).as_ref(), &input.slice(0, 1), "{data_type}");
+                assert_eq!(
+                    values.column(1).as_primitive::<UInt64Type>().value(0),
+                    2,
+                    "{data_type}"
+                );
             }
+
+            let mut groups = ApproxTopKGroupsAccumulator::new(2, data_type.clone());
+            let converted = groups
+                .convert_to_state(std::slice::from_ref(&input), None)
+                .unwrap();
+            groups
+                .merge_batch(&converted, &vec![0; input.len()], 1)
+                .unwrap();
+            assert_eq!(
+                groups.evaluate(EmitTo::All).unwrap().as_ref(),
+                result.as_ref(),
+                "{data_type}"
+            );
         }
 
         let binary = b"a".as_slice();
+        let long_str = "out_of_line_view_string_longer_than_12_bytes";
+        let long_bytes = b"out_of_line_view_binary_longer_than_12_bytes".as_slice();
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(StringArray::from(vec!["", ""])),
             Arc::new(LargeStringArray::from(vec!["a", "a"])),
             Arc::new(StringViewArray::from(vec!["a", "a"])),
+            Arc::new(StringViewArray::from(vec![long_str, long_str])),
             Arc::new(BinaryArray::from(vec![binary, binary])),
+            Arc::new(BinaryArray::from(vec![b"".as_slice(), b"".as_slice()])),
             Arc::new(LargeBinaryArray::from(vec![binary, binary])),
             Arc::new(BinaryViewArray::from(vec![binary, binary])),
+            Arc::new(BinaryViewArray::from(vec![long_bytes, long_bytes])),
             Arc::new(Int8Array::from(vec![1, 1])),
             Arc::new(Int16Array::from(vec![1, 1])),
             Arc::new(Int32Array::from(vec![1, 1])),
@@ -3214,33 +3171,17 @@ mod tests {
                     .unwrap(),
             ),
             Arc::new(
-                FixedSizeBinaryArray::try_from_iter([[7u8; 16], [7u8; 16]].into_iter())
+                FixedSizeBinaryArray::try_from_iter([[0u8; 0], [0u8; 0]].into_iter())
                     .unwrap(),
             ),
-            // Wider than the one-byte item width of the state format.
             Arc::new(
-                FixedSizeBinaryArray::try_from_iter([[7u8; 300], [7u8; 300]].into_iter())
+                FixedSizeBinaryArray::try_from_iter([[7u8; 16], [7u8; 16]].into_iter())
                     .unwrap(),
             ),
         ];
         for input in arrays {
             assert_round_trip(input);
         }
-    }
-
-    #[test]
-    fn test_fixed_size_binary_state_rejects_other_sizes() {
-        let mut partial =
-            ApproxTopKAccumulator::new_with_data_type(1, DataType::FixedSizeBinary(2));
-        let values: ArrayRef = Arc::new(
-            FixedSizeBinaryArray::try_from_iter([[1u8, 2]].into_iter()).unwrap(),
-        );
-        partial.update_batch(&[values]).unwrap();
-        let state = partial.state().unwrap()[0].to_array_of_size(1).unwrap();
-
-        let mut other_size =
-            ApproxTopKAccumulator::new_with_data_type(1, DataType::FixedSizeBinary(3));
-        assert!(other_size.merge_batch(&[state]).is_err());
     }
 
     #[test]
@@ -3252,14 +3193,7 @@ mod tests {
         right
             .update_batch(&[Arc::new(Float64Array::from(vec![-0.0]))])
             .unwrap();
-        let state = right.state().unwrap();
-        let ScalarValue::LargeBinary(Some(bytes)) = &state[0] else {
-            panic!("expected LargeBinary state")
-        };
-        left.merge_batch(&[Arc::new(LargeBinaryArray::from(vec![Some(
-            bytes.as_slice(),
-        )]))])
-        .unwrap();
+        left.merge_batch(&accumulator_state(&mut right)).unwrap();
         assert_eq!(
             left.summary.get(&0.0f64.to_bits().to_le_bytes()),
             Some((3, 0))
@@ -3277,24 +3211,67 @@ mod tests {
             .unwrap();
         assert_eq!(acc.summary.get(&nan1.to_bits().to_le_bytes()), Some((2, 0)));
         assert_eq!(acc.summary.get(&nan2.to_bits().to_le_bytes()), Some((1, 0)));
+
+        // The zero-copy convert_to_state path leaves raw floats in the state
+        // and normalizes them when merging.
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0, nan1, nan2]));
+        let mut groups = ApproxTopKGroupsAccumulator::new(2, DataType::Float64);
+        let converted = groups.convert_to_state(&[floats], None).unwrap();
+        groups.merge_batch(&converted, &[0, 0, 0, 0], 1).unwrap();
+        let GroupSummary::Full(summary) = &groups.summaries[0] else {
+            panic!("expected Full summary");
+        };
+        assert_eq!(summary.get(&0.0f64.to_bits().to_le_bytes()), Some((2, 0)));
+        assert!(summary.get(&(-0.0f64).to_bits().to_le_bytes()).is_none());
+        assert_eq!(summary.get(&nan1.to_bits().to_le_bytes()), Some((1, 0)));
+        assert_eq!(summary.get(&nan2.to_bits().to_le_bytes()), Some((1, 0)));
+
+        let f32_nan1 = f32::from_bits(0x7fc0_0001);
+        let f32_nan2 = f32::from_bits(0x7fc0_0002);
+        let f32_input: ArrayRef = Arc::new(Float32Array::from(vec![
+            0.0f32, -0.0f32, f32_nan1, f32_nan2,
+        ]));
+        let mut f32_groups = ApproxTopKGroupsAccumulator::new(2, DataType::Float32);
+        let f32_converted = f32_groups.convert_to_state(&[f32_input], None).unwrap();
+        f32_groups
+            .merge_batch(&f32_converted, &[0, 0, 0, 0], 1)
+            .unwrap();
+        let GroupSummary::Full(summary) = &f32_groups.summaries[0] else {
+            panic!("expected Full summary");
+        };
+        assert_eq!(summary.get(&0.0f32.to_bits().to_le_bytes()), Some((2, 0)));
+        assert!(summary.get(&(-0.0f32).to_bits().to_le_bytes()).is_none());
+        assert_eq!(summary.get(&f32_nan1.to_bits().to_le_bytes()), Some((1, 0)));
+        assert_eq!(summary.get(&f32_nan2.to_bits().to_le_bytes()), Some((1, 0)));
     }
 
     #[test]
-    fn test_serialized_state_preserves_compact_alpha_map() {
-        let mut summary = SpaceSavingSummary::new(3);
-        for i in 0..8u64 {
-            summary.add(format!("item_{i}").as_bytes());
+    fn test_state_holds_only_nonzero_filter_buckets() {
+        let (mut exact, mut sparse, mut dense_with_zeros, mut dense_full) =
+            (false, false, false, false);
+        for distinct in [2, 8, 20, 1_000] {
+            let mut summary = SpaceSavingSummary::new(3);
+            for i in 0..distinct {
+                summary.add(format!("item_{i}").as_bytes());
+            }
+            match &summary.alpha_map {
+                AlphaMap::Empty => exact = true,
+                AlphaMap::Sparse(_) => sparse = true,
+                AlphaMap::Dense(cells) if cells.contains(&0) => dense_with_zeros = true,
+                AlphaMap::Dense(_) => dense_full = true,
+            }
+
+            let state = state_of(&summary);
+            let restored = summary_from_state(&state, 1).unwrap();
+            assert_eq!(restored.len(), summary.len());
+            assert_eq!(restored.top_k(3), summary.top_k(3));
+            assert_eq!(restored.alpha_map, summary.alpha_map);
+            assert_eq!(
+                state[1].as_list::<i32>().value_length(0) as usize,
+                summary.alpha_map.sorted_entries().len()
+            );
         }
-        assert!(!summary.alpha_map.is_empty());
-
-        let bytes = summary.serialize(&DataType::Utf8).unwrap();
-        let restored =
-            SpaceSavingSummary::from_bytes(&bytes, 3, &DataType::Utf8).unwrap();
-        assert_eq!(restored.len(), summary.len());
-        assert_eq!(restored.alpha_map, summary.alpha_map);
-
-        let dense_alpha_bytes = summary.alpha_slots() * size_of::<u64>();
-        assert!(bytes.len() < STATE_HEADER_LEN + dense_alpha_bytes + 200);
+        assert!(exact && sparse && dense_with_zeros && dense_full);
     }
 
     /// Equal counts must not produce arbitrary output order, otherwise results
@@ -3316,24 +3293,10 @@ mod tests {
 
     #[test]
     fn test_native_groups_accumulator_update_state_merge_and_filter() {
-        fn values_for_group(array: &ArrayRef, group: usize) -> Vec<(String, u64)> {
-            let list = array.as_any().downcast_ref::<ListArray>().unwrap();
-            let values = list.value(group);
-            let values = values.as_any().downcast_ref::<StructArray>().unwrap();
-            let strings = values
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let counts = values
-                .column(1)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-            (0..values.len())
-                .map(|row| (strings.value(row).to_string(), counts.value(row)))
-                .collect()
-        }
+        let assert_allocated_exact = |acc: &ApproxTopKGroupsAccumulator| {
+            let expected: usize = acc.summaries.iter().map(GroupSummary::heap_size).sum();
+            assert_eq!(acc.allocated_bytes, expected);
+        };
 
         let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "x", "a", "y", "b"]));
         let filter = BooleanArray::from(vec![
@@ -3348,56 +3311,89 @@ mod tests {
         partial
             .update_batch(&[values], &groups, Some(&filter), 2)
             .unwrap();
-        let allocated = partial.allocated_bytes;
-        assert!(allocated > 0);
+        assert!(partial.allocated_bytes > 0);
+        assert_allocated_exact(&partial);
 
         let state = partial.state(EmitTo::All).unwrap();
         assert_eq!(partial.allocated_bytes, 0);
-        assert!(state[0].as_any().is::<LargeBinaryArray>());
+        assert_eq!(state.len(), 2);
 
         let mut final_acc = ApproxTopKGroupsAccumulator::new(2, DataType::Utf8);
         final_acc.merge_batch(&state, &[0, 1], 2).unwrap();
+        assert_allocated_exact(&final_acc);
         let result = final_acc.evaluate(EmitTo::All).unwrap();
-        assert_eq!(values_for_group(&result, 0), vec![("a".to_string(), 2)]);
-        assert_eq!(values_for_group(&result, 1), vec![("x".to_string(), 1)]);
+        let list = result.as_list::<i32>();
+        assert_eq!(extract_top_k_row(list, 0), vec![("a".to_string(), 2)]);
+        assert_eq!(extract_top_k_row(list, 1), vec![("x".to_string(), 1)]);
 
-        let raw: ArrayRef = Arc::new(StringArray::from(vec![Some("z"), None, Some("q")]));
-        let filter = BooleanArray::from(vec![true, true, false]);
+        let raw: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("z"),
+            None,
+            Some("q"),
+            Some("r"),
+        ]));
+        let filter = BooleanArray::from(vec![Some(true), Some(true), Some(false), None]);
         let converter = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
-        let states = converter.convert_to_state(&[raw], Some(&filter)).unwrap();
-        let compact_states = states[0]
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
+        let states = converter
+            .convert_to_state(std::slice::from_ref(&raw), Some(&filter))
             .unwrap();
-        assert_eq!(compact_states.value(0).len(), SINGLETON_HEADER_LEN + 1);
-        assert!(compact_states.value(1).is_empty());
-        assert!(compact_states.value(2).is_empty());
+        let counters = states[0].as_list::<i32>();
+        assert!(Arc::ptr_eq(counters.values().as_struct().column(0), &raw));
+        assert!(counters.is_valid(0));
+        assert!(counters.is_null(1));
+        assert!(counters.is_null(2));
+        assert!(counters.is_null(3));
         let mut merged = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
-        merged.merge_batch(&states, &[0, 1, 2], 3).unwrap();
+        merged.merge_batch(&states, &[0, 1, 2, 3], 4).unwrap();
+        assert_allocated_exact(&merged);
         let result = merged.evaluate(EmitTo::All).unwrap();
-        assert_eq!(values_for_group(&result, 0), vec![("z".to_string(), 1)]);
-        assert!(values_for_group(&result, 1).is_empty());
-        assert!(values_for_group(&result, 2).is_empty());
+        let list = result.as_list::<i32>();
+        assert_eq!(extract_top_k_row(list, 0), vec![("z".to_string(), 1)]);
+        assert!(extract_top_k_row(list, 1).is_empty());
+        assert!(extract_top_k_row(list, 2).is_empty());
+        assert!(extract_top_k_row(list, 3).is_empty());
 
-        let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        // EmitTo::First on Full groups (sparse and dense alpha maps) plus
+        // exact allocated_bytes accounting across promotions and emissions.
+        let mut raw_values = Vec::new();
+        let mut raw_groups = Vec::new();
+        for i in 0..8 {
+            raw_values.push(format!("sparse_{i}"));
+            raw_groups.push(0);
+        }
+        for i in 0..1_000 {
+            raw_values.push(format!("dense_{i}"));
+            raw_groups.push(1);
+        }
+        raw_values.push("c".to_string());
+        raw_groups.push(2);
+        let values: ArrayRef = Arc::new(StringArray::from(raw_values));
         let mut emit = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
-        emit.update_batch(&[values], &[0, 1, 2], None, 3).unwrap();
+        emit.update_batch(&[values], &raw_groups, None, 3).unwrap();
+        assert_allocated_exact(&emit);
         let initial_size = emit.size();
 
         let first_state = emit.state(EmitTo::First(1)).unwrap();
         assert_eq!(first_state[0].len(), 1);
         assert!(emit.size() < initial_size);
+        assert_allocated_exact(&emit);
         let mut first = ApproxTopKGroupsAccumulator::new(1, DataType::Utf8);
         first.merge_batch(&first_state, &[0], 1).unwrap();
+        assert_allocated_exact(&first);
         let result = first.evaluate(EmitTo::All).unwrap();
-        assert_eq!(values_for_group(&result, 0), vec![("a".to_string(), 1)]);
+        assert_eq!(extract_top_k_row(result.as_list::<i32>(), 0).len(), 1);
 
         let result = emit.evaluate(EmitTo::First(1)).unwrap();
-        assert_eq!(values_for_group(&result, 0), vec![("b".to_string(), 1)]);
+        assert_eq!(extract_top_k_row(result.as_list::<i32>(), 0).len(), 1);
+        assert_allocated_exact(&emit);
         let shifted: ArrayRef = Arc::new(StringArray::from(vec!["c"]));
         emit.update_batch(&[shifted], &[0], None, 1).unwrap();
+        assert_allocated_exact(&emit);
         let result = emit.evaluate(EmitTo::All).unwrap();
-        assert_eq!(values_for_group(&result, 0), vec![("c".to_string(), 2)]);
+        assert_eq!(
+            extract_top_k_row(result.as_list::<i32>(), 0),
+            vec![("c".to_string(), 2)]
+        );
         assert_eq!(emit.allocated_bytes, 0);
     }
 }

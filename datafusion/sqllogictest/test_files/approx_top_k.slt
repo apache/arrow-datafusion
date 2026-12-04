@@ -213,7 +213,7 @@ FROM (VALUES ('a', 2), ('b', 1), ('a', 3)) AS t(column1, column2);
 #
 # The sqllogictest harness runs with target_partitions = 4, so these produce a
 # two-phase aggregate and exercise the partial -> final state exchange
-# (serialize / from_bytes / merge) from SQL rather than only in unit tests.
+# (state / merge_batch) from SQL rather than only in unit tests.
 ###########
 
 # Built as a UNION ALL of disjoint ranges so the data really does land in four
