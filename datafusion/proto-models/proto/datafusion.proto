@@ -884,9 +884,10 @@ message TableReference {
 
 // PhysicalPlanNode is a nested type
 message PhysicalPlanNode {
+  // Were the per-format scan and sink variants. `data_source` and `data_sink` replace them.
+  reserved 1, 2, 17, 24, 28, 29, 31, 35, 38;
+  reserved "parquet_scan", "csv_scan", "avro_scan", "json_sink", "csv_sink", "parquet_sink", "json_scan", "memory_scan", "arrow_scan";
   oneof PhysicalPlanType {
-    ParquetScanExecNode parquet_scan = 1;
-    CsvScanExecNode csv_scan = 2;
     EmptyExecNode empty = 3;
     ProjectionExecNode projection = 4;
     GlobalLimitExecNode global_limit = 6;
@@ -900,31 +901,26 @@ message PhysicalPlanNode {
     RepartitionExecNode repartition = 14;
     WindowAggExecNode window = 15;
     CrossJoinExecNode cross_join = 16;
-    AvroScanExecNode avro_scan = 17;
     PhysicalExtensionNode extension = 18;
     UnionExecNode union = 19;
     ExplainExecNode explain = 20;
     SortPreservingMergeExecNode sort_preserving_merge = 21;
     NestedLoopJoinExecNode nested_loop_join = 22;
     AnalyzeExecNode analyze = 23;
-    JsonSinkExecNode json_sink = 24;
     SymmetricHashJoinExecNode symmetric_hash_join = 25;
     InterleaveExecNode interleave = 26;
     PlaceholderRowExecNode placeholder_row = 27;
-    CsvSinkExecNode csv_sink = 28;
-    ParquetSinkExecNode parquet_sink = 29;
     UnnestExecNode unnest = 30;
-    JsonScanExecNode json_scan = 31;
     CooperativeExecNode cooperative = 32;
     GenerateSeriesNode generate_series = 33;
     SortMergeJoinExecNode sort_merge_join = 34;
-    MemoryScanExecNode memory_scan = 35;
     AsyncFuncExecNode async_func = 36;
     BufferExecNode buffer = 37;
-    ArrowScanExecNode arrow_scan = 38;
     ScalarSubqueryExecNode scalar_subquery = 39;
     PiecewiseMergeJoinExecNode piecewise_merge_join = 40;
     AsOfJoinExecNode as_of_join = 41;
+    DataSourceExecNode data_source = 42;
+    DataSinkExecNode data_sink = 43;
   }
 }
 
@@ -971,23 +967,9 @@ message JsonSink {
   datafusion_common.JsonWriterOptions writer_options = 2;
 }
 
-message JsonSinkExecNode {
-  PhysicalPlanNode input = 1;
-  JsonSink sink = 2;
-  datafusion_common.Schema sink_schema = 3;
-  PhysicalSortExprNodeCollection sort_order = 4;
-}
-
 message CsvSink {
   FileSinkConfig config = 1;
   datafusion_common.CsvWriterOptions writer_options = 2;
-}
-
-message CsvSinkExecNode {
-  PhysicalPlanNode input = 1;
-  CsvSink sink = 2;
-  datafusion_common.Schema sink_schema = 3;
-  PhysicalSortExprNodeCollection sort_order = 4;
 }
 
 message ParquetSortingColumn {
@@ -1009,13 +991,6 @@ message ParquetSink {
   datafusion_common.TableParquetOptions parquet_options = 2;
   // Sorting-column metadata to write to each Parquet row group.
   ParquetSortingColumns sorting_columns = 3;
-}
-
-message ParquetSinkExecNode {
-  PhysicalPlanNode input = 1;
-  ParquetSink sink = 2;
-  datafusion_common.Schema sink_schema = 3;
-  PhysicalSortExprNodeCollection sort_order = 4;
 }
 
 message UnnestExecNode {
@@ -1128,6 +1103,7 @@ message PhysicalScalarUdfNode {
   datafusion_common.ArrowType return_type = 4;
   bool nullable = 5;
   string return_field_name = 6;
+  map<string, string> return_field_metadata = 7;
 }
 
 message PhysicalHigherOrderUdfNode {
@@ -1173,6 +1149,9 @@ message PhysicalWindowExprNode {
   optional bytes fun_definition = 9;
   bool ignore_nulls = 11;
   bool distinct = 12;
+  PhysicalExprNode filter = 13;
+  bool is_reversed = 14;
+  repeated PhysicalSortExprNode ordering_req = 15;
 }
 
 message PhysicalIsNull {
@@ -1364,70 +1343,13 @@ message FileScanExecConf {
   optional bool preserve_order = 17;
 }
 
-message ParquetScanExecNode {
-  FileScanExecConf base_conf = 1;
-
-  // Was pruning predicate based on a logical expr.
-  reserved 2;
-
-  PhysicalExprNode predicate = 3;
-
-  datafusion_common.TableParquetOptions parquet_options = 4;
-
-  PhysicalSortExprNodeCollection sort_order_for_reorder = 5;
-
-  bool reverse_row_groups = 6;
-
-  // Source-specific footer prefetch size. Absent means no hint.
-  optional uint64 metadata_size_hint = 7;
-
-  // Reverse the rows within each row group too, making a reversed scan
-  // exactly ordered. Only meaningful with `reverse_row_groups`.
-  bool reverse_rows = 8;
-}
-
-message CsvScanExecNode {
-  FileScanExecConf base_conf = 1;
-  bool has_header = 2;
-  string delimiter = 3;
-  string quote = 4;
-  oneof optional_escape {
-    string escape = 5;
-  }
-  oneof optional_comment {
-    string comment = 6;
-  }
-  bool newlines_in_values = 7;
-  bool truncate_rows = 8;
-  // Custom one-byte line terminator. Absent means the default newline terminator.
-  optional bytes terminator = 9;
-  bool match_columns_by_header = 10;
-}
-
-message JsonScanExecNode {
-  FileScanExecConf base_conf = 1;
-  // Absent means newline-delimited JSON for compatibility with older payloads.
-  optional bool newline_delimited = 2;
-  // Absent means false: a JSON number or boolean in a string column is an error.
-  optional bool coerce_primitive = 3;
-}
-
-message AvroScanExecNode {
-  FileScanExecConf base_conf = 1;
-}
-
-// Identifies which Arrow IPC format an ArrowScanExecNode reads.
+// Identifies which Arrow IPC format an `ArrowSource` reads.
 enum ArrowIpcFormat {
   // Arrow IPC file format (with footer, supports range-based parallel reading).
   // This is the default for payloads encoded before the format field existed.
   ARROW_IPC_FORMAT_FILE = 0;
   // Arrow IPC stream format (without footer, sequential reading only)
   ARROW_IPC_FORMAT_STREAM = 1;
-}
-
-message ArrowScanExecNode {
-  FileScanExecConf base_conf = 1;
-  ArrowIpcFormat format = 2;
 }
 
 message MemoryScanExecNode {
@@ -1878,4 +1800,110 @@ message PhysicalScalarSubqueryExprNode {
   uint32 index = 3;
   // Serialized separately from data_type to keep older wire formats valid.
   map<string, string> metadata = 4;
+}
+
+// A `DataSourceExec`: the plan-level wrapper around a `DataSource`.
+message DataSourceExecNode {
+  DataSourceNode source = 1;
+}
+
+// A `DataSource` implementation.
+message DataSourceNode {
+  oneof source_type {
+    FileScanNode file = 1;
+    MemoryScanExecNode memory = 2;
+    ExtensionDataSourceNode extension = 15;
+  }
+}
+
+// A `FileScanConfig`: the format-agnostic base plus its `FileSource`.
+message FileScanNode {
+  FileScanExecConf base = 1;
+  FileSourceNode source = 2;
+}
+
+// A `FileSource` implementation.
+message FileSourceNode {
+  oneof file_source_type {
+    ParquetSourceNode parquet = 1;
+    CsvSourceNode csv = 2;
+    JsonSourceNode json = 3;
+    AvroSourceNode avro = 4;
+    ArrowSourceNode arrow = 5;
+    ExtensionFileSourceNode extension = 15;
+  }
+}
+
+message ParquetSourceNode {
+  PhysicalExprNode predicate = 1;
+  datafusion_common.TableParquetOptions parquet_options = 2;
+  PhysicalSortExprNodeCollection sort_order_for_reorder = 3;
+  bool reverse_row_groups = 4;
+  // Source-specific footer prefetch size. Absent means no hint.
+  optional uint64 metadata_size_hint = 5;
+  // Reverse the rows within each row group too, making a reversed scan
+  // exactly ordered. Only meaningful with `reverse_row_groups`.
+  bool reverse_rows = 6;
+}
+
+message CsvSourceNode {
+  bool has_header = 1;
+  string delimiter = 2;
+  string quote = 3;
+  oneof optional_escape {
+    string escape = 4;
+  }
+  oneof optional_comment {
+    string comment = 5;
+  }
+  bool newlines_in_values = 6;
+  bool truncate_rows = 7;
+  // Custom one-byte line terminator. Absent means the default newline terminator.
+  optional bytes terminator = 8;
+  bool match_columns_by_header = 9;
+}
+
+message JsonSourceNode {
+  // Absent means newline-delimited JSON.
+  optional bool newline_delimited = 1;
+  // Absent means false: a JSON number or boolean in a string column is an error.
+  optional bool coerce_primitive = 2;
+}
+
+message AvroSourceNode {}
+
+message ArrowSourceNode {
+  ArrowIpcFormat format = 1;
+}
+
+message ExtensionDataSourceNode {
+  string name = 1;
+  bytes payload = 2;
+}
+
+message ExtensionFileSourceNode {
+  string name = 1;
+  bytes payload = 2;
+}
+
+// A `DataSinkExec`: the plan-level wrapper around a `DataSink`.
+message DataSinkExecNode {
+  PhysicalPlanNode input = 1;
+  DataSinkNode sink = 2;
+  PhysicalSortExprNodeCollection sort_order = 3;
+}
+
+// A `DataSink` implementation.
+message DataSinkNode {
+  oneof sink_type {
+    JsonSink json = 1;
+    CsvSink csv = 2;
+    ParquetSink parquet = 3;
+    ExtensionDataSinkNode extension = 15;
+  }
+}
+
+message ExtensionDataSinkNode {
+  string name = 1;
+  bytes payload = 2;
 }

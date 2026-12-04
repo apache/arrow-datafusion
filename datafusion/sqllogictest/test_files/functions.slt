@@ -1857,3 +1857,69 @@ Infinity
 
 statement ok
 drop table t1
+
+# Session information keywords such as `current_user`, with and without
+# an argument list
+
+query error DataFusion error: Schema error: No field named current_user\.
+SELECT current_user;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 20"\)
+SELECT current_user();
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 20"\)
+SELECT current_user(1);
+
+query error DataFusion error: Schema error: No field named session_user\.
+SELECT session_user;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 20"\)
+SELECT session_user();
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 20"\)
+SELECT session_user(1);
+
+query error DataFusion error: Schema error: No field named system_user\.
+SELECT system_user;
+
+query error DataFusion error: Error during planning: Invalid function 'system_user'\.
+SELECT system_user();
+
+query error DataFusion error: Error during planning: Invalid function 'system_user'\.
+SELECT system_user(1);
+
+query error DataFusion error: Schema error: No field named user\.
+SELECT user;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 12"\)
+SELECT user();
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 12"\)
+SELECT user(1);
+
+query error DataFusion error: Schema error: No field named current_role\.
+SELECT current_role;
+
+query error DataFusion error: Error during planning: Invalid function 'current_role'\.
+SELECT current_role();
+
+query error DataFusion error: Error during planning: Invalid function 'current_role'\.
+SELECT current_role(1);
+
+query error DataFusion error: Schema error: No field named current_catalog\.
+SELECT current_catalog;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 23"\)
+SELECT current_catalog();
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 23"\)
+SELECT current_catalog(1);
+
+query error DataFusion error: Schema error: No field named current_schema\.
+SELECT current_schema;
+
+query error DataFusion error: Error during planning: Invalid function 'current_schema'\.
+SELECT current_schema();
+
+query error DataFusion error: Error during planning: Invalid function 'current_schema'\.
+SELECT current_schema(1);

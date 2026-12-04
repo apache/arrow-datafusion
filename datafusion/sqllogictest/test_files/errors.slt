@@ -205,3 +205,20 @@ select * from (select 1 as x) t order by y;
 
 query error DataFusion error: Schema error: No field named t\.y\. Did you mean 't\.x'\?\nValid fields are t\.x\.$
 select * from (select 1 as x) t order by t.y;
+
+# Unquoted `end` after a complete expression or relation is rejected
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: end at Line: 1, Column: 10"\)
+SELECT x end FROM (SELECT 1 AS x) t;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: end at Line: 1, Column: 10"\)
+SELECT 1 end FROM does_not_exist;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: end at Line: 1, Column: 11"\)
+SELECT x, end FROM (SELECT 1 AS x) t;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: end at Line: 1, Column: 33"\)
+SELECT * FROM (SELECT 1 AS x) t end;
+
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: end at Line: 1, Column: 26"\)
+SELECT * FROM (SELECT 1) end;

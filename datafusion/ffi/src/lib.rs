@@ -2,6 +2,22 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+//! Stable interfaces for sharing [Apache DataFusion] structures such as
+//! `TableProvider`s and user defined functions between libraries loaded at
+//! runtime.
+//!
+//! # Version Compatibility
+//!
+//! The `FFI_*` structs in this crate are **not** stable across major versions
+//! of DataFusion. Both sides of the FFI boundary must be built against the
+//! same major version of this crate.
+//!
+//! You can use [`version`] to determine if a loaded library is compatible. See
+//! the [README] for more details.
+//!
+//! [Apache DataFusion]: https://datafusion.apache.org/
+//! [README]: https://github.com/apache/datafusion/blob/main/datafusion/ffi/README.md
+
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg",
     html_favicon_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg"
