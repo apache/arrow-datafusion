@@ -44,8 +44,8 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, MapArray, MutableArrayData, StructArray, UInt64Array,
-    make_array, new_empty_array,
+    Array, ArrayRef, AsArray, GenericListViewArray, MapArray, OffsetSizeTrait,
+    StructArray, UInt64Array, make_array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, concat, take};
@@ -54,6 +54,7 @@ use arrow::row::{RowConverter, SortField};
 
 use crate::array_agg::compact_payload;
 use datafusion_common::cast::as_map_array;
+use datafusion_common::nested_struct::compact_list_view_values;
 use datafusion_common::scalar::copy_array_data;
 use datafusion_common::utils::{SingleRowListArrayBuilder, take_function_args};
 use datafusion_common::{
@@ -594,17 +595,55 @@ fn map_row_to_arrays(map: &MapArray, row: usize) -> [ArrayRef; 2] {
 }
 
 fn compact_array(array: ArrayRef) -> Result<ArrayRef> {
-    // Arrow's take copies the list views but still shares the entire child array.
-    if matches!(
-        array.data_type(),
-        DataType::ListView(_) | DataType::LargeListView(_)
-    ) {
-        let data = array.to_data();
-        let mut copy = MutableArrayData::new(vec![&data], false, data.len());
-        copy.try_extend(0, 0, data.len())?;
-        return compact_payload(make_array(copy.freeze()));
+    match array.data_type() {
+        DataType::ListView(field) => {
+            compact_list_view(array.as_list_view::<i32>(), field)
+        }
+        DataType::LargeListView(field) => {
+            compact_list_view(array.as_list_view::<i64>(), field)
+        }
+        DataType::Struct(fields) => {
+            let array = array.as_struct();
+            let columns = array
+                .columns()
+                .iter()
+                .cloned()
+                .map(compact_array)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                columns,
+                array.nulls().cloned(),
+                array.len(),
+            )?))
+        }
+        _ => compact_payload(array),
     }
-    compact_payload(array)
+}
+
+fn compact_list_view<O: OffsetSizeTrait>(
+    list: &GenericListViewArray<O>,
+    field: &FieldRef,
+) -> Result<ArrayRef> {
+    let (offsets, sizes, values) = match compact_list_view_values(list)? {
+        Some(compacted) => compacted,
+        None => {
+            // Even a fully referenced child may be a slice of a larger allocation.
+            let indices = UInt64Array::from_iter_values(0..list.values().len() as u64);
+            (
+                list.offsets().clone(),
+                list.sizes().clone(),
+                take(list.values().as_ref(), &indices, None)?,
+            )
+        }
+    };
+    Ok(Arc::new(GenericListViewArray::try_new(
+        Arc::clone(field),
+        offsets,
+        sizes,
+        compact_array(values)?,
+        list.nulls().cloned(),
+    )?))
 }
 
 fn concat_column(
@@ -643,7 +682,9 @@ fn batches_size(batches: &Vec<Vec<ArrayRef>>) -> usize {
 mod tests {
     use super::*;
 
-    use arrow::array::{Int32Array, ListViewArray, RecordBatch, StringArray};
+    use arrow::array::{
+        Int32Array, LargeListViewArray, ListViewArray, RecordBatch, StringArray,
+    };
     use arrow::datatypes::Schema;
 
     fn map_agg_accumulator() -> Result<MapAggAccumulator> {
@@ -1225,24 +1266,65 @@ mod tests {
             Arc::new(Int32Array::from_iter_values(0..10_000)),
             None,
         )?;
-        let mut acc =
-            MapAggAccumulator::try_new(DataType::Int32, values.data_type().clone())?;
-        acc.update_batch(&[
-            Arc::new(Int32Array::from(vec![42])),
-            Arc::new(values.slice(1, 1)),
-        ])?;
+        let value: ArrayRef = Arc::new(values.slice(1, 1));
+        let wrapped: ArrayRef = Arc::new(StructArray::try_new(
+            Fields::from(vec![Field::new("items", value.data_type().clone(), true)]),
+            vec![Arc::clone(&value)],
+            None,
+        )?);
+        for input in [value, wrapped] {
+            let mut acc =
+                MapAggAccumulator::try_new(DataType::Int32, input.data_type().clone())?;
+            acc.update_batch(&[Arc::new(Int32Array::from(vec![42])), input])?;
 
-        let size = acc.size();
-        assert!(size < 4_000, "one retained row uses {size} bytes");
-        let ScalarValue::Map(map) = acc.evaluate()? else {
-            panic!("expected map scalar");
-        };
-        let lists = map.values().as_list_view::<i32>();
-        assert_eq!(lists.len(), 1);
-        assert_eq!(
-            lists.value(0).as_primitive(),
-            &Int32Array::from(vec![9_998, 9_999])
-        );
+            let size = acc.size();
+            assert!(size < 4_000, "one retained row uses {size} bytes");
+            let ScalarValue::Map(map) = acc.evaluate()? else {
+                panic!("expected map scalar");
+            };
+            let output = match map.values().as_struct_opt() {
+                Some(array) => array.column(0),
+                None => map.values(),
+            };
+            let lists = output.as_list_view::<i32>();
+            assert_eq!(lists.len(), 1);
+            assert_eq!(lists.values().len(), 2);
+            assert_eq!(
+                lists.value(0).as_primitive(),
+                &Int32Array::from(vec![9_998, 9_999])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_shares_overlapping_list_view_payloads() -> Result<()> {
+        let child = Int32Array::from_iter_values(0..10_000);
+        // Exercise both a sparse child and a fully referenced slice of that child.
+        for (child, base) in [(child.clone(), 9_992), (child.slice(9_992, 6), 0)] {
+            let values = LargeListViewArray::try_new(
+                Arc::new(Field::new_list_field(DataType::Int32, true)),
+                vec![base + 2, base + 2, base].into(),
+                vec![4, 4, 4].into(),
+                Arc::new(child),
+                None,
+            )?;
+            let mut acc =
+                MapAggAccumulator::try_new(DataType::Int32, values.data_type().clone())?;
+            acc.update_batch(&[
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(values.clone()),
+            ])?;
+
+            let size = acc.size();
+            assert!(size < 4_000, "three retained rows use {size} bytes");
+            let ScalarValue::Map(map) = acc.evaluate()? else {
+                panic!("expected map scalar");
+            };
+            let lists = map.values().as_list_view::<i64>();
+            assert_eq!(lists.values().len(), 6);
+            assert_eq!(lists, &values);
+        }
         Ok(())
     }
 
