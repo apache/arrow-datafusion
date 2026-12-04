@@ -3177,6 +3177,152 @@ SELECT date_trunc(
   arrow_cast(9223372036854775807, 'Timestamp(Second, None)')
 );
 
+# date_trunc truncates a timestamp in its own unit to any granularity, with or
+# without a timezone, including timestamps beyond the range of a nanosecond
+# timestamp (1601-01-01 is the Windows FILETIME epoch)
+statement ok
+CREATE TABLE wide_timestamps AS
+SELECT
+  arrow_cast(column1, 'Timestamp(µs)') AS us,
+  arrow_cast(column1, 'Timestamp(µs, "UTC")') AS us_utc,
+  arrow_cast(column1, 'Timestamp(µs, "Europe/Berlin")') AS us_berlin,
+  arrow_cast(column1 / 1000, 'Timestamp(ms)') AS ms,
+  arrow_cast(column1 / 1000, 'Timestamp(ms, "UTC")') AS ms_utc,
+  arrow_cast(column1 / 1000, 'Timestamp(ms, "America/New_York")') AS ms_new_york,
+  arrow_cast(column1 / 1000000, 'Timestamp(s)') AS s,
+  arrow_cast(column1 / 1000000, 'Timestamp(s, "+05:00")') AS s_ahead
+FROM (VALUES
+  (-11638116869876544),
+  (1700000000000001),
+  (9223376523000004),
+  (253402300799999999)
+);
+
+query PPPPP
+SELECT
+  date_trunc('hour', us),
+  date_trunc('day', us),
+  date_trunc('week', us),
+  date_trunc('month', us),
+  date_trunc('year', us)
+FROM wide_timestamps ORDER BY us;
+----
+1601-03-15T13:00:00 1601-03-15T00:00:00 1601-03-12T00:00:00 1601-03-01T00:00:00 1601-01-01T00:00:00
+2023-11-14T22:00:00 2023-11-14T00:00:00 2023-11-13T00:00:00 2023-11-01T00:00:00 2023-01-01T00:00:00
+2262-04-12T01:00:00 2262-04-12T00:00:00 2262-04-07T00:00:00 2262-04-01T00:00:00 2262-01-01T00:00:00
+9999-12-31T23:00:00 9999-12-31T00:00:00 9999-12-27T00:00:00 9999-12-01T00:00:00 9999-01-01T00:00:00
+
+query PPPPP
+SELECT
+  date_trunc('hour', us_utc),
+  date_trunc('day', us_utc),
+  date_trunc('week', us_utc),
+  date_trunc('quarter', us_utc),
+  date_trunc('year', us_utc)
+FROM wide_timestamps ORDER BY us;
+----
+1601-03-15T13:00:00Z 1601-03-15T00:00:00Z 1601-03-12T00:00:00Z 1601-01-01T00:00:00Z 1601-01-01T00:00:00Z
+2023-11-14T22:00:00Z 2023-11-14T00:00:00Z 2023-11-13T00:00:00Z 2023-10-01T00:00:00Z 2023-01-01T00:00:00Z
+2262-04-12T01:00:00Z 2262-04-12T00:00:00Z 2262-04-07T00:00:00Z 2262-04-01T00:00:00Z 2262-01-01T00:00:00Z
+9999-12-31T23:00:00Z 9999-12-31T00:00:00Z 9999-12-27T00:00:00Z 9999-10-01T00:00:00Z 9999-01-01T00:00:00Z
+
+query PPPP
+SELECT
+  date_trunc('hour', us_berlin),
+  date_trunc('day', us_berlin),
+  date_trunc('month', us_berlin),
+  date_trunc('year', us_berlin)
+FROM wide_timestamps ORDER BY us;
+----
+1601-03-15T13:06:32Z 1601-03-14T23:06:32Z 1601-02-28T23:06:32Z 1600-12-31T23:06:32Z
+2023-11-14T23:00:00+01:00 2023-11-14T00:00:00+01:00 2023-11-01T00:00:00+01:00 2023-01-01T00:00:00+01:00
+2262-04-12T02:00:00+01:00 2262-04-12T00:00:00+01:00 2262-04-01T00:00:00+01:00 2262-01-01T00:00:00+01:00
++10000-01-01T00:00:00+01:00 +10000-01-01T00:00:00+01:00 +10000-01-01T00:00:00+01:00 +10000-01-01T00:00:00+01:00
+
+query PPPP
+SELECT
+  date_trunc('hour', ms_utc),
+  date_trunc('day', ms_utc),
+  date_trunc('month', s),
+  date_trunc('year', s)
+FROM wide_timestamps ORDER BY us;
+----
+1601-03-15T13:00:00Z 1601-03-15T00:00:00Z 1601-03-01T00:00:00 1601-01-01T00:00:00
+2023-11-14T22:00:00Z 2023-11-14T00:00:00Z 2023-11-01T00:00:00 2023-01-01T00:00:00
+2262-04-12T01:00:00Z 2262-04-12T00:00:00Z 2262-04-01T00:00:00 2262-01-01T00:00:00
+9999-12-31T23:00:00Z 9999-12-31T00:00:00Z 9999-12-01T00:00:00 9999-01-01T00:00:00
+
+# the same as scalars
+query PPP
+SELECT
+  date_trunc('day', arrow_cast(-11638116869876544, 'Timestamp(µs, "UTC")')),
+  date_trunc('month', arrow_cast(-11638116869876544, 'Timestamp(µs, "Europe/Berlin")')),
+  date_trunc('year', arrow_cast(253402300799999999, 'Timestamp(µs)'));
+----
+1601-03-15T00:00:00Z 1601-02-28T23:06:32Z 9999-01-01T00:00:00
+
+# the remaining units and granularities, without a timezone and in one
+query PPPPPP
+SELECT
+  date_trunc('week', ms),
+  date_trunc('quarter', ms),
+  date_trunc('quarter', s),
+  date_trunc('hour', s_ahead),
+  date_trunc('week', s_ahead),
+  date_trunc('quarter', ms_new_york)
+FROM wide_timestamps ORDER BY us;
+----
+1601-03-12T00:00:00 1601-01-01T00:00:00 1601-01-01T00:00:00 1601-03-15T18:00:00+05:00 1601-03-12T00:00:00+05:00 1601-01-01T04:56:02Z
+2023-11-13T00:00:00 2023-10-01T00:00:00 2023-10-01T00:00:00 2023-11-15T03:00:00+05:00 2023-11-13T00:00:00+05:00 2023-10-01T00:00:00-04:00
+2262-04-07T00:00:00 2262-04-01T00:00:00 2262-04-01T00:00:00 2262-04-12T06:00:00+05:00 2262-04-07T00:00:00+05:00 2262-04-01T00:00:00-05:00
+9999-12-27T00:00:00 9999-10-01T00:00:00 9999-10-01T00:00:00 +10000-01-01T04:00:00+05:00 9999-12-27T00:00:00+05:00 9999-10-01T00:00:00-05:00
+
+statement ok
+DROP TABLE wide_timestamps;
+
+# date_trunc keeps the DST offset of the input, in every unit
+query PPP
+SELECT
+  date_trunc('hour', arrow_cast(column1, 'Timestamp(µs, "America/New_York")')),
+  date_trunc('hour', arrow_cast(column1 / 1000, 'Timestamp(ms, "America/New_York")')),
+  date_trunc('day', arrow_cast(column1 / 1000000, 'Timestamp(s, "America/New_York")'))
+FROM (VALUES (1730611800123456), (1730615400123456));
+----
+2024-11-03T01:00:00-04:00 2024-11-03T01:00:00-04:00 2024-11-03T00:00:00-04:00
+2024-11-03T01:00:00-05:00 2024-11-03T01:00:00-05:00 2024-11-03T00:00:00-04:00
+
+# date_trunc accepts every timestamp chrono can represent, from
+# -262143-01-01T00:00:00 to +262142-12-31T23:59:59.999999999
+query PPPP
+SELECT
+  date_trunc('year', arrow_cast(-8334601228800, 'Timestamp(s)')),
+  date_trunc('month', arrow_cast(-8334601228800000000, 'Timestamp(µs, "UTC")')),
+  date_trunc('year', arrow_cast(8210266876799999, 'Timestamp(ms)')),
+  date_trunc('day', arrow_cast(8210266876799999999, 'Timestamp(µs, "-05:00")'));
+----
+-262143-01-01T00:00:00 -262143-01-01T00:00:00Z +262142-01-01T00:00:00 +262142-12-31T00:00:00-05:00
+
+# and rejects the others, as before
+query error DataFusion error: Execution error: Timestamp \-8334601228801 out of range
+SELECT date_trunc('year', arrow_cast(-8334601228801, 'Timestamp(s)'));
+
+query error DataFusion error: Execution error: Timestamp 8210266876800000 out of range
+SELECT date_trunc('month', arrow_cast(8210266876800000, 'Timestamp(ms, "UTC")'));
+
+query error DataFusion error: Execution error: Timestamp \-9223372036854775808 out of range
+SELECT date_trunc('day', arrow_cast(-9223372036854775808, 'Timestamp(µs, "UTC")'));
+
+# including those whose local time chrono can not represent
+query error DataFusion error: Execution error: Timestamp 8210266876799 out of range
+SELECT date_trunc('day', arrow_cast(8210266876799, 'Timestamp(s, "+05:00")'));
+
+# and week starts before chrono's first day, a Thursday
+query error DataFusion error: Execution error: Timestamp \-8334601228800 out of range after truncating to week
+SELECT date_trunc('week', arrow_cast(-8334601228800, 'Timestamp(s)'));
+
+query error DataFusion error: Execution error: Timestamp \-8334601228800000 out of range after truncating to week
+SELECT date_trunc('week', arrow_cast(-8334601228800000, 'Timestamp(ms, "UTC")'));
+
 # Error for granularities not valid for Time types
 query error date_trunc does not support 'day' granularity for Time types
 SELECT date_trunc('day', TIME '14:30:45');
