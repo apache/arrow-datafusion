@@ -5,7 +5,7 @@
 use crate::util::{BenchmarkRun, CommonOpt, QueryResult};
 use clap::Args;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use datafusion::{error::Result, prelude::SessionContext};
 use datafusion_common::instant::Instant;
 use datafusion_common::{DataFusionError, exec_datafusion_err, exec_err};
@@ -79,7 +79,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 1.0,
         build_size: "25",
         probe_size: "1.5M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q3: 100% Density, 100% Hit rate
     HashJoinQuery {
@@ -104,7 +106,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q5: 75% Density, 100% Hit rate
     HashJoinQuery {
@@ -120,7 +124,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 1.0,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q6: 75% Density, 10% Hit rate
     HashJoinQuery {
@@ -140,7 +146,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q7: 50% Density, 100% Hit rate
     HashJoinQuery {
@@ -156,7 +164,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 1.0,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q8: 50% Density, 10% Hit rate
     HashJoinQuery {
@@ -176,7 +186,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q9: 20% Density, 100% Hit rate
     HashJoinQuery {
@@ -192,7 +204,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 1.0,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q10: 20% Density, 10% Hit rate
     HashJoinQuery {
@@ -212,7 +226,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q11: 10% Density, 100% Hit rate
     HashJoinQuery {
@@ -228,7 +244,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 1.0,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q12: 10% Density, 10% Hit rate
     HashJoinQuery {
@@ -248,7 +266,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q13: 1% Density, 100% Hit rate
     HashJoinQuery {
@@ -264,7 +284,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 1.0,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q14: 1% Density, 10% Hit rate
     HashJoinQuery {
@@ -284,7 +306,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // Q15: 20% Density, 10% Hit rate, 20% Duplicates in Build Side
     HashJoinQuery {
@@ -307,7 +331,9 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         prob_hit: 0.1,
         build_size: "100K_(20%_dups)",
         probe_size: "60M",
-        partition_mode: PartitionMode::CollectLeft,
+        // Partitioned, not CollectLeft: the larger side is the SQL's left input, and
+        // with join reordering off (since #21821) it is the build side.
+        partition_mode: PartitionMode::Partitioned,
     },
     // RightSemi Join benchmarks with Int32 keys
     //
@@ -726,7 +752,8 @@ impl RunOpt {
         let modes = hash_join_modes(&physical_plan);
         if modes.iter().any(|mode| *mode != partition_mode) {
             return Err(exec_datafusion_err!(
-                "Query {query_name} plans hash joins in modes {modes:?}, not {partition_mode:?}. Physical plan: {plan_string}"
+                "Query {query_name} plans hash joins in modes {modes:?}, not {partition_mode:?}:\n{}",
+                displayable(physical_plan.as_ref()).indent(true)
             ));
         }
 
