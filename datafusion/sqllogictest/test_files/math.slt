@@ -561,11 +561,13 @@ select abs(c1) from test_nullable_integer where dataset = 'mins'
 DataFusion error: Arrow error: Compute error: Int8Array overflow on abs(-128)
 
 
+
 # abs: Int16 overlow
 statement error
 select abs(c2) from test_nullable_integer where dataset = 'mins'
 ----
 DataFusion error: Arrow error: Compute error: Int16Array overflow on abs(-32768)
+
 
 
 # abs: Int32 overlow
@@ -575,11 +577,13 @@ select abs(c3) from test_nullable_integer where dataset = 'mins'
 DataFusion error: Arrow error: Compute error: Int32Array overflow on abs(-2147483648)
 
 
+
 # abs: Int64 overlow
 statement error
 select abs(c4) from test_nullable_integer where dataset = 'mins'
 ----
 DataFusion error: Arrow error: Compute error: Int64Array overflow on abs(-9223372036854775808)
+
 
 
 statement ok
@@ -988,6 +992,7 @@ select gcd(-9223372036854775808, -9223372036854775808);
 DataFusion error: Arrow error: Compute error: Signed integer overflow in GCD(-9223372036854775808, -9223372036854775808)
 
 
+
 # gcd(i64::MIN, 0)
 query error
 select gcd(-9223372036854775808, 0);
@@ -995,11 +1000,13 @@ select gcd(-9223372036854775808, 0);
 DataFusion error: Arrow error: Compute error: Signed integer overflow in GCD(-9223372036854775808, 0)
 
 
+
 # gcd(0, i64::MIN)
 query error
 select gcd(0, -9223372036854775808);
 ----
 DataFusion error: Arrow error: Compute error: Signed integer overflow in GCD(0, -9223372036854775808)
+
 
 
 # gcd decimal
@@ -1071,10 +1078,12 @@ select lcm(-9223372036854775808, -9223372036854775808);
 DataFusion error: Arrow error: Compute error: Signed integer overflow in LCM(-9223372036854775808, -9223372036854775808)
 
 
+
 query error
 select lcm(1, -9223372036854775808);
 ----
 DataFusion error: Arrow error: Compute error: Signed integer overflow in LCM(1, -9223372036854775808)
+
 
 
 # Overflow on multiplication
@@ -1082,6 +1091,7 @@ query error
 select lcm(2, 9223372036854775803);
 ----
 DataFusion error: Arrow error: Compute error: Signed integer overflow in LCM(2, 9223372036854775803)
+
 
 
 # lcm decimal
@@ -1234,6 +1244,7 @@ query error
 select FACTORIAL(350943270);
 ----
 DataFusion error: Execution error: Overflow happened on FACTORIAL(350943270)
+
 
 
 statement ok
@@ -1551,6 +1562,14 @@ SELECT gcd(arrow_cast(column1, 'Decimal64(16,0)'), arrow_cast(column2, 'Decimal6
 
 query R
 SELECT gcd(arrow_cast(column1, 'Decimal256(40,0)'), arrow_cast(column2, 'Decimal256(40,0)')) FROM (VALUES (15, 10), (15, 25), (15, 0));
+----
+5
+5
+15
+
+# An Int64 scalar needs more digits than Decimal32 holds
+query R
+SELECT gcd(15, arrow_cast(column1, 'Decimal32(7,0)')) FROM (VALUES (10), (25), (0));
 ----
 5
 5

@@ -83,9 +83,9 @@ use datafusion_expr::physical_planning_context::{
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{
     Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
-    Filter, JoinType, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
-    MaterializedCteScan, Operator, RecursiveQuery, Show, ShowKind, SkipType,
-    StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
+    Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
+    SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
+    renumber_materialized_ctes,
 };
 use datafusion_physical_expr::aggregate::{
     AggregateFunctionExpr, LoweredAggregate, LoweredAggregateBuilder,
@@ -227,6 +227,8 @@ impl DefaultPhysicalPlanner {
         {
             return Ok(plan);
         }
+        // The ids must be new for each planning run. See
+        // `renumber_materialized_ctes`.
         let renumbered = renumber_materialized_ctes(logical_plan)?;
         let logical_plan = renumbered.as_ref().unwrap_or(logical_plan);
         let plan = self
@@ -234,79 +236,6 @@ impl DefaultPhysicalPlanner {
             .await?;
         self.optimize_physical_plan(plan, session_state, |_, _| {})
     }
-}
-
-/// Give each occurrence of a [`MaterializedCte`] in `plan` a new id, and
-/// update the scans in its continuation, including the scans in subqueries.
-///
-/// The id is copied when a logical plan is cloned, so one CTE can occur more
-/// than once, for example when a view that declares it is referenced two
-/// times, or when a DataFrame is joined to itself. Each occurrence is a
-/// separate CTE, as in PostgreSQL.
-///
-/// The ids must also be new for each planning run, not only unique within
-/// `plan`. A table provider can plan a saved logical plan in its `scan`, as a
-/// [`ViewTable`] that is not inlined does. Each such scan is a separate
-/// planning run of the same saved plan, and its CTEs end up in the same
-/// physical plan as the CTEs of the outer run.
-///
-/// Returns `None` when `plan` has no materialized CTE.
-///
-/// [`ViewTable`]: crate::datasource::ViewTable
-fn renumber_materialized_ctes(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
-    let mut has_cte = false;
-    plan.apply_with_subqueries(|node| {
-        if matches!(
-            node,
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
-        ) {
-            has_cte = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if !has_cte {
-        return Ok(None);
-    }
-
-    plan.clone()
-        .transform_down_with_subqueries(|node| {
-            let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node else {
-                return Ok(Transformed::no(node));
-            };
-            let old_id = cte.id;
-            let new_id = MaterializedCteId::next();
-            let continuation = Arc::unwrap_or_clone(cte.continuation)
-                .transform_down_with_subqueries(|node| match node {
-                    // A nested occurrence of the same CTE owns the scans below
-                    // it, and is renumbered on its own.
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        ref nested,
-                    )) if nested.id == old_id => {
-                        Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
-                    }
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
-                        if scan.id == old_id =>
-                    {
-                        Ok(Transformed::yes(LogicalPlan::MaterializedCte(
-                            MaterializedCtePlan::Scan(MaterializedCteScan {
-                                id: new_id,
-                                ..scan
-                            }),
-                        )))
-                    }
-                    _ => Ok(Transformed::no(node)),
-                })?
-                .data;
-            Ok(Transformed::yes(LogicalPlan::MaterializedCte(
-                MaterializedCtePlan::Cte(MaterializedCte {
-                    id: new_id,
-                    continuation: Arc::new(continuation),
-                    ..cte
-                }),
-            )))
-        })
-        .map(|t| Some(t.data))
 }
 
 /// Points every [`MaterializedCteScanExec`] at the buffer of the
@@ -381,8 +310,13 @@ impl MaterializedCteBinder {
                 }
                 return internal_err!("MaterializedCteScanExec {} has no CTE", scan.id());
             };
-            let bound =
-                (bind && !scan.is_bound()).then(|| scan.bind(Arc::clone(cte.buffer())));
+            let bound = if bind && !scan.is_bound() {
+                // The scan reads the batches of the body by position.
+                scan.check_body_schema(&cte.body().schema())?;
+                Some(scan.bind(Arc::clone(cte.buffer())))
+            } else {
+                None
+            };
             let scan = bound.as_ref().unwrap_or(scan);
             let scan = match self.body_statistics(scan.id())? {
                 Some(statistics) => scan.with_body_statistics(statistics),
@@ -943,12 +877,18 @@ impl DefaultPhysicalPlanner {
 
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
                 // Unbound until `bind_materialized_cte_scans` runs on the whole plan.
-                Arc::new(MaterializedCteScanExec::new(
-                    scan.id.as_u64(),
-                    &scan.name,
-                    Arc::clone(scan.schema.inner()),
+                let exec = MaterializedCteScanExec::new(
+                    scan.id().as_u64(),
+                    scan.name(),
+                    Arc::clone(scan.schema().inner()),
                     session.config().target_partitions(),
-                ))
+                );
+                match scan.projection() {
+                    Some(projection) => {
+                        Arc::new(exec.with_body_projection(projection.to_vec())?)
+                    }
+                    None => Arc::new(exec),
+                }
             }
 
             // 1 Child
@@ -1042,7 +982,18 @@ impl DefaultPhysicalPlanner {
                     file_output_mode,
                 };
 
-                let ordering = input_exec.properties().output_ordering().cloned();
+                // For queries like:
+                // `COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet'`
+                // Preserve the explicit sort order as an input ordering requirement,
+                // otherwise it might be lost during optimization.
+                //
+                // Use the explicit ordering from SortExec rather than the child's inferred
+                // output ordering, which may be incorrect at this stage. The plan may still
+                // require a `CoalescePartitionsExec`, inserted later by `EnsureRequirements`,
+                // which can change the inferred output ordering.
+                let ordering = input_exec
+                    .downcast_ref::<SortExec>()
+                    .map(|sort| sort.expr().clone());
 
                 sink_format
                     .create_writer_physical_plan(
@@ -2024,11 +1975,11 @@ impl DefaultPhysicalPlanner {
                 if body.boundedness().is_unbounded() {
                     return plan_err!(
                         "MATERIALIZED CTE {} reads an unbounded source, which cannot be materialized",
-                        cte.name
+                        cte.name()
                     );
                 }
                 let buffer =
-                    Arc::new(MaterializedCteBuffer::new(cte.id.as_u64(), &cte.name));
+                    Arc::new(MaterializedCteBuffer::new(cte.id().as_u64(), cte.name()));
                 Arc::new(MaterializedCteExec::new(body, continuation, buffer))
             }
 
@@ -3269,6 +3220,7 @@ impl DefaultPhysicalPlanner {
                     FinalPhysicalPlan,
                     displayable(optimized_plan.as_ref())
                         .set_tree_maximum_render_width(config.tree_maximum_render_width)
+                        .set_show_equivalences(config.show_equivalences)
                         .tree_render()
                         .to_string(),
                 ));
@@ -3311,6 +3263,7 @@ impl DefaultPhysicalPlanner {
                         .set_show_statistics(show_statistics)
                         .set_statistics_registry(statistics_registry.clone())
                         .set_show_schema(show_schema)
+                        .set_show_equivalences(config.show_equivalences)
                         .indent(e.verbose)
                         .to_string()
                 };

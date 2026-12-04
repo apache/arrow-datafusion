@@ -849,6 +849,7 @@ CREATE TABLE foo AS SELECT 1 WITH NO DATA;
 DataFusion error: This feature is not implemented: WITH [NO] DATA not supported
 
 
+
 statement error DataFusion error: Error during planning: Exclude constraints are not currently supported
 CREATE TABLE foo (x int, EXCLUDE USING gist (x WITH =));
 
@@ -858,10 +859,12 @@ EXPLAIN CREATE TABLE t(a int) AS VALUES (a + a);
 DataFusion error: Schema error: No field named a.
 
 
+
 statement error
 CREATE TABLE t(a int) AS SELECT x FROM (VALUES (a)) t(x) WHERE false;
 ----
 DataFusion error: Schema error: No field named a.
+
 
 
 ##########
@@ -1332,6 +1335,7 @@ statement error
 drop catalog cat;
 ----
 DataFusion error: Execution error: Catalog 'cat' doesn't exist.
+
 
 
 statement ok

@@ -89,28 +89,17 @@ impl Display for Metric {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.value.name())?;
 
-        let mut iter = self
-            .partition
-            .iter()
-            .map(|partition| Label::new("partition", partition.to_string()))
-            .chain(self.labels().iter().cloned())
-            .peekable();
-
-        // print out the labels specially
-        if iter.peek().is_some() {
-            write!(f, "{{")?;
-
-            let mut is_first = true;
-            for i in iter {
-                if !is_first {
-                    write!(f, ", ")?;
-                } else {
-                    is_first = false;
-                }
-
-                write!(f, "{i}")?;
-            }
-
+        let mut is_first = true;
+        if let Some(partition) = self.partition {
+            write!(f, "{{partition={partition}")?;
+            is_first = false;
+        }
+        for label in &self.labels {
+            f.write_str(if is_first { "{" } else { ", " })?;
+            is_first = false;
+            write!(f, "{label}")?;
+        }
+        if !is_first {
             write!(f, "}}")?;
         }
 

@@ -3625,6 +3625,7 @@ SELECT r.sn, SUM(l.amount), r.amount
 DataFusion error: Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "r.amount" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "r.sn, sum(l.amount)" appears in the SELECT clause satisfies this requirement
 
 
+
 # left join should propagate right side constraint,
 # if right side is a primary key (unique and doesn't contain null)
 query IRR
@@ -3655,6 +3656,7 @@ SELECT r.sn, r.amount, SUM(r.amount)
 ORDER BY r.sn
 ----
 DataFusion error: Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "r.amount" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "r.sn, sum(r.amount)" appears in the SELECT clause satisfies this requirement
+
 
 
 # left semi join should propagate constraint of left side as is.
@@ -3699,6 +3701,7 @@ ORDER BY l.sn
 DataFusion error: Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "l.amount" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "l.sn, sum(l.amount)" appears in the SELECT clause satisfies this requirement
 
 
+
 # Grouping by `l.amount` explicitly is accepted, and the `l.sn = NULL` row
 # comes back as its own group.
 query IRR
@@ -3734,6 +3737,7 @@ SELECT l.sn, r.sn, SUM(l.amount), r.amount
   ORDER BY l.sn
 ----
 DataFusion error: Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "r.sn" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "l.sn, l.zip_code, l.country, l.ts, l.currency, l.amount, sum(l.amount)" appears in the SELECT clause satisfies this requirement
+
 
 
 # window should propagate primary key successfully
@@ -3830,6 +3834,7 @@ FROM
 GROUP BY r.sn
 ----
 DataFusion error: Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "rn1" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "r.sn, r.ts, r.amount, sum(r.amount)" appears in the SELECT clause satisfies this requirement
+
 
 
 # aggregate should propagate primary key successfully

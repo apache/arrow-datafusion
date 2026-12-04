@@ -47,10 +47,9 @@ use datafusion_expr::type_coercion::{
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit,
-    LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
-    MaterializedCteScan, Operator, Projection, Union, ValueOrLambda, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WriteOp, is_false, is_not_false, is_not_true,
-    is_not_unknown, is_true, is_unknown, lit, not,
+    LogicalPlan, MaterializedCtePlan, Operator, Projection, Union, ValueOrLambda,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false, is_not_false,
+    is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 
 /// Performs type coercion by determining the schema
@@ -128,25 +127,9 @@ fn coerce_plan_and_subqueries(
             // of a `NULL` column of a `UNION`. Coerce the body first, and give
             // its new schema to the scans before the continuation is coerced.
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                let body =
-                    coerce_plan_and_subqueries(Arc::unwrap_or_clone(cte.cte), config)?;
-                let continuation = with_materialized_cte_scan_schema(
-                    Arc::unwrap_or_clone(cte.continuation),
-                    cte.id,
-                    body.schema(),
-                )?;
-                let continuation = coerce_plan_and_subqueries(continuation, config)?;
-                Ok(Transformed::new(
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        MaterializedCte {
-                            cte: Arc::new(body),
-                            continuation: Arc::new(continuation),
-                            ..cte
-                        },
-                    )),
-                    true,
-                    TreeNodeRecursion::Jump,
-                ))
+                let cte =
+                    cte.coerce_inputs(|plan| coerce_plan_and_subqueries(plan, config))?;
+                Ok(Transformed::new(cte.into(), true, TreeNodeRecursion::Jump))
             }
             _ => Ok(Transformed::no(plan)),
         },
@@ -159,45 +142,6 @@ fn coerce_plan_and_subqueries(
         },
     )
     .map(|t| t.data)
-}
-
-/// Give the fields of `body_schema` to each scan of the materialized CTE `id`
-/// in `continuation`, also in subquery expressions. A scan keeps its
-/// qualifiers.
-fn with_materialized_cte_scan_schema(
-    continuation: LogicalPlan,
-    id: MaterializedCteId,
-    body_schema: &DFSchemaRef,
-) -> Result<LogicalPlan> {
-    continuation
-        .transform_down_with_subqueries(|node| match node {
-            // A nested occurrence of the same CTE owns the scans below it.
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(ref nested))
-                if nested.id == id =>
-            {
-                Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
-            }
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
-                if scan.id == id && scan.schema.inner() != body_schema.inner() =>
-            {
-                let qualifiers = scan.schema.iter().map(|(q, _)| q.cloned()).collect();
-                let schema = DFSchema::from_field_specific_qualified_schema(
-                    qualifiers,
-                    body_schema.inner(),
-                )?
-                .with_functional_dependencies(
-                    body_schema.functional_dependencies().clone(),
-                )?;
-                Ok(Transformed::yes(LogicalPlan::MaterializedCte(
-                    MaterializedCtePlan::Scan(MaterializedCteScan {
-                        schema: Arc::new(schema),
-                        ..scan
-                    }),
-                )))
-            }
-            _ => Ok(Transformed::no(node)),
-        })
-        .map(|t| t.data)
 }
 
 /// use the external schema to handle the correlated subqueries case
@@ -452,7 +396,29 @@ impl<'a> TypeCoercionRewriter<'a> {
                             Arc::clone(&union_schema),
                         )?))
                     }
-                    other_plan => Ok(Arc::new(other_plan)),
+                    other_plan => {
+                        let needs_rename = other_plan
+                            .schema()
+                            .fields()
+                            .iter()
+                            .zip(union_schema.fields())
+                            .any(|(input, output)| input.name() != output.name());
+                        if needs_rename {
+                            let expr = other_plan
+                                .schema()
+                                .columns()
+                                .into_iter()
+                                .map(Expr::Column)
+                                .collect();
+                            Ok(Arc::new(project_with_column_index(
+                                expr,
+                                Arc::new(other_plan),
+                                Arc::clone(&union_schema),
+                            )?))
+                        } else {
+                            Ok(Arc::new(other_plan))
+                        }
+                    }
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1120,8 +1086,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     HigherOrderFunction::new(func, new_args),
                 )))
             }
-            // TODO: remove the next line after `Expr::Wildcard` is removed
-            #[expect(deprecated)]
+
             Expr::Alias(_)
             | Expr::Column(_)
             | Expr::ScalarVariable(_, _)
@@ -1130,7 +1095,6 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             | Expr::IsNull(_)
             | Expr::Cast(_)
             | Expr::TryCast(_)
-            | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
             | Expr::OuterReferenceColumn(_, _)
@@ -1747,10 +1711,6 @@ fn project_with_column_index(
                 spans: _,
             }) if name != schema.field(i).name() => Ok(e.alias(schema.field(i).name())),
             Expr::Alias { .. } | Expr::Column { .. } => Ok(e),
-            #[expect(deprecated)]
-            Expr::Wildcard { .. } => {
-                plan_err!("Wildcard should be expanded before type coercion")
-            }
             _ => Ok(e.alias(schema.field(i).name())),
         })
         .collect::<Result<Vec<_>>>()?;

@@ -945,8 +945,9 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Return [`DistinctHandling::Unsupported`] if the accumulator does not
     /// implement `DISTINCT`, that is, it does not read `is_distinct`, or it
     /// rejects `DISTINCT` with an error. The planner then has to deduplicate
-    /// the input or reject the query. Nothing reads this variant yet:
-    /// rejecting such queries at planning time is a follow-up change.
+    /// the input or reject the query. Today `SingleDistinctToGroupBy`
+    /// deduplicates the input when it can rewrite the query; rejecting the
+    /// rest at planning time is a follow-up change.
     fn distinct_handling(&self) -> DistinctHandling {
         DistinctHandling::Sensitive
     }
@@ -1736,6 +1737,11 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
 /// values always increase (or stay the same) as new values are seen. On
 /// the other hand, `MIN` is monotonically decreasing as its value always
 /// decreases or stays the same as new values are seen.
+///
+/// A set-monotonic aggregate may return NULL for an empty input or an input
+/// containing only NULLs. Once a non-NULL input is present, its result must be
+/// non-NULL. Adding inputs must never change a non-NULL result back to NULL,
+/// so growing window frames can only have a prefix of NULL results.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetMonotonicity {
     /// Aggregate value increases or stays the same as the input set grows.
