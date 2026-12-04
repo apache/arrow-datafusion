@@ -470,41 +470,53 @@ impl ExecutionPlan for UnionExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        let mut all_exact = true;
-        let mut any_pushed = false;
-        let mut inputs = Vec::with_capacity(self.inputs.len());
-        for input in &self.inputs {
-            match input.try_pushdown_sort(order)? {
-                SortOrderPushdownResult::Exact { inner } => {
-                    any_pushed = true;
-                    inputs.push(inner);
-                }
-                SortOrderPushdownResult::Inexact { inner } => {
-                    any_pushed = true;
-                    all_exact = false;
-                    inputs.push(inner);
-                }
-                SortOrderPushdownResult::Unsupported => {
-                    all_exact = false;
-                    inputs.push(Arc::clone(input));
-                }
+        let results = self
+            .inputs
+            .iter()
+            .map(|input| input.try_pushdown_sort(order))
+            .collect::<Result<Vec<_>>>()?;
+
+        let exact_inputs = results
+            .iter()
+            .map(|result| match result {
+                SortOrderPushdownResult::Exact { inner } => Some(Arc::clone(inner)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(exact_inputs) = exact_inputs {
+            let inner = UnionExec::try_new(exact_inputs)?;
+            // The merge above checks the union's ordering, so claim `Exact`
+            // only when the union reports it.
+            if inner
+                .equivalence_properties()
+                .ordering_satisfy(order.iter().cloned())?
+            {
+                return Ok(SortOrderPushdownResult::Exact { inner });
             }
         }
 
-        if !any_pushed {
+        // The sort stays, so keep only `Inexact` rewrites. An exact rewrite,
+        // such as a parquet scan that buffers a row group to read it back to
+        // front, only pays off when it replaces the sort (see
+        // `FileScanConfig::try_pushdown_sort`).
+        let mut any_inexact = false;
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(results)
+            .map(|(input, result)| match result {
+                SortOrderPushdownResult::Inexact { inner } => {
+                    any_inexact = true;
+                    inner
+                }
+                _ => Arc::clone(input),
+            })
+            .collect();
+        if !any_inexact {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
-        let inner = UnionExec::try_new(inputs)?;
-        // The merge above checks the union's ordering, so claim `Exact` only
-        // when the union reports it.
-        let exact = all_exact
-            && inner
-                .equivalence_properties()
-                .ordering_satisfy(order.iter().cloned())?;
-        Ok(if exact {
-            SortOrderPushdownResult::Exact { inner }
-        } else {
-            SortOrderPushdownResult::Inexact { inner }
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: UnionExec::try_new(inputs)?,
         })
     }
 
