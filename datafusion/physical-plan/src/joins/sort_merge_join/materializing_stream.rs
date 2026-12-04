@@ -623,11 +623,17 @@ fn filter_ranges(
     ranges: &[BufferedRange],
     mask: &BooleanArray,
 ) -> (Vec<BufferedRange>, bool) {
-    let mut kept = Vec::with_capacity(ranges.len());
+    // A slice of set bits makes a range, and one more at each boundary between
+    // ranges that it crosses. There are at most as many slices as set bits, and
+    // one more than unset bits.
+    let mask = mask.values();
+    let num_set = mask.count_set_bits();
+    let max_slices = num_set.min(mask.len() - num_set + 1);
+    let mut kept = Vec::with_capacity(max_slices + ranges.len());
     let mut nulls = false;
     let mut ranges = ranges.iter();
     let (mut range, mut range_start) = (ranges.next(), 0);
-    for (start, end) in mask.values().set_slices() {
+    for (start, end) in mask.set_slices() {
         let mut start = start;
         while let Some(r) = range {
             let range_end = range_start + r.len;
