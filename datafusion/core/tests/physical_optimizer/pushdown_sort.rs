@@ -1676,6 +1676,39 @@ fn test_sort_pushdown_exact_more_partitions_keeps_partition_local_sort() {
 }
 
 #[test]
+fn test_sort_pushdown_exact_under_coalesce_becomes_merge() {
+    // Every partition below the coalesce is exact, so the coalesce returns its
+    // input and the sort over it becomes a merge, as with
+    // `repartition_sorts = false`.
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let scan = Arc::new(
+        TestScan::new(schema.clone(), vec![])
+            .with_exact_pushdown(true)
+            .with_partition_count(3),
+    );
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let plan = sort_exec_with_fetch(ordering, Some(10), coalesce_partitions_exec(scan));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+        -   CoalescePartitionsExec
+        -     TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+          -   BufferExec: capacity=357913941
+          -     LocalLimitExec: fetch=10
+          -       TestScan: requested_ordering=[a@0 DESC NULLS LAST]
+    "
+    );
+}
+
+#[test]
 fn test_sort_pushdown_inexact_more_partitions_unchanged() {
     // `Inexact` must keep the partitioning; an answer that does not is ignored.
     let a = sort_expr("a", &schema());

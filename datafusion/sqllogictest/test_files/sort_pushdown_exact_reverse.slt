@@ -528,6 +528,46 @@ SELECT i.s FROM issue_27194_b JOIN (SELECT s FROM issue_27194_t ORDER BY s LIMIT
 ON issue_27194_b.k = i.s;
 ----
 
+# Test 17: the two-partition table of Test 9 with `repartition_sorts` off,
+# so the sort sits over a coalesce. Each partition reads its file back to
+# front, so the coalesce gives way to a merge, as in Test 9.
+statement ok
+SET datafusion.execution.parquet.enable_exact_reverse_scan = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+statement ok
+SET datafusion.optimizer.repartition_sorts = false;
+
+query TT
+EXPLAIN SELECT * FROM multi_file_two_partitions ORDER BY id DESC LIMIT 7;
+----
+logical_plan
+01)Sort: multi_file_two_partitions.id DESC NULLS FIRST, fetch=7
+02)--TableScan: multi_file_two_partitions projection=[id, category]
+physical_plan
+01)SortPreservingMergeExec: [id@0 DESC], fetch=7
+02)--BufferExec: capacity=536870912
+03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet]]}, projection=[id, category], limit=7, output_ordering=[id@0 DESC], file_type=parquet, reverse_row_groups=true, reverse_rows=true
+
+query IT
+SELECT * FROM multi_file_two_partitions ORDER BY id DESC LIMIT 7;
+----
+10 b
+9 a
+8 b
+7 a
+6 b
+5 a
+4 b
+
+statement ok
+RESET datafusion.optimizer.repartition_sorts;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
 # Cleanup
 statement ok
 RESET datafusion.execution.parquet.enable_exact_reverse_scan;

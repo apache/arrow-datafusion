@@ -364,6 +364,17 @@ impl ExecutionPlan for CoalescePartitionsExec {
         let has_multiple_partitions =
             self.input.output_partitioning().partition_count() > 1;
 
+        // Every partition of an `Exact` input is in order, so a merge can replace
+        // this coalesce: return the input itself, with more partitions than this
+        // node, and let the caller merge them (see `PushdownSort`). A fetch here
+        // would be lost, so keep the coalesce then.
+        if has_multiple_partitions
+            && self.fetch.is_none()
+            && let SortOrderPushdownResult::Exact { inner } = result
+        {
+            return Ok(SortOrderPushdownResult::Exact { inner });
+        }
+
         result
             .try_map(|new_input| {
                 Ok(
