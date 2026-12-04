@@ -44,8 +44,8 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, GenericListViewArray, MapArray, OffsetSizeTrait,
-    StructArray, UInt64Array, make_array, new_empty_array,
+    Array, ArrayRef, AsArray, FixedSizeListArray, GenericListViewArray, MapArray,
+    OffsetSizeTrait, StructArray, UInt64Array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, concat, take};
@@ -55,7 +55,6 @@ use arrow::row::{RowConverter, SortField};
 use crate::array_agg::compact_payload;
 use datafusion_common::cast::as_map_array;
 use datafusion_common::nested_struct::compact_list_view_values;
-use datafusion_common::scalar::copy_array_data;
 use datafusion_common::utils::{SingleRowListArrayBuilder, take_function_args};
 use datafusion_common::{
     Result, ScalarValue, assert_eq_or_internal_err, exec_err, internal_err, not_impl_err,
@@ -481,10 +480,10 @@ impl Accumulator for OrderSensitiveMapAggAccumulator {
             return exec_err!("map key cannot be null");
         }
         if !keys.is_empty() {
-            // Compaction alone leaves ordinary slices sharing the source buffers.
-            let copy_and_compact = |array: ArrayRef| {
-                compact_payload(make_array(copy_array_data(&array.to_data())))
-            };
+            // Unlike copy_array_data, take preserves overlapping list-view ranges.
+            let indices = UInt64Array::from_iter_values(0..keys.len() as u64);
+            let copy_and_compact =
+                |array: ArrayRef| compact_array(take(array.as_ref(), &indices, None)?);
             let mut batch = Vec::with_capacity(values.len());
             batch.push(copy_and_compact(keys)?);
             batch.push(copy_and_compact(vals)?);
@@ -601,6 +600,16 @@ fn compact_array(array: ArrayRef) -> Result<ArrayRef> {
         }
         DataType::LargeListView(field) => {
             compact_list_view(array.as_list_view::<i64>(), field)
+        }
+        DataType::FixedSizeList(field, size) => {
+            let array = array.as_fixed_size_list();
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                Arc::clone(field),
+                *size,
+                compact_array(Arc::clone(array.values()))?,
+                array.nulls().cloned(),
+                array.len(),
+            )?))
         }
         DataType::Struct(fields) => {
             let array = array.as_struct();
@@ -1272,7 +1281,13 @@ mod tests {
             vec![Arc::clone(&value)],
             None,
         )?);
-        for input in [value, wrapped] {
+        let fixed_size: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+            Arc::new(Field::new_list_field(value.data_type().clone(), true)),
+            1,
+            Arc::clone(&value),
+            None,
+        )?);
+        for input in [value, wrapped, fixed_size] {
             let mut acc =
                 MapAggAccumulator::try_new(DataType::Int32, input.data_type().clone())?;
             acc.update_batch(&[Arc::new(Int32Array::from(vec![42])), input])?;
@@ -1282,9 +1297,12 @@ mod tests {
             let ScalarValue::Map(map) = acc.evaluate()? else {
                 panic!("expected map scalar");
             };
-            let output = match map.values().as_struct_opt() {
-                Some(array) => array.column(0),
-                None => map.values(),
+            let output = match map.values().data_type() {
+                DataType::Struct(_) => map.values().as_struct().column(0),
+                DataType::FixedSizeList(_, _) => {
+                    map.values().as_fixed_size_list().values()
+                }
+                _ => map.values(),
             };
             let lists = output.as_list_view::<i32>();
             assert_eq!(lists.len(), 1);
@@ -1324,6 +1342,24 @@ mod tests {
             let lists = map.values().as_list_view::<i64>();
             assert_eq!(lists.values().len(), 6);
             assert_eq!(lists, &values);
+
+            let mut ordered = ordered_accumulator(false, false)?;
+            ordered.value_type = values.data_type().clone();
+            ordered.update_batch(&[
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(values.clone()),
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+            ])?;
+            let size = ordered.size();
+            assert!(size < 4_000, "three retained ordered rows use {size} bytes");
+            assert_eq!(
+                ordered.batches[0][1].as_list_view::<i64>().values().len(),
+                6
+            );
+            let ScalarValue::Map(map) = ordered.evaluate()? else {
+                panic!("expected map scalar");
+            };
+            assert_eq!(map.values().as_list_view::<i64>(), &values);
         }
         Ok(())
     }
