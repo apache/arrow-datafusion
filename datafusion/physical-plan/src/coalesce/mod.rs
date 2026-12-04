@@ -119,9 +119,21 @@ impl LimitedBatchCoalescer {
     /// result of taking `indices` from `batch`. See
     /// [`BatchCoalescer::push_batch_with_indices`] for the supported index types
     /// and error behavior.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserve the existing owned-batch API"
+    )]
     pub fn push_batch_with_indices(
         &mut self,
         batch: RecordBatch,
+        indices: &dyn Array,
+    ) -> Result<PushBatchStatus> {
+        self.push_batch_with_indices_ref(&batch, indices)
+    }
+
+    pub(crate) fn push_batch_with_indices_ref(
+        &mut self,
+        batch: &RecordBatch,
         indices: &dyn Array,
     ) -> Result<PushBatchStatus> {
         assert_or_internal_err!(
@@ -139,13 +151,13 @@ impl LimitedBatchCoalescer {
                 debug_assert!(remaining > 0);
                 let indices = indices.slice(0, remaining);
                 self.inner
-                    .push_batch_with_indices(batch, indices.as_ref())?;
+                    .push_batch_with_indices_ref(batch, indices.as_ref())?;
                 self.total_rows += remaining;
                 return Ok(PushBatchStatus::LimitReached);
             }
         }
 
-        self.inner.push_batch_with_indices(batch, indices)?;
+        self.inner.push_batch_with_indices_ref(batch, indices)?;
         self.total_rows += indices.len();
         Ok(PushBatchStatus::Continue)
     }
