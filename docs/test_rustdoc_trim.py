@@ -2,71 +2,115 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-import time
+import html as html_lib
+import re
+import tempfile
 import unittest
+from pathlib import Path
 
-from rustdoc_trim import remove_hashtag_lines_in_rust_blocks
+from docutils import nodes
+from rustdoc_trim import process_doctree, trim_rustdoc_code
+from sphinx.cmd.build import build_main
+
+DOCS_DIR = Path(__file__).resolve().parent
 
 
 class RustdocTrimTest(unittest.TestCase):
-    def test_strips_hidden_lines_and_normalizes_rust_attributes(self):
-        for header in ("```rust", "```rust,ignore", "```rust,no_run"):
-            src = (
-                f"{header}\n"
-                "# use std::sync::Arc;\n"
-                "#\n"
-                "#[derive(Debug)]\n"
-                "struct Foo;\n"
-                "    # let hidden = 1;\n"
-                "let visible = 2;\n"
-                "```\n"
-            )
-            expected = "```rust\n#[derive(Debug)]\nstruct Foo;\nlet visible = 2;\n```\n"
-            self.assertEqual(remove_hashtag_lines_in_rust_blocks(src), expected)
+    def test_strips_hidden_lines_and_unescapes_double_hashes(self):
+        src = (
+            "# use std::sync::Arc;\n"
+            "#\n"
+            "\n"
+            "#[derive(Debug)]\n"
+            "## shown_comment\n"
+            "    ## indented_escaped\n"
+            "##\n"
+            "    # let hidden = 1;\n"
+            "let visible = 2;\n"
+            "\n"
+        )
+        expected = (
+            "#[derive(Debug)]\n"
+            "# shown_comment\n"
+            "    # indented_escaped\n"
+            "#\n"
+            "let visible = 2;"
+        )
+        self.assertEqual(trim_rustdoc_code(src), expected)
 
     def test_preserves_leading_indentation_on_first_kept_line(self):
-        src = "```rust\n# fn wrapper() {\n    let indented = 42;\n# }\n```\n"
-        expected = "```rust\n    let indented = 42;\n```\n"
-        self.assertEqual(remove_hashtag_lines_in_rust_blocks(src), expected)
+        src = "# fn wrapper() {\n    let indented = 42;\n# }\n"
+        self.assertEqual(trim_rustdoc_code(src), "    let indented = 42;")
 
-    def test_four_backtick_rust_fence_does_not_close_on_inner_three_backticks(self):
-        # Regression test for docs/source/contributor-guide/testing_infrastructure.md
-        src = (
-            "````rust\n"
-            "/// ```\n"
-            "/// # use std::sync::Arc;\n"
-            "/// let value = Arc::new(42);\n"
-            "/// ```\n"
-            "````\n"
+    def test_process_doctree_normalizes_rust_blocks_and_skips_other_languages(self):
+        doc = nodes.document("", nodes.Element())
+        rust_ignore = nodes.literal_block(
+            "# hidden\nlet x = 1;\n",
+            "# hidden\nlet x = 1;\n",
+            language="rust,ignore",
         )
-        self.assertEqual(remove_hashtag_lines_in_rust_blocks(src), src)
-
-    def test_outer_markdown_fence_leaves_nested_rust_example_untouched(self):
-        src = "````markdown\n```rust\n# use std::sync::Arc;\nlet x = 1;\n```\n````\n"
-        self.assertEqual(remove_hashtag_lines_in_rust_blocks(src), src)
-
-    def test_leaves_non_rust_prefix_languages_and_inline_fences_untouched(self):
-        src = (
-            "Use ```rust in prose without closing.\n\n"
-            "```rustfmt\n"
-            "# keep comment\n"
-            "max_width = 100\n"
-            "```\n"
+        rustfmt = nodes.literal_block(
+            "# keep\nmax_width = 100\n",
+            "# keep\nmax_width = 100\n",
+            language="rustfmt",
         )
-        self.assertEqual(remove_hashtag_lines_in_rust_blocks(src), src)
+        doc += rust_ignore
+        doc += rustfmt
 
-    def test_backticks_inside_rust_code_do_not_close_block_early(self):
-        src = '```rust\n# let hidden = true;\nlet fence = "```";\n```\n'
-        expected = '```rust\nlet fence = "```";\n```\n'
-        self.assertEqual(remove_hashtag_lines_in_rust_blocks(src), expected)
+        process_doctree(None, doc)
 
-    def test_unclosed_fence_is_preserved_in_linear_time(self):
-        src = "```rust" + (" " * 50_000) + "\n" + ("# hidden\nlet x = 1;\n" * 5_000)
-        start = time.perf_counter()
-        result = remove_hashtag_lines_in_rust_blocks(src)
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        self.assertEqual(result, src)
-        self.assertLess(elapsed_ms, 200.0)
+        self.assertEqual(rust_ignore["language"], "rust")
+        self.assertEqual(rust_ignore.astext(), "let x = 1;")
+        self.assertEqual(rust_ignore.rawsource, "let x = 1;")
+        self.assertEqual(rustfmt["language"], "rustfmt")
+        self.assertEqual(rustfmt.astext(), "# keep\nmax_width = 100\n")
+
+    def test_sphinx_myst_end_to_end_fences_and_directives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "source"
+            out_dir = Path(tmp) / "build"
+            src_dir.mkdir()
+            (src_dir / "conf.py").write_text(
+                f"import sys\nsys.path.insert(0, {str(DOCS_DIR)!r})\n"
+                "extensions = ['myst_parser', 'rustdoc_trim']\n",
+                encoding="utf-8",
+            )
+            (src_dir / "index.md").write_text(
+                "# Test\n\n"
+                "````rust\n"
+                "/// ```\n"
+                "# let hidden_after_inner_fence = 1;\n"
+                "/// let value = 42;\n"
+                "/// ```\n"
+                "````\n\n"
+                "````{note}\n"
+                "```rust,no_run\n"
+                "# use std::sync::Arc;\n"
+                "let in_note = 1;\n"
+                "```\n"
+                "````\n\n"
+                "````markdown\n"
+                "```rust\n"
+                "# keep_inside_markdown_example\n"
+                "```\n"
+                "````\n\n"
+                "```rust\n"
+                "# hidden_in_unclosed_eof_fence\n"
+                "let unclosed = 3;\n",
+                encoding="utf-8",
+            )
+            rc = build_main(["-W", "-q", "-b", "html", str(src_dir), str(out_dir)])
+            self.assertEqual(rc, 0)
+            raw_html = (out_dir / "index.html").read_text(encoding="utf-8")
+            plain = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_html))
+            self.assertIn("highlight-rust", raw_html)
+            self.assertIn("/// ```\n/// let value = 42;\n/// ```", plain)
+            self.assertNotIn("hidden_after_inner_fence", plain)
+            self.assertNotIn("use std::sync::Arc", plain)
+            self.assertIn("let in_note = 1;", plain)
+            self.assertIn("```rust\n# keep_inside_markdown_example\n```", plain)
+            self.assertNotIn("hidden_in_unclosed_eof_fence", plain)
+            self.assertIn("let unclosed = 3;", plain)
 
 
 if __name__ == "__main__":
