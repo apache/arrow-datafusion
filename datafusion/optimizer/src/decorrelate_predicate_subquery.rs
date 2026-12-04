@@ -13,6 +13,7 @@ use crate::decorrelate::{
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
+use crate::utils::is_restrict_null_predicate;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::alias::AliasGenerator;
@@ -971,6 +972,7 @@ fn build_join(
             alias,
             &expr_map,
             pull_up.pull_up_having_expr,
+            !pull_up.having_like_join_filters.is_empty(),
         )
         .map(|plan| {
             Some(BuiltJoin {
@@ -1289,6 +1291,11 @@ fn build_join(
 
 /// Builds the join for a correlated `EXISTS` subquery whose groupless
 /// aggregate requires count-bug compensation.
+///
+/// `has_outer_only_having` is true when a HAVING or filter above the aggregate
+/// has a condition that reads only outer columns (see
+/// [`PullUpCorrelatedExpr::having_like_join_filters`]).
+#[expect(clippy::too_many_arguments)]
 fn build_join_with_count_bug(
     left: &LogicalPlan,
     sub_query_alias: LogicalPlan,
@@ -1297,6 +1304,7 @@ fn build_join_with_count_bug(
     alias: &str,
     expr_map: &crate::decorrelate::ExprResultMap,
     pull_up_having_expr: Option<Expr>,
+    has_outer_only_having: bool,
 ) -> Result<LogicalPlan> {
     let pull_up_having_expr = pull_up_having_expr
         .map(|f| {
@@ -1323,6 +1331,19 @@ fn build_join_with_count_bug(
         .collect();
 
     let mut expr_rewrite = TypeCoercionRewriter::new(joined.schema());
+
+    // A HAVING or filter above the aggregate that reads the aggregate output
+    // already forced the uncompensated rewrite, so `has_outer_only_having`
+    // means a condition that reads only outer columns sits in the LEFT JOIN
+    // filter. An outer row it rejects then looks unmatched, which is only
+    // right when an unmatched row can never make `EXISTS` true. Otherwise,
+    // rather than guess, reject the query.
+    // <https://github.com/apache/datafusion/issues/26695>
+    let outer_only_having_err = || {
+        plan_err!(
+            "Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns, and this rewrite cannot tell a row it rejects from an outer row with no matching inner row without risking wrong results. Move the condition outside the subquery"
+        )
+    };
 
     // EXISTS is true by default (the groupless aggregate always
     // produces a row), unless one of two cases holds:
@@ -1355,12 +1376,26 @@ fn build_join_with_count_bug(
                 .data()
                 .and_then(|simplified| simplified.rewrite(&mut expr_rewrite).data())?;
 
+            // Evaluated once here, so only a deterministic, column-free default
+            // proves that every unmatched row rejects.
+            let unmatched_never_exists = !unmatched_having_default.is_volatile()
+                && unmatched_having_default.column_refs().is_empty()
+                && is_restrict_null_predicate(
+                    unmatched_having_default.clone(),
+                    std::iter::empty(),
+                )
+                .unwrap_or(false);
+            if has_outer_only_having && !unmatched_never_exists {
+                return outer_only_having_err();
+            }
+
             when(indicator_col.is_null(), unmatched_having_default.is_true())
                 .when(having_arm, lit(false))
                 .otherwise(lit(true))?
                 .rewrite(&mut expr_rewrite)
                 .data()?
         }
+        None if has_outer_only_having => return outer_only_having_err(),
         None => lit(true),
     };
 
