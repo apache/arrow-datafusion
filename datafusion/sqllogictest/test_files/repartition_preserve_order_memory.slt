@@ -13,7 +13,8 @@
 statement ok
 SET datafusion.execution.target_partitions = 8
 
-# Split the small file into 8 scan partitions, so that 8 inputs are merged
+# Split the row groups of the small file into 8 scan partitions, so that the
+# merge has several inputs
 statement ok
 SET datafusion.optimizer.repartition_file_min_size = 1024
 
@@ -28,7 +29,8 @@ COPY (
   ORDER BY k
 )
 TO 'test_files/scratch/repartition_preserve_order_memory/data.parquet'
-STORED AS PARQUET;
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '8192');
 ----
 50000
 

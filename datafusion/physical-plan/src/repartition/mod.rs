@@ -23,8 +23,9 @@ use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
+use crate::sorts::sort::sorted_copy_keeps_buffers;
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
-use crate::spill::gc_view_arrays;
+use crate::spill::gc_columns;
 use crate::spill::spill_manager::SpillManager;
 use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
 use crate::statistics::{ChildStats, StatisticsArgs};
@@ -35,7 +36,7 @@ use crate::{
 };
 
 use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
-use arrow::compute::take_arrays;
+use arrow::compute::{take_arrays, take_record_batch};
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_schema::SortOptions;
 use datafusion_common::ScalarValue;
@@ -50,7 +51,7 @@ use datafusion_common::{
 use datafusion_common::{Result, not_impl_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, RangePartitioning};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -467,6 +468,11 @@ impl RepartitionExecState {
         let num_input_partitions = streams_and_metrics.len();
         let num_output_partitions = partitioning.partition_count();
         let coalesce_batches = !preserve_order && !input.boundedness().is_unbounded();
+        // The merge keeps the batches it receives until it emits their rows,
+        // without a coalescer copying them first. Without a memory limit, what
+        // they are charged for cannot fail the query.
+        let unshared_output = preserve_order
+            && !matches!(context.memory_pool().memory_limit(), MemoryLimit::Infinite);
 
         let spill_manager = Arc::new(spill_manager);
 
@@ -615,7 +621,7 @@ impl RepartitionExecState {
                 // preserve_order depends on partition index to start from 0
                 if preserve_order { 0 } else { i },
                 num_input_partitions,
-                preserve_order,
+                unshared_output,
             ));
 
             // In a separate task, wait for each input to be done
@@ -639,8 +645,8 @@ impl RepartitionExecState {
 pub struct BatchPartitioner {
     state: BatchPartitionerState,
     timer: metrics::Time,
-    /// See [`Self::with_unshared_output`]
-    unshared_output: bool,
+    /// The columns to compact, if [`Self::with_unshared_output`] is set
+    unshared_output: Option<Vec<usize>>,
 }
 
 enum BatchPartitionerState {
@@ -1044,7 +1050,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
-            unshared_output: false,
+            unshared_output: None,
         })
     }
 
@@ -1071,7 +1077,7 @@ impl BatchPartitioner {
                 next_idx: (input_partition * num_partitions) / num_input_partitions,
             },
             timer,
-            unshared_output: false,
+            unshared_output: None,
         }
     }
 
@@ -1160,7 +1166,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
-            unshared_output: false,
+            unshared_output: None,
         }
     }
 
@@ -1213,9 +1219,20 @@ impl BatchPartitioner {
     /// A batch is charged for every buffer it references, so a shared slice
     /// is charged for the whole input. That matters when the consumer holds on
     /// to batches, like the merge of an order-preserving [`RepartitionExec`].
-    /// The cost is copying the strings of view arrays.
-    pub(crate) fn with_unshared_output(mut self) -> Self {
-        self.unshared_output = true;
+    /// The cost is a `take` per output, and copying the strings of view arrays
+    /// and the values of dictionaries.
+    ///
+    /// A batch whose rows all go to one output is passed on as is, since no
+    /// other output shares it. List views keep all the values of the input.
+    fn with_unshared_output(mut self, schema: &Schema) -> Self {
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| sorted_copy_keeps_buffers(field.data_type()))
+            .map(|(index, _)| index)
+            .collect();
+        self.unshared_output = Some(columns);
         self
     }
 
@@ -1300,7 +1317,7 @@ impl BatchPartitioner {
                         &batch,
                         indices,
                         &self.timer,
-                        self.unshared_output,
+                        self.unshared_output.as_deref(),
                     )?;
 
                     Box::new(partitioned_batches.into_iter())
@@ -1334,7 +1351,7 @@ impl BatchPartitioner {
                             &batch,
                             indices,
                             &self.timer,
-                            self.unshared_output,
+                            self.unshared_output.as_deref(),
                         )?;
 
                         Box::new(partitioned_batches.into_iter())
@@ -1358,28 +1375,25 @@ impl BatchPartitioner {
         batch: &RecordBatch,
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
-        unshared_output: bool,
+        unshared_output: Option<&[usize]>,
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
-        if unshared_output {
-            Self::partition_unshared_take(batch, indices, timer)
-        } else {
-            Self::partition_grouped_take(batch, indices, timer)
+        match unshared_output {
+            Some(columns) => {
+                Self::partition_unshared_take(batch, indices, timer, columns)
+            }
+            None => Self::partition_grouped_take(batch, indices, timer),
         }
     }
 
     /// Like [`Self::partition_grouped_take`], but takes each partition
-    /// separately. See [`Self::with_unshared_output`].
+    /// separately and compacts `columns`. See [`Self::with_unshared_output`].
     fn partition_unshared_take(
         batch: &RecordBatch,
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
+        columns: &[usize],
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
         let _timer = timer.timer();
-        let compact = batch
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| may_compact(field.data_type()));
         let mut batches = vec![];
         for (partition, p_indices) in indices.iter_mut().enumerate() {
             if p_indices.is_empty() {
@@ -1393,15 +1407,11 @@ impl BatchPartitioner {
 
             let indices_array =
                 PrimitiveArray::<UInt32Type>::from_iter_values(p_indices.drain(..));
-            let columns = take_arrays(batch.columns(), &indices_array, None)?;
-            let options =
-                RecordBatchOptions::new().with_row_count(Some(indices_array.len()));
-            let taken =
-                RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
-            let taken = if compact {
-                gc_view_arrays(&taken)?
-            } else {
+            let taken = take_record_batch(batch, &indices_array)?;
+            let taken = if columns.is_empty() {
                 taken
+            } else {
+                gc_columns(&taken, columns)?
             };
             batches.push(Ok((partition, taken)));
         }
@@ -1472,18 +1482,6 @@ impl BatchPartitioner {
 
         Ok(batches)
     }
-}
-
-/// Whether an array of `data_type` can hold anything [`gc_view_arrays`] compacts
-fn may_compact(data_type: &DataType) -> bool {
-    data_type.is_nested()
-        || matches!(
-            data_type,
-            DataType::Utf8View
-                | DataType::BinaryView
-                | DataType::Dictionary(_, _)
-                | DataType::RunEndEncoded(_, _)
-        )
 }
 
 /// Maps `N` input partitions to `M` output partitions based on a
@@ -2386,7 +2384,7 @@ impl RepartitionExec {
         metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
-        preserve_order: bool,
+        unshared_output: bool,
     ) -> Result<()> {
         let mut partitioner = match (partitioning, range_router) {
             (Partitioning::Range(range_partitioning), Some(router)) => {
@@ -2406,8 +2404,8 @@ impl RepartitionExec {
                 num_input_partitions,
             )?,
         };
-        if preserve_order {
-            partitioner = partitioner.with_unshared_output();
+        if unshared_output {
+            partitioner = partitioner.with_unshared_output(&stream.schema());
         }
 
         // While there are still outputs to send to, keep pulling inputs
@@ -2766,10 +2764,11 @@ mod tests {
 
     use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
-        Array, ArrayRef, Decimal128Array, Int64Array, StringArray, StringViewArray,
-        TimestampNanosecondArray, UInt32Array,
+        Array, ArrayRef, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
+        ListArray, StringArray, StringViewArray, TimestampNanosecondArray, UInt32Array,
     };
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
     use datafusion_common::ScalarValue;
     use datafusion_common::cast::{as_string_array, as_uint32_array};
     use datafusion_common::config::SpillCompression;
@@ -2970,58 +2969,108 @@ mod tests {
         );
     }
 
+    /// A batch whose columns keep the buffers of the input after a `take`:
+    /// views, dictionary values, and the views in a list
+    fn batch_with_shared_buffers(rows: i32) -> Result<RecordBatch> {
+        let strings = |prefix: &str, n: i32| -> StringViewArray {
+            StringViewArray::from_iter_values(
+                (0..n).map(|i| format!("{}{i}", prefix.repeat(100))),
+            )
+        };
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", DataType::Utf8View, false),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("l", DataType::List(Arc::clone(&item)), false),
+        ]));
+        // Fewer dictionary values than rows
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values((0..rows).map(|i| i / 8)),
+            Arc::new(StringArray::from_iter_values(
+                (0..(rows + 7) / 8).map(|i| format!("{}{i}", "y".repeat(100))),
+            )),
+        )?;
+        let list = ListArray::try_new(
+            item,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows as usize)),
+            Arc::new(strings("z", rows)),
+            None,
+        )?;
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..rows)),
+                Arc::new(strings("x", rows)),
+                Arc::new(dictionary),
+                Arc::new(list),
+            ],
+        )?)
+    }
+
+    /// Range-partitions `batch` on `k` into 8 outputs of 1024 values each
+    fn partition_into_ranges(
+        batch: &RecordBatch,
+        unshared: bool,
+    ) -> Result<Vec<(usize, RecordBatch)>> {
+        let schema = batch.schema();
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", &schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let split_points = (1..8)
+            .map(|i| SplitPoint::new(vec![ScalarValue::Int32(Some(i * 1024))]))
+            .collect();
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &RangePartitioning::try_new(ordering, split_points)?,
+            &schema,
+            metrics::Time::default(),
+        )?;
+        if unshared {
+            partitioner = partitioner.with_unshared_output(&schema);
+        }
+        partitioner.partition_iter(batch.clone())?.collect()
+    }
+
     #[test]
     fn unshared_output_charges_each_partition_for_its_own_rows() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("s", DataType::Utf8View, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from_iter_values(0..8192)),
-                Arc::new(StringViewArray::from_iter_values(
-                    (0..8192).map(|i| format!("{}{i}", "x".repeat(100))),
-                )),
-            ],
-        )?;
-        let input_size = get_record_batch_memory_size(&batch);
+        let batch = batch_with_shared_buffers(8192)?;
+        let unshared = partition_into_ranges(&batch, true)?;
+        assert_eq!(unshared.len(), 8);
+        assert_eq!(unshared, partition_into_ranges(&batch, false)?);
 
-        let metrics = ExecutionPlanMetricsSet::new();
-        let timer = MetricBuilder::new(&metrics).subset_time("test", 0);
-        let partition = |unshared: bool| -> Result<Vec<(usize, RecordBatch)>> {
-            let mut partitioner = BatchPartitioner::new_hash_partitioner(
-                vec![col("k", &schema)?],
-                8,
-                timer.clone(),
-            )?;
-            if unshared {
-                partitioner = partitioner.with_unshared_output();
-            }
-            partitioner.partition_iter(batch.clone())?.collect()
-        };
-        let total_size = |outputs: &[(usize, RecordBatch)]| -> usize {
-            outputs
+        for column in 0..batch.num_columns() {
+            let size = |batch: &RecordBatch| -> Result<usize> {
+                Ok(get_record_batch_memory_size(&batch.project(&[column])?))
+            };
+            let input_size = size(&batch)?;
+            let output_size = unshared
                 .iter()
-                .map(|(_, batch)| get_record_batch_memory_size(batch))
-                .sum()
-        };
+                .map(|(_, batch)| size(batch))
+                .sum::<Result<usize>>()?;
+            assert!(
+                output_size < input_size + input_size / 4,
+                "column {column}: {output_size} vs input {input_size}"
+            );
+        }
+        Ok(())
+    }
 
-        let shared = partition(false)?;
-        let unshared = partition(true)?;
-        assert_eq!(shared.len(), 8);
-        assert_eq!(shared, unshared);
-
-        assert!(
-            total_size(&shared) > 7 * input_size,
-            "{} vs input {input_size}",
-            total_size(&shared)
-        );
-        assert!(
-            total_size(&unshared) < input_size + input_size / 4,
-            "{} vs input {input_size}",
-            total_size(&unshared)
-        );
+    #[test]
+    fn unshared_output_passes_on_a_batch_whose_rows_go_to_one_partition() -> Result<()> {
+        let batch = batch_with_shared_buffers(1000)?;
+        let unshared = partition_into_ranges(&batch, true)?;
+        assert_eq!(unshared.len(), 1);
+        let (partition, output) = &unshared[0];
+        assert_eq!(*partition, 0);
+        for (output, input) in output.columns().iter().zip(batch.columns()) {
+            assert!(Arc::ptr_eq(output, input));
+        }
         Ok(())
     }
 
