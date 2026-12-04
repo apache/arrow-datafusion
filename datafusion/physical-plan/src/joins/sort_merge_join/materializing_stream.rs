@@ -39,6 +39,9 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatchOptions;
 use datafusion_common::cast::{as_boolean_array, as_uint64_array};
 use datafusion_common::instant::Instant;
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, get_record_batch_memory_size,
+};
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, exec_err,
     internal_datafusion_err, internal_err,
@@ -353,7 +356,8 @@ pub(super) struct BufferedBatch {
     pub join_arrays_mem: usize,
     /// Actual amount tracked in the memory reservation for this batch.
     ///
-    /// - `InMemory`: equals `size_estimation` (full batch + join_arrays + metadata)
+    /// - `InMemory`: equals `size_estimation` (full batch + join_arrays + metadata), or
+    ///   for a batch read back from a spill, its buffers + `join_arrays_mem` + metadata
     /// - `Spilled`: equals `join_arrays_mem` (join key arrays stay in memory)
     ///
     /// Invariant: `free_reservation()` shrinks by exactly this amount, so we never
@@ -369,6 +373,13 @@ pub(super) struct BufferedBatch {
 }
 
 impl BufferedBatch {
+    /// Worst case `null_joined`, the range and the estimate of a batch held in memory.
+    fn metadata_size(num_rows: usize) -> usize {
+        num_rows.next_power_of_two() * size_of::<usize>()
+            + size_of::<Range<usize>>()
+            + size_of::<usize>()
+    }
+
     /// The batch, which must be in memory to read its rows
     fn in_memory(&self) -> Result<&RecordBatch> {
         match &self.batch {
@@ -392,16 +403,18 @@ impl BufferedBatch {
         // + worst case null_joined (as vector capacity * element size)
         // + Range size
         // + size of this estimation
+        //
+        // Each allocation counts once: a batch read back from a spill file keeps all its
+        // columns in one, which `get_array_memory_size` counts once per buffer.
+        let mut counter = RecordBatchMemoryCounter::new();
         let join_arrays_mem: usize = join_arrays
             .iter()
-            .map(|arr| arr.get_array_memory_size())
+            .map(|arr| counter.count_array(arr.as_ref()))
             .sum();
 
-        let size_estimation = batch.get_array_memory_size()
+        let size_estimation = counter.count_batch(&batch)
             + join_arrays_mem
-            + batch.num_rows().next_power_of_two() * size_of::<usize>()
-            + size_of::<Range<usize>>()
-            + size_of::<usize>();
+            + Self::metadata_size(batch.num_rows());
 
         let num_rows = batch.num_rows();
         Ok(BufferedBatch {
@@ -1299,14 +1312,15 @@ impl MaterializingSortMergeJoinStream {
 
                 match spill_stream.next().await.transpose()? {
                     Some(batch) => {
+                        // The copy read back has buffers of its own, next to the key
+                        // arrays that stayed in memory.
+                        let newly_allocated = get_record_batch_memory_size(&batch)
+                            + BufferedBatch::metadata_size(bb.num_rows);
                         // Transition the batch back to InMemory
                         bb.batch = BufferedBatchState::InMemory(batch);
                         self.spilled_batch_count -= 1;
-                        // The batch is back in memory, so we must account for its size.
-                        let newly_allocated =
-                            bb.size_estimation.saturating_sub(bb.reserved_amount);
                         self.reservation.grow(newly_allocated);
-                        bb.reserved_amount = bb.size_estimation;
+                        bb.reserved_amount += newly_allocated;
 
                         self.join_metrics
                             .peak_mem_used()

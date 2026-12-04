@@ -22,6 +22,7 @@ use crate::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
 use crate::projection::{ProjectionExec, ProjectionExpr};
 use crate::sorts::sort::SortExec;
+use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::SpillManager;
 use crate::test::TestMemoryExec;
 use crate::test::build_table_i32;
@@ -35,6 +36,7 @@ use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, DictionaryArray,
     FixedSizeBinaryArray, Int32Array, RecordBatch, UInt64Array,
 };
+use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
 use arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use arrow_ord::sort::SortColumn;
@@ -3797,7 +3799,7 @@ async fn overallocation_multi_batch_spill() -> Result<()> {
 
     // Enable DiskManager to allow spilling
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_limit(500, 1.0)
+        .with_memory_limit(100, 1.0)
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
         )
@@ -3873,6 +3875,117 @@ async fn overallocation_multi_batch_spill() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn buffered_columns_sharing_one_allocation_are_reserved_once() -> Result<()> {
+    // The buffered columns are slices of one allocation, as in a batch read back from a
+    // spill file.
+    let rows = 1024;
+    let allocation = Buffer::from_vec((0..3 * rows as i32).collect::<Vec<_>>());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a2", DataType::Int32, false),
+        Field::new("b2", DataType::Int32, false),
+        Field::new("c2", DataType::Int32, false),
+    ]));
+    let columns = (0..3)
+        .map(|i| {
+            let values = ScalarBuffer::new(allocation.clone(), i * rows, rows);
+            Arc::new(Int32Array::new(values, None)) as ArrayRef
+        })
+        .collect();
+    let right = build_table_from_batches(vec![RecordBatch::try_new(schema, columns)?]);
+    let left = build_table(
+        ("a1", &vec![0, 1]),
+        ("b1", &vec![1024, 2047]),
+        ("c1", &vec![4, 5]),
+    );
+    let on = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+    )];
+
+    // Room for the allocation twice, where a count per column takes it four times.
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(2 * allocation.capacity(), 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
+    let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+    let join = join_with_options(
+        left,
+        right,
+        on,
+        Inner,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    assert_eq!(join.metrics().unwrap().spill_count(), Some(0));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn restored_batch_is_reserved_by_its_own_buffers() -> Result<()> {
+    // Every buffered column views the same allocation, so the copy read back from the
+    // spill takes one allocation per column.
+    let rows = 1024;
+    let columns = 8;
+    let allocation = Buffer::from_vec((0..rows as i32).collect::<Vec<_>>());
+    let schema = Arc::new(Schema::new(
+        (0..columns)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int32, false))
+            .collect::<Vec<_>>(),
+    ));
+    let values = ScalarBuffer::new(allocation.clone(), 0, rows);
+    let column = Arc::new(Int32Array::new(values, None)) as ArrayRef;
+    let right = build_table_from_batches(vec![RecordBatch::try_new(
+        schema,
+        vec![column; columns],
+    )?]);
+    let left = build_table(
+        ("a1", &vec![0, 1]),
+        ("b1", &vec![5, 9]),
+        ("c1", &vec![4, 5]),
+    );
+    let on = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("c0", &right.schema())?) as _,
+    )];
+
+    // Too little for the batch, so the join spills it and reads it back for the matches.
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(allocation.capacity() / 2, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
+    let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+    let join = join_with_options(
+        left,
+        right,
+        on,
+        Full,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), rows);
+    let metrics = join.metrics().unwrap();
+    assert_eq!(metrics.spill_count(), Some(1));
+    // The key column, the copy's columns and the indices of the rows left unmatched.
+    let held = (columns + 1) * allocation.capacity() + rows * size_of::<usize>();
+    let peak_mem = metrics.sum_by_name("peak_mem_used").unwrap().as_usize();
+    assert!(peak_mem >= held);
+
+    Ok(())
+}
+
 /// Verifies that `peak_mem_used` reflects join_arrays memory on the spill path.
 ///
 /// Uses a memory limit smaller than a single batch's `size_estimation` so that
@@ -3882,19 +3995,16 @@ async fn overallocation_multi_batch_spill() -> Result<()> {
 /// `grow(join_arrays_mem)` + `set_max`, so `peak_mem_used > 0`.
 #[tokio::test]
 async fn spill_join_arrays_memory_accounting() -> Result<()> {
-    use arrow::array::Array;
-
     let left_batch = build_table_i32(
         ("a1", &vec![0, 1]),
         ("b1", &vec![1, 1]),
         ("c1", &vec![4, 5]),
     );
-    let size_estimation = left_batch.get_array_memory_size()
-        + Int32Array::from(vec![1, 1]).get_array_memory_size()
+    let join_arrays_mem = get_record_batch_memory_size(&left_batch.project(&[1])?);
+    let size_estimation = get_record_batch_memory_size(&left_batch)
         + 2usize.next_power_of_two() * size_of::<usize>()
         + size_of::<std::ops::Range<usize>>()
         + size_of::<usize>();
-    let join_arrays_mem = Int32Array::from(vec![1, 1]).get_array_memory_size();
 
     // Memory limit: too small for a full batch, large enough for join_arrays.
     // Every batch hits the Err arm → spills → grow(join_arrays_mem).
@@ -4252,7 +4362,7 @@ async fn spill_with_filter_multi_batch() -> Result<()> {
     let join_types = [Inner, Left, Right, Full];
 
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_limit(500, 1.0)
+        .with_memory_limit(100, 1.0)
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
         )
@@ -7554,15 +7664,12 @@ async fn spill_filtered_boundary_loses_outer_rows() -> Result<()> {
 /// exit path — normal return or early `?` error.
 #[tokio::test]
 async fn spill_read_back_memory_accounting() -> Result<()> {
-    use arrow::array::Array;
-
     let left_batch = build_table_i32(
         ("a1", &vec![0, 1]),
         ("b1", &vec![1, 1]),
         ("c1", &vec![4, 5]),
     );
-    let size_estimation = left_batch.get_array_memory_size()
-        + Int32Array::from(vec![1, 1]).get_array_memory_size()
+    let size_estimation = get_record_batch_memory_size(&left_batch)
         + 2usize.next_power_of_two() * size_of::<usize>()
         + size_of::<std::ops::Range<usize>>()
         + size_of::<usize>();
@@ -7666,15 +7773,12 @@ async fn spill_read_back_memory_accounting() -> Result<()> {
 /// (via `new_empty()`) tracks the transient memory and releases it on drop.
 #[tokio::test]
 async fn spill_read_back_single_source() -> Result<()> {
-    use arrow::array::Array;
-
     let left_batch = build_table_i32(
         ("a1", &vec![0, 1]),
         ("b1", &vec![1, 1]),
         ("c1", &vec![4, 5]),
     );
-    let size_estimation = left_batch.get_array_memory_size()
-        + Int32Array::from(vec![1, 1]).get_array_memory_size()
+    let size_estimation = get_record_batch_memory_size(&left_batch)
         + 2usize.next_power_of_two() * size_of::<usize>()
         + size_of::<std::ops::Range<usize>>()
         + size_of::<usize>();
@@ -7925,7 +8029,7 @@ async fn materializing_spill_pending_stream() -> Result<()> {
     let sort_options = vec![SortOptions::default(); on.len()];
 
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_limit(500, 1.0)
+        .with_memory_limit(100, 1.0)
         .with_disk_manager_builder(pending_disk_manager_builder())
         .build_arc()?;
 
