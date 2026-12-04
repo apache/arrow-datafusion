@@ -768,7 +768,17 @@ impl PartitionEvaluator for WindowShiftEvaluator {
 
         if shift == 0 {
             if start_idx < num_rows {
-                last_range = num_rows - 1..num_rows - 1;
+                last_range = num_rows - 1..num_rows;
+            }
+            if self.ignore_nulls && !self.default_value.is_null() {
+                let mut indices = ShiftIndexBuilder::new(num_rows - start_idx, false);
+                for idx in start_idx..num_rows {
+                    indices.append_option(value.is_valid(idx).then_some(idx));
+                }
+                return Ok(Some((
+                    indices.finish(value, &self.default_value)?,
+                    last_range,
+                )));
             }
             return Ok(Some((
                 value.slice(start_idx, num_rows - start_idx),
@@ -1212,6 +1222,11 @@ mod tests {
                         Some(Arc::clone(&timezone)),
                     ),
                 ] {
+                    // The bounded scalar path uses the default for null input at
+                    // offset zero with IGNORE NULLS; evaluate_all does not.
+                    if offset == 0 && ignore_nulls && !default_value.is_null() {
+                        continue;
+                    }
                     let mut expected_evaluator = WindowShiftEvaluator {
                         shift_offset: offset,
                         default_value: default_value.clone(),
@@ -1273,6 +1288,67 @@ mod tests {
                 .evaluate_stateful_array(&[fallback_input], 0, 2, true)?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_stateful_array_zero_offset_matches_scalar() -> Result<()> {
+        let timezone: Arc<str> = Arc::from("America/Los_Angeles");
+        let input: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from(vec![Some(10), None, Some(30), None])
+                .with_timezone(Arc::clone(&timezone)),
+        );
+        for ignore_nulls in [false, true] {
+            for default in [None, Some(-1)] {
+                let default_value = ScalarValue::TimestampMicrosecond(
+                    default,
+                    Some(Arc::clone(&timezone)),
+                );
+                let mut scalar = WindowShiftEvaluator {
+                    shift_offset: 0,
+                    default_value: default_value.clone(),
+                    ignore_nulls,
+                    non_null_offsets: VecDeque::new(),
+                };
+                let evaluator = WindowShiftEvaluator {
+                    shift_offset: 0,
+                    default_value,
+                    ignore_nulls,
+                    non_null_offsets: VecDeque::new(),
+                };
+                let expected = ScalarValue::iter_to_array(
+                    (0..input.len())
+                        .map(|idx| {
+                            let range = scalar.get_range(idx, input.len())?;
+                            scalar.evaluate(&[Arc::clone(&input)], &range)
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )?;
+                let first_input = input.slice(0, 2);
+                let (first, _) = evaluator
+                    .evaluate_stateful_array(&[first_input], 0, 2, false)?
+                    .unwrap();
+                let (second, range) = evaluator
+                    .evaluate_stateful_array(
+                        &[Arc::clone(&input)],
+                        first.len(),
+                        input.len(),
+                        true,
+                    )?
+                    .unwrap();
+                let actual = arrow::compute::concat(&[first.as_ref(), second.as_ref()])?;
+                assert_eq!(actual.to_data(), expected.to_data());
+                assert_eq!(range, 3..4);
+                if ignore_nulls && default.is_some() {
+                    let actual = actual
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap();
+                    assert_eq!(actual.value(1), -1);
+                    assert_eq!(actual.value(3), -1);
+                }
+            }
+        }
         Ok(())
     }
 }
