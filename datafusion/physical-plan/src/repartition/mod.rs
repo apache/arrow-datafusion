@@ -647,6 +647,8 @@ pub struct BatchPartitioner {
     timer: metrics::Time,
     /// The columns to compact, if [`Self::with_unshared_output`] is set
     unshared_output: Option<Vec<usize>>,
+    /// See [`Self::close_output`]
+    closed_outputs: Vec<usize>,
 }
 
 enum BatchPartitionerState {
@@ -1051,6 +1053,7 @@ impl BatchPartitioner {
             },
             timer,
             unshared_output: None,
+            closed_outputs: vec![],
         })
     }
 
@@ -1078,6 +1081,7 @@ impl BatchPartitioner {
             },
             timer,
             unshared_output: None,
+            closed_outputs: vec![],
         }
     }
 
@@ -1167,6 +1171,7 @@ impl BatchPartitioner {
             },
             timer,
             unshared_output: None,
+            closed_outputs: vec![],
         }
     }
 
@@ -1234,6 +1239,12 @@ impl BatchPartitioner {
             .collect();
         self.unshared_output = Some(columns);
         self
+    }
+
+    /// Stop producing batches for `partition`, whose receiver has hung up.
+    /// Round-robin partitioning still sends it whole batches.
+    fn close_output(&mut self, partition: usize) {
+        self.closed_outputs.push(partition);
     }
 
     /// Partition the provided [`RecordBatch`] into one or more partitioned [`RecordBatch`]
@@ -1318,6 +1329,7 @@ impl BatchPartitioner {
                         indices,
                         &self.timer,
                         self.unshared_output.as_deref(),
+                        &self.closed_outputs,
                     )?;
 
                     Box::new(partitioned_batches.into_iter())
@@ -1352,6 +1364,7 @@ impl BatchPartitioner {
                             indices,
                             &self.timer,
                             self.unshared_output.as_deref(),
+                            &self.closed_outputs,
                         )?;
 
                         Box::new(partitioned_batches.into_iter())
@@ -1376,7 +1389,11 @@ impl BatchPartitioner {
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
         unshared_output: Option<&[usize]>,
+        closed_outputs: &[usize],
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        for &partition in closed_outputs {
+            indices[partition].clear();
+        }
         match unshared_output {
             Some(columns) => {
                 Self::partition_unshared_take(batch, indices, timer, columns)
@@ -2428,6 +2445,7 @@ impl RepartitionExec {
                 continue;
             }
 
+            let mut closed = vec![];
             for res in partitioner.partition_iter(batch)? {
                 let (partition, batch) = res?;
 
@@ -2440,11 +2458,15 @@ impl RepartitionExec {
                             // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
                             // so ignore this channel from now on.
                             output_channels.remove(&partition);
+                            closed.push(partition);
                             break;
                         }
                     }
                 }
                 timer.done();
+            }
+            for partition in closed {
+                partitioner.close_output(partition);
             }
 
             // If the input stream is endless, we may spin forever and
@@ -3012,14 +3034,10 @@ mod tests {
         )?)
     }
 
-    /// Range-partitions `batch` on `k` into 8 outputs of 1024 values each
-    fn partition_into_ranges(
-        batch: &RecordBatch,
-        unshared: bool,
-    ) -> Result<Vec<(usize, RecordBatch)>> {
-        let schema = batch.schema();
+    /// Range-partitions on `k` into 8 outputs of 1024 values each
+    fn range_partitioner(schema: &SchemaRef, unshared: bool) -> Result<BatchPartitioner> {
         let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
-            col("k", &schema)?,
+            col("k", schema)?,
             SortOptions::default(),
         )])
         .unwrap();
@@ -3028,13 +3046,22 @@ mod tests {
             .collect();
         let mut partitioner = BatchPartitioner::try_new_range_partitioner(
             &RangePartitioning::try_new(ordering, split_points)?,
-            &schema,
+            schema,
             metrics::Time::default(),
         )?;
         if unshared {
-            partitioner = partitioner.with_unshared_output(&schema);
+            partitioner = partitioner.with_unshared_output(schema);
         }
-        partitioner.partition_iter(batch.clone())?.collect()
+        Ok(partitioner)
+    }
+
+    fn partition_into_ranges(
+        batch: &RecordBatch,
+        unshared: bool,
+    ) -> Result<Vec<(usize, RecordBatch)>> {
+        range_partitioner(&batch.schema(), unshared)?
+            .partition_iter(batch.clone())?
+            .collect()
     }
 
     #[test]
@@ -3057,6 +3084,23 @@ mod tests {
                 output_size < input_size + input_size / 4,
                 "column {column}: {output_size} vs input {input_size}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closed_outputs_are_skipped() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        for unshared in [false, true] {
+            let mut partitioner = range_partitioner(&batch.schema(), unshared)?;
+            partitioner.close_output(3);
+            let outputs = partitioner
+                .partition_iter(batch.clone())?
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut expected = partition_into_ranges(&batch, unshared)?;
+            expected.retain(|(partition, _)| *partition != 3);
+            assert_eq!(outputs, expected);
         }
         Ok(())
     }
