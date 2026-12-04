@@ -9,6 +9,7 @@
 //! *streamed* side and the *buffered* side), compares join keys, and
 //! produces joined `RecordBatch`es.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -16,6 +17,7 @@ use std::mem::{size_of, take};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::joins::SortMergeJoinExec;
 use crate::joins::sort_merge_join::filter::{
     FilterMetadata, filter_record_batch_by_join_type, get_corrected_filter_mask,
     get_filter_columns, needs_deferred_filtering,
@@ -33,7 +35,7 @@ use arrow::array::types::{
     BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, UInt64Type, Utf8Type,
 };
 use arrow::array::*;
-use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{
     self, BatchCoalescer, FilterBuilder, FilterPredicate, SortOptions, concat_batches,
     filter_record_batch, interleave,
@@ -56,29 +58,38 @@ use futures::StreamExt;
 
 /// A streamed row paired with `len` consecutive rows of one buffered batch,
 /// from `buffered_row` on. A streamed row that no buffered row matches makes a
-/// single null-joined pair, which has no `buffered_batch`.
+/// single null-joined pair, without a buffered batch.
 ///
 /// Pairs are recorded as runs and expanded only at the freeze, where a run of
 /// buffered rows is copied as a range rather than gathered row by row.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct PairRun {
-    /// The streamed row
     streamed_row: usize,
-    /// Index in `buffered_data` of the batch that the buffered rows come from
-    buffered_batch: Option<usize>,
+    /// Index in `buffered_data` of the batch that the buffered rows come from,
+    /// `None` for a null-joined pair
+    buffered_batch_idx: Option<usize>,
     /// The first buffered row, 0 for a null-joined pair
     buffered_row: usize,
-    /// The number of pairs
     len: usize,
 }
 
 impl PairRun {
-    /// Where a run that continues this one starts. Null-joined pairs continue
-    /// each other.
-    fn buffered_end(&self) -> usize {
-        match self.buffered_batch {
-            Some(_) => self.buffered_row + self.len,
+    /// Whether the buffered rows of this run follow those of `previous` in the
+    /// same buffered batch. Null-joined pairs follow each other.
+    fn continues(&self, previous: &PairRun) -> bool {
+        let previous_end = match previous.buffered_batch_idx {
+            Some(_) => previous.buffered_row + previous.len,
             None => 0,
+        };
+        self.buffered_batch_idx == previous.buffered_batch_idx
+            && self.buffered_row == previous_end
+    }
+
+    /// The buffered rows of the run, whose source is their batch's index
+    fn buffered_range(&self) -> BufferedRange {
+        BufferedRange {
+            source: self.buffered_batch_idx,
+            start: self.buffered_row,
+            len: self.len,
         }
     }
 }
@@ -91,11 +102,15 @@ const MIN_COPIED_RUN_LEN: usize = 12;
 
 /// What a freeze needs to know about its runs, found in one pass.
 struct RunsSummary {
+    num_pairs: usize,
     /// The number of ranges of buffered rows, merging runs that continue each
-    /// other (see [`buffered_ranges`])
+    /// other (see [`PairRun::continues`])
     num_ranges: usize,
+    /// The number of streamed rows, counting a row again when another comes
+    /// between its runs
+    num_streamed_rows: usize,
     /// The least and the greatest index of a buffered batch that a run reads
-    batches: Option<(usize, usize)>,
+    batch_bounds: Option<(usize, usize)>,
     /// Whether a pair has no buffered row
     nulls: bool,
     /// Whether the streamed rows form a range, one per pair
@@ -106,28 +121,30 @@ impl RunsSummary {
     fn new(runs: &[PairRun], num_pairs: usize) -> Self {
         let first_row = runs[0].streamed_row;
         let mut summary = Self {
+            num_pairs,
             num_ranges: 0,
-            batches: None,
+            num_streamed_rows: 0,
+            batch_bounds: None,
             nulls: false,
             streamed_range: runs.len() == num_pairs,
         };
-        // Where the last range ends, as a batch (`usize::MAX` for null rows) and a
-        // row, starting at a position that no run continues.
-        let mut range_end = (usize::MAX, usize::MAX);
         let (mut lo, mut hi) = (usize::MAX, 0);
+        let mut previous: Option<&PairRun> = None;
         for (i, run) in runs.iter().enumerate() {
             summary.streamed_range &= run.streamed_row == first_row + i;
-            let batch = run.buffered_batch.unwrap_or(usize::MAX);
-            summary.num_ranges += usize::from(range_end != (batch, run.buffered_row));
-            range_end = (batch, run.buffered_end());
-            if batch == usize::MAX {
-                summary.nulls = true;
-            } else {
-                lo = lo.min(batch);
-                hi = hi.max(batch);
+            summary.num_ranges += usize::from(previous.is_none_or(|p| !run.continues(p)));
+            summary.num_streamed_rows +=
+                usize::from(previous.is_none_or(|p| p.streamed_row != run.streamed_row));
+            match run.buffered_batch_idx {
+                Some(batch_idx) => {
+                    lo = lo.min(batch_idx);
+                    hi = hi.max(batch_idx);
+                }
+                None => summary.nulls = true,
             }
+            previous = Some(run);
         }
-        summary.batches = (lo <= hi).then_some((lo, hi));
+        summary.batch_bounds = (lo <= hi).then_some((lo, hi));
         summary
     }
 }
@@ -136,23 +153,29 @@ impl RunsSummary {
 enum StreamedRows {
     /// A range of rows, one per pair, whose columns are slices
     Range(Range<usize>),
-    /// Rows repeated for runs of pairs, each a `(row, count)`, `num_rows` in all
+    /// Rows repeated for runs of pairs, each a `(row, count)`, `num_rows` in
+    /// all. `indices` holds the row of each pair once a column needs it.
     Repeated {
         repeats: Vec<(usize, usize)>,
         num_rows: usize,
+        indices: OnceCell<UInt64Array>,
     },
     /// The row of each pair
     Indices(UInt64Array),
 }
 
 impl StreamedRows {
-    fn new(runs: &[PairRun], num_pairs: usize, summary: &RunsSummary) -> Self {
+    fn new(runs: &[PairRun], summary: &RunsSummary) -> Self {
+        let num_pairs = summary.num_pairs;
         if summary.streamed_range {
             let first = runs[0].streamed_row;
             return Self::Range(first..first + num_pairs);
         }
-        if num_pairs >= runs.len() * MIN_COPIED_RUN_LEN {
-            let mut repeats: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+        // Runs of one streamed row, as when its key group spans buffered
+        // batches, repeat it together.
+        if num_pairs >= summary.num_streamed_rows * MIN_COPIED_RUN_LEN {
+            let mut repeats: Vec<(usize, usize)> =
+                Vec::with_capacity(summary.num_streamed_rows);
             for run in runs {
                 match repeats.last_mut() {
                     Some((row, count)) if *row == run.streamed_row => *count += run.len,
@@ -173,22 +196,12 @@ impl StreamedRows {
         Self::Indices(UInt64Array::new(indices.into(), None))
     }
 
-    /// The rows of `repeats`, which hold `num_rows` rows, repeated, or gathered
-    /// row by row when the repeats are short.
     fn repeated(repeats: Vec<(usize, usize)>, num_rows: usize) -> Self {
-        let rows = Self::Repeated { repeats, num_rows };
-        match &rows {
-            Self::Repeated { repeats, .. }
-                if num_rows < repeats.len() * MIN_COPIED_RUN_LEN =>
-            {
-                Self::Indices(rows.indices())
-            }
-            _ => rows,
+        Self::Repeated {
+            repeats,
+            num_rows,
+            indices: OnceCell::new(),
         }
-    }
-
-    fn is_range(&self) -> bool {
-        matches!(self, Self::Range(_))
     }
 
     /// The rows of the pairs at which `kept` is set. `predicate` is built from
@@ -209,26 +222,37 @@ impl StreamedRows {
                     }
                     start += count;
                 }
-                return Ok(Self::repeated(kept_repeats, predicate.count()));
+                let num_rows = predicate.count();
+                let long = num_rows >= kept_repeats.len() * MIN_COPIED_RUN_LEN;
+                let rows = Self::repeated(kept_repeats, num_rows);
+                return Ok(if long {
+                    rows
+                } else {
+                    Self::Indices(rows.indices())
+                });
             }
             Self::Indices(indices) => indices,
         };
-        Ok(Self::Indices(
-            as_uint64_array(&predicate.filter(&indices)?)?.clone(),
-        ))
+        Ok(Self::Indices(filter_indices(predicate, &indices)?))
     }
 
-    /// The row of each pair, for the deferred filter's metadata
+    /// The row of each pair
     fn indices(&self) -> UInt64Array {
         match self {
             Self::Range(range) => range_indices(range.clone()),
-            Self::Repeated { repeats, num_rows } => {
-                let mut indices = Vec::with_capacity(*num_rows);
-                for &(row, count) in repeats {
-                    indices.resize(indices.len() + count, row as u64);
-                }
-                UInt64Array::new(indices.into(), None)
-            }
+            Self::Repeated {
+                repeats,
+                num_rows,
+                indices,
+            } => indices
+                .get_or_init(|| {
+                    let mut indices = Vec::with_capacity(*num_rows);
+                    for &(row, count) in repeats {
+                        indices.resize(indices.len() + count, row as u64);
+                    }
+                    UInt64Array::new(indices.into(), None)
+                })
+                .clone(),
             Self::Indices(indices) => indices.clone(),
         }
     }
@@ -240,22 +264,16 @@ impl StreamedRows {
             Self::Range(range) => {
                 Ok(arrays.map(|a| a.slice(range.start, range.len())).collect())
             }
-            Self::Repeated { repeats, num_rows } => {
-                // Gathered for the columns that cannot be repeated directly
-                let mut indices = None;
-                arrays
-                    .map(|a| {
-                        match repeat_primitive_rows(a.as_ref(), repeats, *num_rows) {
-                            Some(repeated) => Ok(repeated),
-                            None => {
-                                let indices =
-                                    indices.get_or_insert_with(|| self.indices());
-                                Ok(compute::take(a.as_ref(), indices, None)?)
-                            }
-                        }
-                    })
-                    .collect()
-            }
+            Self::Repeated {
+                repeats, num_rows, ..
+            } => arrays
+                .map(
+                    |a| match repeat_primitive_rows(a.as_ref(), repeats, *num_rows) {
+                        Some(repeated) => Ok(repeated),
+                        None => Ok(compute::take(a.as_ref(), &self.indices(), None)?),
+                    },
+                )
+                .collect(),
             Self::Indices(indices) => arrays
                 .map(|a| Ok(compute::take(a.as_ref(), indices, None)?))
                 .collect(),
@@ -303,10 +321,18 @@ fn range_indices(range: Range<usize>) -> UInt64Array {
     UInt64Array::from_iter_values(range.start as u64..range.end as u64)
 }
 
-/// Rows of the buffered batches that a freeze copies as a range. A range
-/// without a source is null rows.
+/// The `indices` that `predicate` keeps.
+fn filter_indices(
+    predicate: &FilterPredicate,
+    indices: &UInt64Array,
+) -> Result<UInt64Array> {
+    Ok(as_uint64_array(&predicate.filter(indices)?)?.clone())
+}
+
+/// Rows of the buffered batches that a freeze copies as a range or gathers. A
+/// range without a source is null rows.
 #[derive(Clone, Copy)]
-struct CopiedRange {
+struct BufferedRange {
     source: Option<usize>,
     start: usize,
     len: usize,
@@ -317,10 +343,12 @@ struct CopiedRange {
 enum BufferedRows<'a> {
     /// A range of rows of one buffered batch, whose columns are slices
     Range(&'a RecordBatch, Range<usize>),
-    /// Ranges of rows of the `batches`, copied in turn
+    /// Ranges of rows of the `batches`, copied in turn. `nulls` tells whether a
+    /// range has no source.
     Ranges {
         batches: Vec<&'a RecordBatch>,
-        ranges: Vec<CopiedRange>,
+        ranges: Vec<BufferedRange>,
+        nulls: bool,
         num_rows: usize,
     },
     /// The rows of one buffered batch at these indices, null where a pair has no
@@ -334,35 +362,29 @@ enum BufferedRows<'a> {
         nulls: bool,
         indices: Vec<(usize, usize)>,
     },
-    /// Null rows of the buffered schema
+    /// Null rows of the buffered schema, which also stand for rows whose
+    /// buffered columns the join does not read
     Nulls(&'a Schema, usize),
 }
 
 impl BufferedRows<'_> {
-    fn is_range(&self) -> bool {
-        matches!(self, Self::Range(..))
-    }
-
     /// The rows of the pairs at which `kept` is set. `predicate` is built from
     /// `kept`.
     fn filter(self, predicate: &FilterPredicate, kept: &BooleanArray) -> Result<Self> {
         let num_kept = predicate.count();
         Ok(match self {
-            Self::Range(batch, range) => Self::Batch(
-                batch,
-                as_uint64_array(&predicate.filter(&range_indices(range))?)?.clone(),
-            ),
+            Self::Range(batch, range) => {
+                Self::Batch(batch, filter_indices(predicate, &range_indices(range))?)
+            }
             Self::Ranges {
                 batches, ranges, ..
             } => {
-                let kept_ranges = filter_ranges(&ranges, kept);
-                let nulls = kept_ranges.iter().any(|r| r.source.is_none());
+                let (kept_ranges, nulls) = filter_ranges(&ranges, kept);
                 ranges_or_gathered(batches, kept_ranges, nulls, num_kept)
             }
-            Self::Batch(batch, indices) => Self::Batch(
-                batch,
-                as_uint64_array(&predicate.filter(&indices)?)?.clone(),
-            ),
+            Self::Batch(batch, indices) => {
+                Self::Batch(batch, filter_indices(predicate, &indices)?)
+            }
             Self::Interleaved {
                 batches,
                 nulls,
@@ -395,34 +417,31 @@ impl BufferedRows<'_> {
             Self::Ranges {
                 batches,
                 ranges,
+                nulls,
                 num_rows,
             } => {
-                // Copying the ranges of several batches would concatenate their
-                // dictionaries, which `interleave` merges instead.
+                // Columns of the types without a copy are gathered, from rows
+                // built once for all of them. For dictionaries `interleave` also
+                // merges what copying would concatenate.
                 let mut gathered = None;
                 return columns
                     .iter()
-                    .map(|&c| {
-                        if batches.len() > 1
-                            && matches!(
-                                batches[0].schema_ref().field(c).data_type(),
-                                DataType::Dictionary(..)
-                            )
-                        {
-                            let rows = gathered.get_or_insert_with(|| {
-                                let nulls = ranges.iter().any(|r| r.source.is_none());
-                                gather_ranges(
-                                    batches.clone(),
-                                    ranges.iter().copied(),
-                                    nulls,
-                                    *num_rows,
-                                )
-                            });
-                            Ok(rows.columns(&[c])?.remove(0))
-                        } else {
-                            copy_ranges(batches, c, ranges, *num_rows)
-                        }
-                    })
+                    .map(
+                        |&c| match copy_ranges(batches, c, ranges, *nulls, *num_rows)? {
+                            Some(copied) => Ok(copied),
+                            None => {
+                                let rows = gathered.get_or_insert_with(|| {
+                                    gather_ranges(
+                                        batches.clone(),
+                                        ranges.iter().copied(),
+                                        *nulls,
+                                        *num_rows,
+                                    )
+                                });
+                                Ok(rows.columns(&[c])?.remove(0))
+                            }
+                        },
+                    )
                     .collect();
             }
             Self::Batch(batch, indices) => {
@@ -460,48 +479,40 @@ impl BufferedRows<'_> {
     }
 }
 
-/// Copies `ranges` of the `column` of `batches` into one array of `num_rows`.
-/// Primitive and byte arrays are copied from their buffers, and other types
-/// with `MutableArrayData`.
+/// Copies `ranges` of the `column` of `batches` into one array of `num_rows`,
+/// or returns `None` unless the column holds primitive or byte values. `nulls`
+/// tells whether a range has no source.
 fn copy_ranges(
     batches: &[&RecordBatch],
     column: usize,
-    ranges: &[CopiedRange],
+    ranges: &[BufferedRange],
+    nulls: bool,
     num_rows: usize,
-) -> Result<ArrayRef> {
+) -> Result<Option<ArrayRef>> {
     let arrays: Vec<&ArrayRef> = batches.iter().map(|b| b.column(column)).collect();
     let array = arrays[0];
-    downcast_primitive_array!(
-        array => Ok(copy_primitive_ranges(array, &arrays, ranges, num_rows)),
-        DataType::Utf8 => copy_byte_ranges::<Utf8Type>(&arrays, ranges, num_rows),
-        DataType::LargeUtf8 => copy_byte_ranges::<LargeUtf8Type>(&arrays, ranges, num_rows),
-        DataType::Binary => copy_byte_ranges::<BinaryType>(&arrays, ranges, num_rows),
+    Ok(Some(downcast_primitive_array!(
+        array => copy_primitive_ranges(array, &arrays, ranges, nulls, num_rows),
+        DataType::Utf8 => copy_byte_ranges::<Utf8Type>(&arrays, ranges, nulls, num_rows)?,
+        DataType::LargeUtf8 => {
+            copy_byte_ranges::<LargeUtf8Type>(&arrays, ranges, nulls, num_rows)?
+        }
+        DataType::Binary => {
+            copy_byte_ranges::<BinaryType>(&arrays, ranges, nulls, num_rows)?
+        }
         DataType::LargeBinary => {
-            copy_byte_ranges::<LargeBinaryType>(&arrays, ranges, num_rows)
+            copy_byte_ranges::<LargeBinaryType>(&arrays, ranges, nulls, num_rows)?
         }
-        _ => {
-            let data: Vec<ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
-            let nulls = ranges.iter().any(|r| r.source.is_none());
-            let mut copied =
-                MutableArrayData::try_new(data.iter().collect(), nulls, num_rows)?;
-            for range in ranges {
-                match range.source {
-                    Some(source) => {
-                        copied.try_extend(source, range.start, range.start + range.len)?
-                    }
-                    None => copied.try_extend_nulls(range.len)?,
-                }
-            }
-            Ok(make_array(copied.freeze()))
-        }
-    )
+        _ => return Ok(None),
+    )))
 }
 
 /// [`copy_ranges`] for the primitive `arrays`, of which `first` is the first.
 fn copy_primitive_ranges<T: ArrowPrimitiveType>(
     first: &PrimitiveArray<T>,
     arrays: &[&ArrayRef],
-    ranges: &[CopiedRange],
+    ranges: &[BufferedRange],
+    nulls: bool,
     num_rows: usize,
 ) -> ArrayRef {
     let arrays: Vec<&PrimitiveArray<T>> =
@@ -515,13 +526,11 @@ fn copy_primitive_ranges<T: ArrowPrimitiveType>(
             None => values.resize(values.len() + range.len, T::Native::default()),
         }
     }
-    let nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
+    let source_nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
+    let nulls = copy_range_nulls(&source_nulls, ranges, nulls, num_rows);
     Arc::new(
-        PrimitiveArray::<T>::new(
-            values.into(),
-            copy_range_nulls(&nulls, ranges, num_rows),
-        )
-        .with_data_type(first.data_type().clone()),
+        PrimitiveArray::<T>::new(values.into(), nulls)
+            .with_data_type(first.data_type().clone()),
     )
 }
 
@@ -529,12 +538,13 @@ fn copy_primitive_ranges<T: ArrowPrimitiveType>(
 /// their offsets.
 fn copy_byte_ranges<T: ByteArrayType>(
     arrays: &[&ArrayRef],
-    ranges: &[CopiedRange],
+    ranges: &[BufferedRange],
+    nulls: bool,
     num_rows: usize,
 ) -> Result<ArrayRef> {
     let arrays: Vec<&GenericByteArray<T>> =
         arrays.iter().map(|a| a.as_bytes::<T>()).collect();
-    let value_offsets = |range: &CopiedRange| {
+    let value_offsets = |range: &BufferedRange| {
         range.source.map(|source| {
             &arrays[source].value_offsets()[range.start..=range.start + range.len]
         })
@@ -565,8 +575,8 @@ fn copy_byte_ranges<T: ByteArrayType>(
             _ => offsets.resize(offsets.len() + range.len, end),
         }
     }
-    let nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
-    let nulls = copy_range_nulls(&nulls, ranges, num_rows);
+    let source_nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
+    let nulls = copy_range_nulls(&source_nulls, ranges, nulls, num_rows);
     // SAFETY: the offsets start at 0 and grow by the length of each copied
     // value, up to `num_bytes`, which fits the offset type. The values are whole
     // values of arrays of the same type, so they are valid (e.g. UTF-8).
@@ -576,22 +586,25 @@ fn copy_byte_ranges<T: ByteArrayType>(
     }))
 }
 
-/// The validity of the rows of `ranges` from sources with the validity `nulls`,
-/// in which a range without a source is null, or `None` if every row is valid.
+/// The validity of the rows of `ranges` from sources with the validity
+/// `source_nulls`, or `None` if every row is valid. `nulls` tells whether a
+/// range has no source, and so is null.
 fn copy_range_nulls(
-    nulls: &[Option<&NullBuffer>],
-    ranges: &[CopiedRange],
+    source_nulls: &[Option<&NullBuffer>],
+    ranges: &[BufferedRange],
+    nulls: bool,
     num_rows: usize,
 ) -> Option<NullBuffer> {
-    let source_nulls = |range: &CopiedRange| range.source.map(|s| nulls[s]);
-    if ranges.iter().all(|range| {
-        source_nulls(range).is_some_and(|n| n.is_none_or(|n| n.null_count() == 0))
-    }) {
+    if !nulls
+        && source_nulls
+            .iter()
+            .all(|n| n.is_none_or(|n| n.null_count() == 0))
+    {
         return None;
     }
     let mut validity = BooleanBufferBuilder::new(num_rows);
     for range in ranges {
-        match source_nulls(range) {
+        match range.source.map(|s| source_nulls[s]) {
             None => validity.append_n(range.len, false),
             Some(None) => validity.append_n(range.len, true),
             Some(Some(source)) => {
@@ -604,9 +617,14 @@ fn copy_range_nulls(
     Some(NullBuffer::new(validity.finish()))
 }
 
-/// The rows of `ranges` at which `mask` is set, as ranges.
-fn filter_ranges(ranges: &[CopiedRange], mask: &BooleanArray) -> Vec<CopiedRange> {
-    let mut kept = Vec::new();
+/// The rows of `ranges` at which `mask` is set, as ranges, and whether one of
+/// them has no source.
+fn filter_ranges(
+    ranges: &[BufferedRange],
+    mask: &BooleanArray,
+) -> (Vec<BufferedRange>, bool) {
+    let mut kept = Vec::with_capacity(ranges.len());
+    let mut nulls = false;
     let mut ranges = ranges.iter();
     let (mut range, mut range_start) = (ranges.next(), 0);
     for (start, end) in mask.values().set_slices() {
@@ -617,10 +635,11 @@ fn filter_ranges(ranges: &[CopiedRange], mask: &BooleanArray) -> Vec<CopiedRange
                 (range, range_start) = (ranges.next(), range_end);
                 continue;
             }
-            kept.push(CopiedRange {
-                source: r.source,
+            nulls |= r.source.is_none();
+            kept.push(BufferedRange {
                 start: r.start + (start - range_start),
                 len: end.min(range_end) - start,
+                ..*r
             });
             if end <= range_end {
                 break;
@@ -629,14 +648,15 @@ fn filter_ranges(ranges: &[CopiedRange], mask: &BooleanArray) -> Vec<CopiedRange
             (range, range_start) = (ranges.next(), range_end);
         }
     }
-    kept
+    (kept, nulls)
 }
 
 /// `num_rows` rows of `batches`, in `ranges` whose sources index `batches`:
 /// copied as ranges when they are long, and otherwise gathered row by row.
+/// `nulls` tells whether a range has no source.
 fn ranges_or_gathered(
     batches: Vec<&RecordBatch>,
-    ranges: Vec<CopiedRange>,
+    ranges: Vec<BufferedRange>,
     nulls: bool,
     num_rows: usize,
 ) -> BufferedRows<'_> {
@@ -644,6 +664,7 @@ fn ranges_or_gathered(
         return BufferedRows::Ranges {
             batches,
             ranges,
+            nulls,
             num_rows,
         };
     }
@@ -654,13 +675,14 @@ fn ranges_or_gathered(
 /// gathered row by row. `nulls` tells whether a range has no source.
 fn gather_ranges(
     batches: Vec<&RecordBatch>,
-    ranges: impl ExactSizeIterator<Item = CopiedRange> + Clone,
+    ranges: impl ExactSizeIterator<Item = BufferedRange> + Clone,
     nulls: bool,
     num_rows: usize,
 ) -> BufferedRows<'_> {
     if let [batch] = batches[..] {
-        let indices: Vec<u64> = if ranges.len() == num_rows {
-            // One row per range, as in a 1:1 or n:1 join
+        // One row per range, as in a 1:1 or n:1 join
+        let single_rows = ranges.len() == num_rows;
+        let indices: Vec<u64> = if single_rows {
             ranges.clone().map(|range| range.start as u64).collect()
         } else {
             let mut indices = Vec::with_capacity(num_rows);
@@ -670,11 +692,18 @@ fn gather_ranges(
             indices
         };
         let validity = nulls.then(|| {
-            let mut validity = BooleanBufferBuilder::new(num_rows);
-            for range in ranges {
-                validity.append_n(range.len, range.source.is_some());
-            }
-            NullBuffer::new(validity.finish())
+            let mut ranges = ranges;
+            NullBuffer::new(if single_rows {
+                BooleanBuffer::collect_bool(num_rows, |_| {
+                    ranges.next().is_some_and(|range| range.source.is_some())
+                })
+            } else {
+                let mut validity = BooleanBufferBuilder::new(num_rows);
+                for range in ranges {
+                    validity.append_n(range.len, range.source.is_some());
+                }
+                validity.finish()
+            })
         });
         return BufferedRows::Batch(batch, UInt64Array::new(indices.into(), validity));
     }
@@ -700,21 +729,14 @@ fn gather_ranges(
 
 /// The buffered rows of `runs` as ranges, merging runs that continue each
 /// other. A range's source is the index of its buffered batch.
-fn buffered_ranges(runs: &[PairRun]) -> impl Iterator<Item = CopiedRange> + '_ {
+fn buffered_ranges(runs: &[PairRun]) -> impl Iterator<Item = BufferedRange> + '_ {
     let mut runs = runs.iter().peekable();
     std::iter::from_fn(move || {
-        let first = runs.next()?;
-        let mut range = CopiedRange {
-            source: first.buffered_batch,
-            start: first.buffered_row,
-            len: first.len,
-        };
-        let mut end = first.buffered_end();
-        while let Some(next) = runs
-            .next_if(|run| run.buffered_batch == range.source && run.buffered_row == end)
-        {
+        let mut last = runs.next()?;
+        let mut range = last.buffered_range();
+        while let Some(next) = runs.next_if(|run| run.continues(last)) {
             range.len += next.len;
-            end = next.buffered_end();
+            last = next;
         }
         Some(range)
     })
@@ -785,20 +807,13 @@ pub(super) struct StreamedBatch {
 }
 
 impl StreamedBatch {
-    /// The streamed `batch`, which records its pairs in `runs`, an empty vector
-    /// whose capacity is reused.
-    fn try_new(
-        batch: RecordBatch,
-        on_column: &[Arc<dyn PhysicalExpr>],
-        runs: Vec<PairRun>,
-    ) -> Result<Self> {
-        debug_assert!(runs.is_empty(), "pairs left unfrozen");
+    fn try_new(batch: RecordBatch, on_column: &[Arc<dyn PhysicalExpr>]) -> Result<Self> {
         let join_arrays = join_arrays(&batch, on_column)?;
         Ok(StreamedBatch {
             batch,
             idx: 0,
             join_arrays,
-            runs,
+            runs: vec![],
             num_output_rows: 0,
         })
     }
@@ -823,7 +838,7 @@ impl StreamedBatch {
     fn append_null_joined_pair(&mut self) {
         self.runs.push(PairRun {
             streamed_row: self.idx,
-            buffered_batch: None,
+            buffered_batch_idx: None,
             buffered_row: 0,
             len: 1,
         });
@@ -831,17 +846,17 @@ impl StreamedBatch {
     }
 
     /// Appends the pairs of the current streamed row with each of the `len`
-    /// rows from `buffered_row` on in the buffered batch at `buffered_batch`.
+    /// rows from `buffered_row` on in the buffered batch at `buffered_batch_idx`.
     fn append_output_pairs(
         &mut self,
-        buffered_batch: usize,
+        buffered_batch_idx: usize,
         buffered_row: usize,
         len: usize,
     ) {
         debug_assert!(len > 0, "appending an empty run");
         self.runs.push(PairRun {
             streamed_row: self.idx,
-            buffered_batch: Some(buffered_batch),
+            buffered_batch_idx: Some(buffered_batch_idx),
             buffered_row,
             len,
         });
@@ -1295,22 +1310,11 @@ impl MaterializingSortMergeJoinStream {
              semi/anti/mark joins use BitwiseSortMergeJoinStream"
         );
         let join_time = join_metrics.join_time();
-        let (streamed_side, buffered_side) = if join_type == JoinType::Right {
-            (JoinSide::Right, JoinSide::Left)
-        } else {
-            (JoinSide::Left, JoinSide::Right)
-        };
+        let streamed_side = SortMergeJoinExec::probe_side(&join_type);
+        let buffered_side = streamed_side.negate();
         let deferred_filtering = needs_deferred_filtering(filter.as_ref(), join_type);
-        let filter_columns = |side| {
-            filter
-                .iter()
-                .flat_map(|f| f.column_indices())
-                .filter(|c| c.side == side)
-                .map(|c| c.index)
-                .collect::<Vec<_>>()
-        };
-        let streamed_filter_columns = filter_columns(streamed_side);
-        let mut buffered_filter_columns = filter_columns(buffered_side);
+        let streamed_filter_columns = filter_columns(filter.as_ref(), streamed_side);
+        let mut buffered_filter_columns = filter_columns(filter.as_ref(), buffered_side);
         let mut streamed_gathered_columns = streamed_columns.clone();
         let mut buffered_gathered_columns = buffered_columns.clone();
         let filter = filter.map(|f| {
@@ -1349,23 +1353,24 @@ impl MaterializingSortMergeJoinStream {
                     + unread(&buffered_columns, &buffered_filter_columns)
                     >= 2);
         // Buffered batches keep only the gathered columns, in their order, once
-        // their join keys are computed, so the columns are renumbered.
-        let buffered_projection = (!buffered_gathered_columns
+        // their join keys are computed. The buffered columns are then numbered by
+        // their position among them, as the filter already numbers its own.
+        let mut buffered_projection = None;
+        if !buffered_gathered_columns
             .iter()
             .copied()
-            .eq(0..buffered_schema.fields().len()))
-        .then(|| {
-            let projection = take(&mut buffered_gathered_columns);
-            let position = |c: &usize| projection.iter().position(|p| p == c).unwrap();
-            buffered_filter_columns =
-                buffered_filter_columns.iter().map(position).collect();
-            buffered_columns = (0..buffered_columns.len()).collect();
-            buffered_gathered_columns = (0..projection.len()).collect();
-            projection
-        });
-        if let Some(projection) = &buffered_projection {
-            buffered_schema = Arc::new(buffered_schema.project(projection)?);
+            .eq(0..buffered_schema.fields().len())
+        {
+            buffered_schema =
+                Arc::new(buffered_schema.project(&buffered_gathered_columns)?);
             spill_manager = spill_manager.with_schema(Arc::clone(&buffered_schema));
+            buffered_filter_columns = filter_columns(filter.as_ref(), buffered_side);
+            buffered_columns = (0..buffered_columns.len()).collect();
+            let num_gathered = buffered_gathered_columns.len();
+            buffered_projection = Some(std::mem::replace(
+                &mut buffered_gathered_columns,
+                (0..num_gathered).collect(),
+            ));
         }
         let filter_schema = if deferred_filtering && let Some(f) = &filter {
             let mut fields = Vec::with_capacity(f.schema().fields().len());
@@ -1820,7 +1825,7 @@ impl MaterializingSortMergeJoinStream {
         }
         // We need all batches that matched with streamed rows
         for run in &self.streamed_batch.runs {
-            if let Some(idx) = run.buffered_batch
+            if let Some(idx) = run.buffered_batch_idx
                 && needed.last() != Some(&idx)
             {
                 needed.push(idx);
@@ -1921,9 +1926,13 @@ impl MaterializingSortMergeJoinStream {
                         self.freeze_streamed()?;
                         self.join_metrics.input_batches().add(1);
                         self.join_metrics.input_rows().add(batch.num_rows());
+                        // The runs, which the freeze emptied, keep their capacity.
                         let runs = take(&mut self.streamed_batch.runs);
-                        self.streamed_batch =
-                            StreamedBatch::try_new(batch, &self.on_streamed, runs)?;
+                        debug_assert!(runs.is_empty(), "pairs left unfrozen");
+                        self.streamed_batch = StreamedBatch {
+                            runs,
+                            ..StreamedBatch::try_new(batch, &self.on_streamed)?
+                        };
                         self.rebuild_streamed_buffered_cmp()?;
                         // Every incoming streamed batch gets a unique id.
                         self.streamed_batch_counter += 1;
@@ -2347,11 +2356,11 @@ impl MaterializingSortMergeJoinStream {
     /// them, and stages the result for output.
     fn freeze_runs(&mut self, runs: &[PairRun], num_pairs: usize) -> Result<()> {
         let summary = RunsSummary::new(runs, num_pairs);
-        if summary.batches.is_none() {
+        if summary.batch_bounds.is_none() {
             // Streamed rows that no buffered row matches. They need no filter
             // correction, but go through the deferred pipeline when there is one,
             // which keeps the output order.
-            let streamed_columns = StreamedRows::new(runs, num_pairs, &summary)
+            let streamed_columns = StreamedRows::new(runs, &summary)
                 .columns(&self.streamed_batch.batch, &self.streamed_columns)?;
             let buffered_columns = create_unmatched_columns(
                 &self.buffered_schema,
@@ -2373,7 +2382,7 @@ impl MaterializingSortMergeJoinStream {
             return Ok(());
         }
 
-        let frozen = self.materialize_pairs(runs, num_pairs, &summary)?;
+        let frozen = self.materialize_pairs(runs, &summary)?;
         // Track which buffered rows had all filter matches fail, so full join can
         // emit them as null-joined later.
         if self.join_type == JoinType::Full
@@ -2381,7 +2390,7 @@ impl MaterializingSortMergeJoinStream {
         {
             let mut offset = 0;
             for run in runs {
-                if let Some(batch) = run.buffered_batch {
+                if let Some(batch) = run.buffered_batch_idx {
                     let status = &mut self.buffered_data.batches[batch]
                         .join_filter_status[run.buffered_row..run.buffered_row + run.len];
                     for (i, state) in status.iter_mut().enumerate() {
@@ -2407,16 +2416,15 @@ impl MaterializingSortMergeJoinStream {
                     self.join_type,
                 )
             }
-            None if frozen.batch.num_rows() > 0 => self
+            None => self
                 .joined_record_batches
                 .push_batch_without_metadata(frozen.batch),
-            None => {}
         }
         Ok(())
     }
 
-    /// Materializes the `num_pairs` pairs of `runs`, of which some have a
-    /// buffered row, and evaluates the join filter on them.
+    /// Materializes the pairs of `runs`, of which some have a buffered row, and
+    /// evaluates the join filter on them.
     ///
     /// When the join filters first (see [`Self::filter_first`]), the filter runs
     /// on just the columns it reads, and only the pairs that pass are
@@ -2431,24 +2439,28 @@ impl MaterializingSortMergeJoinStream {
     fn materialize_pairs(
         &self,
         runs: &[PairRun],
-        num_pairs: usize,
         summary: &RunsSummary,
     ) -> Result<FrozenPairs> {
-        let streamed_rows = StreamedRows::new(runs, num_pairs, summary);
-        let buffered_rows = self.buffered_rows(runs, num_pairs, summary)?;
+        let num_pairs = summary.num_pairs;
+        let streamed_rows = StreamedRows::new(runs, summary);
+        let buffered_rows = self.buffered_rows(runs, summary)?;
         let filter = match &self.filter {
-            // An outer join keeps a pair of each streamed row, so filtering first
-            // saves nothing when every row has one pair.
+            // Filtering first saves nothing when neither side gathers, and an
+            // outer join, which keeps a pair of each streamed row, saves nothing
+            // either when every row has one pair.
             Some(filter)
                 if self.filter_first
-                    && !(streamed_rows.is_range() && buffered_rows.is_range())
+                    && !(matches!(streamed_rows, StreamedRows::Range(_))
+                        && matches!(
+                            buffered_rows,
+                            BufferedRows::Range(..) | BufferedRows::Nulls(..)
+                        ))
                     && (!self.deferred_filtering || num_pairs > runs.len()) =>
             {
                 filter
             }
-            filter => {
+            _ => {
                 return self.materialize_all_pairs(
-                    filter.as_ref(),
                     &streamed_rows,
                     &buffered_rows,
                     num_pairs,
@@ -2463,26 +2475,28 @@ impl MaterializingSortMergeJoinStream {
             buffered_rows.columns(&self.buffered_filter_columns)?;
         let mut streamed_arrays = streamed_filter_arrays.iter().cloned();
         let mut buffered_arrays = buffered_filter_arrays.iter().cloned();
+        let streamed_side = self.streamed_side();
         let columns = filter
             .column_indices()
             .iter()
-            .map(|column_index| {
-                if column_index.side == self.streamed_side() {
+            .map(|column_index| match column_index.side {
+                JoinSide::None => internal_err!("Unexpected JoinSide::None in filter"),
+                side if side == streamed_side => {
                     streamed_arrays.next().ok_or_else(|| {
                         internal_datafusion_err!("missing streamed filter column")
                     })
-                } else {
-                    buffered_arrays.next().ok_or_else(|| {
-                        internal_datafusion_err!("missing buffered filter column")
-                    })
                 }
+                _ => buffered_arrays.next().ok_or_else(|| {
+                    internal_datafusion_err!("missing buffered filter column")
+                }),
             })
             .collect::<Result<Vec<_>>>()?;
-        let schema = self
-            .filter_schema
-            .as_ref()
-            .unwrap_or_else(|| filter.schema());
-        let passed = evaluate_join_filter(filter, schema, columns, num_pairs)?;
+        let passed = evaluate_join_filter(
+            filter,
+            self.filter_schema.as_ref(),
+            columns,
+            num_pairs,
+        )?;
         let kept = if self.deferred_filtering {
             passed_or_first_of_row(runs, &passed)
         } else {
@@ -2544,10 +2558,9 @@ impl MaterializingSortMergeJoinStream {
         })
     }
 
-    /// Materializes every pair, then evaluates `filter`, if any, on them.
+    /// Materializes every pair, then evaluates the join filter, if any, on them.
     fn materialize_all_pairs(
         &self,
-        filter: Option<&JoinFilter>,
         streamed_rows: &StreamedRows,
         buffered_rows: &BufferedRows,
         num_pairs: usize,
@@ -2559,6 +2572,7 @@ impl MaterializingSortMergeJoinStream {
 
         // `get_filter_columns` takes arrays in join-side order. For a Right join
         // the streamed side is the join's right input, hence the swap.
+        let filter = self.filter.as_ref();
         let filter_columns = if self.join_type == JoinType::Right {
             get_filter_columns(filter, &buffered_columns, &streamed_columns)?
         } else {
@@ -2581,11 +2595,12 @@ impl MaterializingSortMergeJoinStream {
                 passed: None,
             });
         };
-        let schema = self
-            .filter_schema
-            .as_ref()
-            .unwrap_or_else(|| filter.schema());
-        let passed = evaluate_join_filter(filter, schema, filter_columns, num_pairs)?;
+        let passed = evaluate_join_filter(
+            filter,
+            self.filter_schema.as_ref(),
+            filter_columns,
+            num_pairs,
+        )?;
         Ok(if self.deferred_filtering {
             FrozenPairs {
                 batch,
@@ -2603,11 +2618,7 @@ impl MaterializingSortMergeJoinStream {
 
     /// The side of the join's filter that the streamed input is on.
     fn streamed_side(&self) -> JoinSide {
-        if self.join_type == JoinType::Right {
-            JoinSide::Right
-        } else {
-            JoinSide::Left
-        }
+        SortMergeJoinExec::probe_side(&self.join_type)
     }
 
     /// The output columns, given the streamed and the buffered ones.
@@ -2623,25 +2634,30 @@ impl MaterializingSortMergeJoinStream {
         }
     }
 
-    /// Where the buffered rows of `runs`, which hold `num_pairs` pairs, are: a
-    /// range of one batch, ranges of several batches when the runs are long,
-    /// and otherwise a row per pair, of one batch or, with a source for
-    /// `interleave`, of several. Nulls stand for pairs without a buffered row.
+    /// Where the buffered rows of `runs` are: a range of one batch, ranges of
+    /// several batches when the runs are long, and otherwise a row per pair, of
+    /// one batch or, with a source for `interleave`, of several. Nulls stand for
+    /// pairs without a buffered row.
     fn buffered_rows(
         &self,
         runs: &[PairRun],
-        num_pairs: usize,
         summary: &RunsSummary,
     ) -> Result<BufferedRows<'_>> {
         let RunsSummary {
+            num_pairs,
             num_ranges,
-            batches: Some((min_batch_idx, max_batch_idx)),
+            batch_bounds,
             nulls,
             ..
-        } = *summary
-        else {
+        } = *summary;
+        // Nothing to gather when no pair has a buffered row or the join reads no
+        // buffered column
+        let Some((min_batch_idx, max_batch_idx)) = batch_bounds else {
             return Ok(BufferedRows::Nulls(&self.buffered_schema, num_pairs));
         };
+        if self.buffered_gathered_columns.is_empty() {
+            return Ok(BufferedRows::Nulls(&self.buffered_schema, num_pairs));
+        }
         if num_ranges == 1 {
             let start = runs[0].buffered_row;
             return Ok(BufferedRows::Range(
@@ -2711,12 +2727,13 @@ impl MaterializingSortMergeJoinStream {
         // Sentinel for "no source index assigned to this buffered batch yet".
         const UNSEEN: usize = usize::MAX;
         let mut source_of_batch = vec![UNSEEN; max_batch_idx - min_batch_idx + 1];
-        let mut source_batches: Vec<usize> = vec![];
+        let mut source_batches: Vec<usize> =
+            Vec::with_capacity(runs.len().min(source_of_batch.len()));
         if min_batch_idx == max_batch_idx {
             source_of_batch[0] = 0;
             source_batches.push(min_batch_idx);
         } else {
-            for batch_idx in runs.iter().filter_map(|run| run.buffered_batch) {
+            for batch_idx in runs.iter().filter_map(|run| run.buffered_batch_idx) {
                 let slot = &mut source_of_batch[batch_idx - min_batch_idx];
                 if *slot == UNSEEN {
                     *slot = source_batches.len();
@@ -2725,32 +2742,29 @@ impl MaterializingSortMergeJoinStream {
             }
         }
         // Read each source batch once (spilled batches require disk I/O).
-        let batches = source_batches
+        let source_data = source_batches
             .iter()
             .map(|&idx| self.buffered_data.batches[idx].in_memory())
             .collect::<Result<Vec<_>>>()?;
-        let source = |range: CopiedRange| CopiedRange {
+        let source = |range: BufferedRange| BufferedRange {
             source: range
                 .source
                 .map(|batch_idx| source_of_batch[batch_idx - min_batch_idx]),
             ..range
         };
         Ok(if num_pairs >= num_ranges * MIN_COPIED_RUN_LEN {
+            let mut ranges = Vec::with_capacity(num_ranges);
+            ranges.extend(buffered_ranges(runs).map(source));
             BufferedRows::Ranges {
-                batches,
-                ranges: buffered_ranges(runs).map(source).collect(),
+                batches: source_data,
+                ranges,
+                nulls,
                 num_rows: num_pairs,
             }
         } else {
             // Gathering row by row needs no merged ranges.
-            let ranges = runs.iter().map(|run| {
-                source(CopiedRange {
-                    source: run.buffered_batch,
-                    start: run.buffered_row,
-                    len: run.len,
-                })
-            });
-            gather_ranges(batches, ranges, nulls, num_pairs)
+            let ranges = runs.iter().map(|run| source(run.buffered_range()));
+            gather_ranges(source_data, ranges, nulls, num_pairs)
         })
     }
 
@@ -2985,17 +2999,28 @@ fn output_columns(
         .collect()
 }
 
+/// The columns of `side` that `filter` reads, in its order.
+fn filter_columns(filter: Option<&JoinFilter>, side: JoinSide) -> Vec<usize> {
+    filter
+        .iter()
+        .flat_map(|f| f.column_indices())
+        .filter(|c| c.side == side)
+        .map(|c| c.index)
+        .collect()
+}
+
 /// Evaluates `filter` over `num_rows` pairs whose `columns` follow the filter's
-/// intermediate `schema`, and returns which pairs pass. A NULL result does not
-/// pass, as in SQL.
+/// intermediate schema, or `filter_schema` if given, and returns which pairs
+/// pass. A NULL result does not pass, as in SQL.
 fn evaluate_join_filter(
     filter: &JoinFilter,
-    schema: &SchemaRef,
+    filter_schema: Option<&SchemaRef>,
     columns: Vec<ArrayRef>,
     num_rows: usize,
 ) -> Result<BooleanArray> {
     // A filter that reads no columns (e.g. a bound parameter or a volatile
     // function) still has to be evaluated, so the batch carries its row count.
+    let schema = filter_schema.unwrap_or_else(|| filter.schema());
     let batch = new_batch(schema, columns, num_rows)?;
     let result = filter.expression().evaluate(&batch)?.into_array(num_rows)?;
     Ok(boolean_mask_from_filter(as_boolean_array(&result)?))

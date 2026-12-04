@@ -5542,7 +5542,9 @@ async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
 /// only within one buffered batch. Key 1's group starts at row 32 of one
 /// buffered batch and ends at row 32 of the next, so the first streamed row's
 /// run in the second batch ends at the row where the second streamed row's run
-/// starts in the first batch.
+/// starts in the first batch. The dictionary column is gathered with
+/// `interleave`, since copying would concatenate the batches' dictionaries, here
+/// 200 values for `Int8` keys.
 #[tokio::test]
 async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
     let left = build_table(
@@ -5550,14 +5552,29 @@ async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
         ("b1", &vec![0, 0]),
         ("c1", &vec![10, 11]),
     );
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("a2", DataType::Int32, false),
+        Field::new("c2", DataType::Int32, false),
+        Field::new_dictionary("d2", DataType::Int8, DataType::Utf8, false),
+    ]));
+    // Row `i` has `c2 = first_c2 + i` and `d2 = "v{c2}"`.
     let batch = |first_key: i32, first_c2: i32| {
-        build_table_i32(
-            ("a2", &(0..64).map(|i| first_key + i / 32).collect()),
-            ("b2", &vec![0; 64]),
-            ("c2", &(first_c2..first_c2 + 64).collect()),
+        let values = (first_c2..first_c2 + 100).map(|i| format!("v{i}"));
+        RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    (0..64).map(|i| first_key + i / 32),
+                )),
+                Arc::new(Int32Array::from_iter_values(first_c2..first_c2 + 64)),
+                Arc::new(DictionaryArray::<Int8Type>::try_new(
+                    Int8Array::from_iter_values(0..64),
+                    Arc::new(StringArray::from_iter_values(values)),
+                )?),
+            ],
         )
     };
-    let right = build_table_from_batches(vec![batch(0, 0), batch(1, 64)]);
+    let right = build_table_from_batches(vec![batch(0, 0)?, batch(1, 64)?]);
     let on = vec![(
         Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
         Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
@@ -5565,21 +5582,23 @@ async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
     let (_, batches) = join_collect(left, right, on, Inner).await?;
     let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
     let c2 = output
-        .column(5)
+        .column(4)
         .as_any()
         .downcast_ref::<Int32Array>()
         .unwrap();
-    assert_eq!(
-        c2.values().to_vec(),
-        (32..96).chain(32..96).collect::<Vec<_>>()
-    );
+    let expected: Vec<i32> = (32..96).chain(32..96).collect();
+    assert_eq!(c2.values().to_vec(), expected);
+    let d2 = arrow::compute::cast(output.column(5), &DataType::Utf8)?;
+    let d2 = d2.as_any().downcast_ref::<StringArray>().unwrap();
+    let expected: Vec<String> = expected.iter().map(|i| format!("v{i}")).collect();
+    assert_eq!(d2.iter().flatten().collect::<Vec<_>>(), expected);
     Ok(())
 }
 
 /// Long runs of buffered rows are copied as ranges. Here they come from two
 /// buffered batches, with a null-joined pair between them and nulls in the
-/// copied columns: integers and strings, which have their own copies, and
-/// booleans, which `MutableArrayData` copies.
+/// columns: integers and strings, which are copied, and booleans, which are
+/// gathered.
 #[tokio::test]
 async fn join_left_copies_runs_of_several_batches() -> Result<()> {
     let left = build_table(
@@ -5631,51 +5650,6 @@ async fn join_left_copies_runs_of_several_batches() -> Result<()> {
         ])?;
         assert_eq!(output.column(3 + column), &expected, "column {column}");
     }
-    Ok(())
-}
-
-/// A dictionary column copied from several buffered batches would concatenate
-/// their dictionaries, here 200 values for `Int8` keys, so it is gathered with
-/// `interleave`, which merges them.
-#[tokio::test]
-async fn join_dictionary_column_of_several_buffered_batches() -> Result<()> {
-    let left = build_table(
-        ("a1", &vec![1, 1]),
-        ("b1", &vec![0, 0]),
-        ("c1", &vec![10, 11]),
-    );
-    let right_schema = Arc::new(Schema::new(vec![
-        Field::new("a2", DataType::Int32, false),
-        Field::new_dictionary("d2", DataType::Int8, DataType::Utf8, false),
-    ]));
-    let batch = |name: &str| {
-        let values: Vec<String> = (0..100).map(|i| format!("{name}{i}")).collect();
-        let dictionary = DictionaryArray::<Int8Type>::try_new(
-            Int8Array::from_iter_values(0..64),
-            Arc::new(StringArray::from(values)),
-        )?;
-        RecordBatch::try_new(
-            Arc::clone(&right_schema),
-            vec![
-                Arc::new(Int32Array::from(vec![1; 64])),
-                Arc::new(dictionary),
-            ],
-        )
-    };
-    let right = build_table_from_batches(vec![batch("x")?, batch("y")?]);
-    let on = vec![(
-        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
-        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
-    )];
-    let (_, batches) = join_collect(left, right, on, Inner).await?;
-    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-    let d2 = arrow::compute::cast(output.column(4), &DataType::Utf8)?;
-    let d2 = d2.as_any().downcast_ref::<StringArray>().unwrap();
-    let expected: Vec<String> = ["x", "y", "x", "y"]
-        .iter()
-        .flat_map(|name| (0..64).map(move |i| format!("{name}{i}")))
-        .collect();
-    assert_eq!(d2.iter().flatten().collect::<Vec<_>>(), expected);
     Ok(())
 }
 
