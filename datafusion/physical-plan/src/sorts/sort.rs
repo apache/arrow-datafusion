@@ -1344,7 +1344,7 @@ fn get_reserved_bytes_for_next_record_batch(
 /// views. Every sorted run is charged for those buffers in full, so buffered
 /// batches that share them must be charged for them each, too. Otherwise the
 /// sorter buffers more batches than the merge of their sorted runs can hold.
-fn sorted_copy_keeps_buffers(data_type: &DataType) -> bool {
+pub(crate) fn sorted_copy_keeps_buffers(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8View
         | DataType::BinaryView
