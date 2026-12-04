@@ -79,13 +79,13 @@ pub struct PullUpCorrelatedExpr {
     pub having_like_join_filters: Vec<Expr>,
     /// whether we have converted a scalar aggregation into a group aggregation. When unnesting
     /// lateral joins, we need to produce a left outer join in such cases.
-    ///
-    /// An `Aggregate` above stops the pull up when this is set. `f_up` visits
-    /// the aggregate that sets it before any node above.
     pub pulled_up_scalar_agg: bool,
     /// Whether the pull up added a correlated column to the `GROUP BY` of an
     /// aggregate that had none. Unlike [`Self::pulled_up_scalar_agg`], an
     /// uncorrelated aggregate visited after a correlated filter leaves it unset.
+    ///
+    /// An `Aggregate` above stops the pull up when this is set. `f_up` visits
+    /// the aggregate that sets it before any node above.
     regrouped_scalar_agg: bool,
     /// Every correlated conjunct that a `Filter` of the subquery applies,
     /// before `remove_duplicated_filter` drops the ones that the `IN`
@@ -646,11 +646,13 @@ impl PullUpCorrelatedExpr {
             LogicalPlan::Aggregate(aggregate)
                 if self.in_predicate_opt.is_some() || !self.join_filters.is_empty() =>
             {
-                // A pulled up scalar aggregate below gives no row for unmatched
-                // outer rows, so this aggregate would see an empty input. Stop
-                // the rewrite here, since rebuilding the nodes above can fail
-                // with a schema error. See https://github.com/apache/datafusion/issues/26508
-                if self.pulled_up_scalar_agg {
+                // A scalar aggregate below that the pull up regrouped by a
+                // correlated column gives no row for unmatched outer rows, so
+                // this aggregate would see an empty input. Stop the rewrite
+                // here, since rebuilding the nodes above can fail with a schema
+                // error. An uncorrelated scalar aggregate below still gives its
+                // one row. See https://github.com/apache/datafusion/issues/26508
+                if self.regrouped_scalar_agg {
                     self.can_pull_up = false;
                     return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
                 }
