@@ -64,6 +64,7 @@ use datafusion_execution::spill_file::{SpillFile, SpillWriter, TempFileFactory};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::BinaryExpr;
+use datafusion_physical_expr::expressions::IsNullExpr;
 use datafusion_physical_expr::expressions::Literal;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -5596,9 +5597,9 @@ async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
 }
 
 /// Long runs of buffered rows are copied as ranges. Here they come from two
-/// buffered batches, with a null-joined pair between them and nulls in the
-/// columns: integers and strings, which are copied, and booleans, which are
-/// gathered.
+/// buffered batches, with a null-joined pair between them, into a key without
+/// nulls and columns with nulls: integers and strings, which are copied, and
+/// booleans, which are gathered.
 #[tokio::test]
 async fn join_left_copies_runs_of_several_batches() -> Result<()> {
     let left = build_table(
@@ -5641,7 +5642,7 @@ async fn join_left_copies_runs_of_several_batches() -> Result<()> {
     )];
     let (_, batches) = join_collect(left, right, on, Left).await?;
     let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-    for column in [1, 2, 3] {
+    for column in 0..4 {
         let expected = arrow::compute::concat(&[
             first.column(column).slice(0, 40).as_ref(),
             new_null_array(first.column(column).data_type(), 1).as_ref(),
@@ -5650,6 +5651,67 @@ async fn join_left_copies_runs_of_several_batches() -> Result<()> {
         ])?;
         assert_eq!(output.column(3 + column), &expected, "column {column}");
     }
+    Ok(())
+}
+
+/// A null-joined pair that passes the filter keeps its NULL buffered values
+/// when its freeze filters a run of buffered rows: the run of key 1 and the
+/// pair of key 2, which key 3 keeps in one freeze.
+#[tokio::test]
+async fn join_left_keeps_nulls_of_passing_null_joined_pair() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 2]),
+        ("b1", &vec![0, 0]),
+        ("c1", &vec![10, 20]),
+    );
+    let right = build_table(
+        ("a2", &[vec![1; 24], vec![3]].concat()),
+        ("b2", &(0..25).collect()),
+        ("c2", &vec![0; 25]),
+    );
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    // `a2 IS NULL OR b2 < 5`
+    let filter = JoinFilter::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(IsNullExpr::new(Arc::new(Column::new("a2", 0)))),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("b2", 1)),
+                Operator::Lt,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(5)))),
+            )),
+        )),
+        vec![
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Right,
+            },
+        ],
+        Arc::new(Schema::new(vec![
+            Field::new("a2", DataType::Int32, true),
+            Field::new("b2", DataType::Int32, true),
+        ])),
+    );
+    let (_, batches) = join_collect_with_filter(left, right, on, filter, Left).await?;
+    assert_snapshot!(batches_to_string(&batches), @r"
+    +----+----+----+----+----+----+
+    | a1 | b1 | c1 | a2 | b2 | c2 |
+    +----+----+----+----+----+----+
+    | 1  | 0  | 10 | 1  | 0  | 0  |
+    | 1  | 0  | 10 | 1  | 1  | 0  |
+    | 1  | 0  | 10 | 1  | 2  | 0  |
+    | 1  | 0  | 10 | 1  | 3  | 0  |
+    | 1  | 0  | 10 | 1  | 4  | 0  |
+    | 2  | 0  | 20 |    |    |    |
+    +----+----+----+----+----+----+
+    ");
     Ok(())
 }
 
