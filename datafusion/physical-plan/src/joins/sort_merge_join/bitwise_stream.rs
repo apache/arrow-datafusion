@@ -122,9 +122,10 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
 };
 use arrow::compute::{BatchCoalescer, SortOptions, and, filter_record_batch, not};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::util::bit_chunk_iterator::UnalignedBitChunk;
 use arrow::util::bit_util::apply_bitwise_binary_op;
+use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::instant::Instant;
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, internal_err,
@@ -151,15 +152,49 @@ fn evaluate_join_keys(
         .collect()
 }
 
+/// How [`find_key_group_end`] searches a batch for the end of a key group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyGroupSearch {
+    /// Gallop from the start of the group, so that the number of comparisons
+    /// grows with the size of the group rather than the size of the batch.
+    Gallop,
+    /// Binary search the rest of the batch.
+    Binary,
+}
+
+impl KeyGroupSearch {
+    /// The search to use for join keys of `key_types`.
+    ///
+    /// Galloping assumes the rows that equal the first row of a group are
+    /// next to each other. Join keys treat `-0.0` and `+0.0` as equal while
+    /// sorting puts all `-0.0` first (see
+    /// [`float_semantics`](datafusion_common::float_semantics)), so a float
+    /// followed by another key column can leave them apart: `(-0.0, 1)` sorts
+    /// between `(-0.0, 0)` and `(+0.0, 0)`. Such keys, and nested keys that
+    /// hold a float, keep the binary search they had until sorting and
+    /// joining agree.
+    pub(super) fn for_key_types(key_types: &[DataType]) -> Self {
+        let Some((last, others)) = key_types.split_last() else {
+            return Self::Gallop;
+        };
+        if others.iter().any(has_float_leaf) || (last.is_nested() && has_float_leaf(last))
+        {
+            Self::Binary
+        } else {
+            Self::Gallop
+        }
+    }
+}
+
 /// Find the first index in `key_arrays` starting from `from` where the key
 /// differs from the key at `from`. Uses a pre-built `JoinKeyComparator` for
 /// zero-alloc ordinal comparison without per-row type dispatch.
 ///
 /// Optimized for join workloads: checks adjacent and boundary keys before
-/// galloping to the end of the group, since most key groups are small (often
-/// 1). The search then costs a number of comparisons that grows with the
-/// size of the group rather than with the size of the batch.
+/// searching for the end of the group as `search` says, since most key groups
+/// are small (often 1).
 pub(super) fn find_key_group_end(
+    search: KeyGroupSearch,
     cmp: &JoinKeyComparator,
     from: usize,
     len: usize,
@@ -181,19 +216,23 @@ pub(super) fn find_key_group_end(
     }
 
     // The key at `next` matches and the key at `last` doesn't: rows before
-    // `lo` match and the row at `hi` doesn't. Gallop from the start of the
-    // group in doubling steps, then binary search the step that overshot.
+    // `lo` match and the row at `hi` doesn't.
     let mut lo = next + 1;
     let mut hi = last;
-    let mut step = 1;
-    while lo + step - 1 < hi {
-        let probe = lo + step - 1;
-        if cmp.compare(from, probe) == Ordering::Equal {
-            lo = probe + 1;
-            step *= 2;
-        } else {
-            hi = probe;
-            break;
+    if search == KeyGroupSearch::Gallop {
+        // Probe in doubling steps from the start of the group, leaving the
+        // binary search below only the step that overshot. Comparing `step`
+        // with the rows left keeps the probe index from overflowing.
+        let mut step: usize = 1;
+        while step <= hi - lo {
+            let probe = lo + (step - 1);
+            if cmp.compare(from, probe) == Ordering::Equal {
+                lo = probe + 1;
+                step = step.saturating_mul(2);
+            } else {
+                hi = probe;
+                break;
+            }
         }
     }
     while lo < hi {
@@ -335,6 +374,8 @@ pub(crate) struct BitwiseSortMergeJoinStream {
     outer_self_cmp: Option<JoinKeyComparator>,
     /// Comparator for inner self-comparison (find_key_group_end on inner)
     inner_self_cmp: Option<JoinKeyComparator>,
+    /// How the end of a key group is searched for, fixed by the key types.
+    key_group_search: KeyGroupSearch,
 }
 
 impl BitwiseSortMergeJoinStream {
@@ -381,6 +422,12 @@ impl BitwiseSortMergeJoinStream {
             join_type,
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
         );
+        let outer_schema = outer.schema();
+        let key_types = on_outer
+            .iter()
+            .map(|key| key.data_type(&outer_schema))
+            .collect::<Result<Vec<_>>>()?;
+        let key_group_search = KeyGroupSearch::for_key_types(&key_types);
 
         let join_time = MetricBuilder::new(metrics).subset_time("join_time", partition);
         let input_batches =
@@ -425,6 +472,7 @@ impl BitwiseSortMergeJoinStream {
             outer_inner_cmp: None,
             outer_self_cmp: None,
             inner_self_cmp: None,
+            key_group_search,
         };
 
         let stream = async_try_stream(|mut emitter| async move {
@@ -674,7 +722,12 @@ impl BitwiseSortMergeJoinStream {
     fn mark_outer_key_group_matched(&mut self) -> Result<()> {
         let num_outer = self.outer_batch.as_ref().unwrap().num_rows();
         let from = self.outer_offset;
-        let group_end = find_key_group_end(self.get_outer_self_cmp()?, from, num_outer);
+        let group_end = find_key_group_end(
+            self.key_group_search,
+            self.get_outer_self_cmp()?,
+            from,
+            num_outer,
+        );
 
         for i in from..group_end {
             self.matched.set_bit(i, true);
@@ -694,8 +747,12 @@ impl BitwiseSortMergeJoinStream {
             };
             let num_inner = inner_batch.num_rows();
             let from = self.inner_offset;
-            let group_end =
-                find_key_group_end(self.get_inner_self_cmp()?, from, num_inner);
+            let group_end = find_key_group_end(
+                self.key_group_search,
+                self.get_inner_self_cmp()?,
+                from,
+                num_inner,
+            );
 
             if group_end < num_inner {
                 self.inner_offset = group_end;
@@ -736,8 +793,12 @@ impl BitwiseSortMergeJoinStream {
         while let Some(inner_batch) = &self.inner_batch {
             let num_inner = inner_batch.num_rows();
             let from = self.inner_offset;
-            let group_end =
-                find_key_group_end(self.get_inner_self_cmp()?, from, num_inner);
+            let group_end = find_key_group_end(
+                self.key_group_search,
+                self.get_inner_self_cmp()?,
+                from,
+                num_inner,
+            );
 
             let inner_batch = self.inner_batch.as_ref().unwrap();
             let slice = inner_batch.slice(from, group_end - from);
@@ -824,8 +885,12 @@ impl BitwiseSortMergeJoinStream {
         );
 
         let outer_group_start = self.outer_offset;
-        let outer_group_end =
-            find_key_group_end(self.get_outer_self_cmp()?, outer_group_start, num_outer);
+        let outer_group_end = find_key_group_end(
+            self.key_group_search,
+            self.get_outer_self_cmp()?,
+            outer_group_start,
+            num_outer,
+        );
         let outer_group_len = outer_group_end - outer_group_start;
 
         let filter = self.filter.as_ref().unwrap();
@@ -1017,8 +1082,12 @@ impl BitwiseSortMergeJoinStream {
     fn skip_outer_key_group(&mut self) -> Result<()> {
         let num_outer = self.outer_batch.as_ref().unwrap().num_rows();
         let from = self.outer_offset;
-        self.outer_offset =
-            find_key_group_end(self.get_outer_self_cmp()?, from, num_outer);
+        self.outer_offset = find_key_group_end(
+            self.key_group_search,
+            self.get_outer_self_cmp()?,
+            from,
+            num_outer,
+        );
         Ok(())
     }
 
@@ -1029,7 +1098,12 @@ impl BitwiseSortMergeJoinStream {
     fn try_skip_inner_key_group(&mut self) -> Result<bool> {
         let num_inner = self.inner_batch.as_ref().unwrap().num_rows();
         let from = self.inner_offset;
-        let group_end = find_key_group_end(self.get_inner_self_cmp()?, from, num_inner);
+        let group_end = find_key_group_end(
+            self.key_group_search,
+            self.get_inner_self_cmp()?,
+            from,
+            num_inner,
+        );
         if group_end >= num_inner {
             return Ok(false);
         }
@@ -1051,16 +1125,24 @@ impl BitwiseSortMergeJoinStream {
 
         let num_inner = self.inner_batch.as_ref().unwrap().num_rows();
         let inner_from = self.inner_offset;
-        let inner_group_end =
-            find_key_group_end(self.get_inner_self_cmp()?, inner_from, num_inner);
+        let inner_group_end = find_key_group_end(
+            self.key_group_search,
+            self.get_inner_self_cmp()?,
+            inner_from,
+            num_inner,
+        );
         if inner_group_end >= num_inner {
             return Ok(false);
         }
 
         let num_outer = self.outer_batch.as_ref().unwrap().num_rows();
         let outer_from = self.outer_offset;
-        let outer_group_end =
-            find_key_group_end(self.get_outer_self_cmp()?, outer_from, num_outer);
+        let outer_group_end = find_key_group_end(
+            self.key_group_search,
+            self.get_outer_self_cmp()?,
+            outer_from,
+            num_outer,
+        );
         if outer_group_end >= num_outer {
             return Ok(false);
         }

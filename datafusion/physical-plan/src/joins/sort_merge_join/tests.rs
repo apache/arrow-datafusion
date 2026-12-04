@@ -8399,10 +8399,10 @@ async fn left_join_with_partial_filter_preserves_streamed_order() -> Result<()> 
 /// `find_key_group_end` returns the end of the run of rows sharing the key
 /// at `from`, for every run length, every start row (a key group that
 /// continues from the previous batch is entered mid-run) and every batch
-/// length.
+/// length, whichever way it searches.
 #[test]
 fn bitwise_find_key_group_end_matches_linear_scan() -> Result<()> {
-    use super::bitwise_stream::find_key_group_end;
+    use super::bitwise_stream::{KeyGroupSearch, find_key_group_end};
     use crate::joins::utils::JoinKeyComparator;
 
     // Short runs next to long ones, on both sides of the powers of two the
@@ -8423,16 +8423,113 @@ fn bitwise_find_key_group_end_matches_linear_scan() -> Result<()> {
         NullEquality::NullEqualsNothing,
     )?;
 
-    for len in 1..=keys.len() {
-        for from in 0..len {
-            let expected = (from..len)
-                .find(|&row| keys[row] != keys[from])
-                .unwrap_or(len);
-            assert_eq!(
-                find_key_group_end(&cmp, from, len),
-                expected,
-                "from={from}, len={len}"
-            );
+    for search in [KeyGroupSearch::Gallop, KeyGroupSearch::Binary] {
+        for len in 1..=keys.len() {
+            for from in 0..len {
+                let expected = (from..len)
+                    .find(|&row| keys[row] != keys[from])
+                    .unwrap_or(len);
+                assert_eq!(
+                    find_key_group_end(search, &cmp, from, len),
+                    expected,
+                    "{search:?}, from={from}, len={len}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Only join keys whose equal rows a sort leaves next to each other gallop:
+/// a float followed by another key column, or inside a nested key, does not.
+#[test]
+fn bitwise_key_group_search_for_key_types() {
+    use super::bitwise_stream::KeyGroupSearch::{self, Binary, Gallop};
+
+    let float_struct =
+        DataType::Struct(vec![Field::new("f", DataType::Float32, true)].into());
+    for (key_types, expected) in [
+        (vec![DataType::Int32], Gallop),
+        (vec![DataType::Utf8, DataType::Int64], Gallop),
+        (vec![DataType::Float64], Gallop),
+        (vec![DataType::Int32, DataType::Float64], Gallop),
+        (vec![DataType::Float64, DataType::Int32], Binary),
+        (vec![DataType::Float16, DataType::Float64], Binary),
+        (vec![float_struct.clone()], Binary),
+        (vec![DataType::Int32, float_struct], Binary),
+    ] {
+        assert_eq!(
+            KeyGroupSearch::for_key_types(&key_types),
+            expected,
+            "{key_types:?}"
+        );
+    }
+}
+
+/// Join keys treat `-0.0` and `+0.0` as equal, but sorting puts every `-0.0`
+/// first. With a float followed by another key column, the rows of one key
+/// group are then not next to each other: `(-0.0, 1)` sorts between
+/// `(-0.0, 0)` and `(+0.0, 0)`. The search for the end of the `(0.0, 0)`
+/// group must stop at it rather than step over it.
+#[tokio::test]
+async fn bitwise_float_key_before_another_key_keeps_split_group() -> Result<()> {
+    use arrow::array::{AsArray, Float64Array};
+
+    let sorted_table =
+        |names: [&str; 2], a: Vec<f64>, b: Vec<i32>| -> Result<Arc<dyn ExecutionPlan>> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(names[0], DataType::Float64, false),
+                Field::new(names[1], DataType::Int32, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Float64Array::from(a)),
+                    Arc::new(Int32Array::from(b)),
+                ],
+            )?;
+            let input = TestMemoryExec::try_new_exec(&[vec![batch]], schema, None)?;
+            let ordering = LexOrdering::new(vec![
+                PhysicalSortExpr::new_default(Arc::new(Column::new(names[0], 0))),
+                PhysicalSortExpr::new_default(Arc::new(Column::new(names[1], 1))),
+            ])
+            .unwrap();
+            Ok(Arc::new(SortExec::new(ordering, input)))
+        };
+
+    let left = sorted_table(["a1", "b1"], vec![-0.0], vec![1])?;
+    // Sorts to (-0.0, 0) x 3, (-0.0, 1), (+0.0, 0), (+0.0, 2)
+    let right = sorted_table(
+        ["a2", "b2"],
+        vec![0.0, -0.0, 0.0, -0.0, -0.0, -0.0],
+        vec![2, 0, 0, 1, 0, 0],
+    )?;
+    let on: JoinOn = vec![
+        (
+            Arc::new(Column::new("a1", 0)) as _,
+            Arc::new(Column::new("a2", 0)) as _,
+        ),
+        (
+            Arc::new(Column::new("b1", 1)) as _,
+            Arc::new(Column::new("b2", 1)) as _,
+        ),
+    ];
+
+    for (join_type, expected_rows) in [(LeftSemi, 1), (LeftAnti, 0), (LeftMark, 1)] {
+        let (_, batches) =
+            join_collect(Arc::clone(&left), Arc::clone(&right), on.clone(), join_type)
+                .await?;
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, expected_rows, "{join_type:?}");
+        if join_type == LeftMark {
+            let marks: Vec<bool> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let mark = batch.column(batch.num_columns() - 1).as_boolean();
+                    mark.values().iter().collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(marks, [true]);
         }
     }
     Ok(())
