@@ -1590,9 +1590,6 @@ impl AggregateExec {
         child_statistics: &Statistics,
         partition: Option<usize>,
     ) -> Result<Statistics> {
-        // TODO stats: aggr expression:
-        // - aggregations sometimes also preserve invariants such as min, max...
-
         // A partial aggregate can emit a group more than once.
         let plain_group_by = self.group_by().is_single();
         let use_range_bounds =
@@ -1639,6 +1636,14 @@ impl AggregateExec {
                 column_statistics[idx].max_value = key_stats.max_value;
                 column_statistics[idx].min_value = key_stats.min_value;
                 column_statistics[idx].distinct_count = key_stats.distinct_count;
+            }
+
+            if plain_group_by && !self.group_by().is_empty() {
+                self.compute_aggregate_column_statistics(
+                    child_statistics,
+                    &input_schema,
+                    &mut column_statistics,
+                );
             }
 
             column_statistics
@@ -1688,6 +1693,57 @@ impl AggregateExec {
                     total_byte_size,
                 })
             }
+        }
+    }
+
+    fn compute_aggregate_column_statistics(
+        &self,
+        child: &Statistics,
+        input_schema: &Schema,
+        output: &mut [ColumnStatistics],
+    ) {
+        let merge = self.mode.input_mode() == AggregateInputMode::Partial;
+        let partial = self.mode.output_mode() == AggregateOutputMode::Partial;
+        let mut state_index = self.group_by().num_output_exprs();
+        let mut output_index = state_index;
+
+        for (expr, filter) in self.aggr_expr().iter().zip(self.filter_expr()) {
+            let field = expr.field();
+            let fields = if merge || partial {
+                let Ok(fields) = expr.state_fields() else {
+                    return;
+                };
+                fields
+            } else {
+                vec![]
+            };
+            let same_type_as_output = !(merge || partial)
+                || matches!(fields.as_slice(), [state] if state.data_type() == field.data_type());
+            if same_type_as_output && !expr.is_distinct() && filter.is_none() {
+                let input_stats = if merge {
+                    child.column_statistics.get(state_index).cloned()
+                } else if let [arg] = expr.expressions().as_slice() {
+                    Some(Self::group_key_statistics(
+                        arg.as_ref(),
+                        child,
+                        input_schema,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(input_stats) = input_stats
+                    && let Some(stats) = expr.fun().inner().grouped_statistics(
+                        &input_stats,
+                        child.num_rows,
+                        field.data_type(),
+                        merge,
+                    )
+                {
+                    output[output_index] = stats;
+                }
+            }
+            state_index += fields.len();
+            output_index += if partial { fields.len() } else { 1 };
         }
     }
 
