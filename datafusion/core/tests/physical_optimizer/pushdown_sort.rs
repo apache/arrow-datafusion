@@ -1620,7 +1620,7 @@ fn test_sort_pushdown_exact_more_partitions_without_fetch() {
 #[test]
 fn test_sort_pushdown_exact_more_partitions_under_merge() {
     // A per-partition sort under a merge: the merge already combines every
-    // partition, so the extra partitions need nothing new.
+    // partition, so the extra partitions only share the buffer.
     let a = sort_expr("a", &schema());
     let ordering = LexOrdering::new(vec![a]).unwrap();
     let sort = sort_exec_with_fetch_and_preserve_partitioning(
@@ -1641,7 +1641,7 @@ fn test_sort_pushdown_exact_more_partitions_under_merge() {
       output:
         Ok:
           - SortPreservingMergeExec: [a@0 ASC], fetch=10
-          -   BufferExec: capacity=1073741824
+          -   BufferExec: capacity=357913941
           -     LocalLimitExec: fetch=10
           -       TestScan: requested_ordering=[a@0 ASC]
     "

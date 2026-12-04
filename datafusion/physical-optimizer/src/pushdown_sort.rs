@@ -130,6 +130,7 @@ fn pushdown_sorts(
                 return Ok(Transformed::no(plan));
             }
             let required_ordering = sort_child.expr();
+            let input_partitions = sort_input.output_partitioning().partition_count();
             match sort_input.try_pushdown_sort(required_ordering)? {
                 SortOrderPushdownResult::Exact { inner } => {
                     // Preserve fetch (LIMIT) from the eliminated SortExec.
@@ -145,8 +146,13 @@ fn pushdown_sorts(
                     // Insert BufferExec to replace SortExec's buffering role.
                     // SortExec buffered all data in memory; BufferExec provides
                     // bounded buffering so SPM doesn't stall on I/O.
+                    let capacity = partition_buffer_capacity(
+                        buffer_capacity,
+                        input_partitions,
+                        &inner,
+                    );
                     let buffered: Arc<dyn ExecutionPlan> =
-                        Arc::new(BufferExec::new(inner, buffer_capacity));
+                        Arc::new(BufferExec::new(inner, capacity));
                     let new_spm =
                         SortPreservingMergeExec::new(spm.expr().clone(), buffered)
                             .with_fetch(spm.fetch());
@@ -210,15 +216,11 @@ fn pushdown_sorts(
                     None => inner,
                 };
                 // As in the merge pattern above, a buffer takes over the sort's
-                // buffering so the merge does not stall on I/O. The source chose the
-                // partition count, which can be large, and a partition whose rows sort
-                // after another's keeps reading until its buffer is full, so the
-                // partitions share `buffer_capacity` instead of each taking all of it.
-                // A partition still buffers at least one batch.
-                let partitions = inner.output_partitioning().partition_count();
-                let per_partition = (buffer_capacity / partitions).max(1);
+                // buffering so the merge does not stall on I/O.
+                let capacity =
+                    partition_buffer_capacity(buffer_capacity, input_partitions, &inner);
                 let buffered: Arc<dyn ExecutionPlan> =
-                    Arc::new(BufferExec::new(inner, per_partition));
+                    Arc::new(BufferExec::new(inner, capacity));
                 let merge =
                     SortPreservingMergeExec::new(required_ordering.clone(), buffered)
                         .with_fetch(sort_exec.fetch());
@@ -288,6 +290,27 @@ fn pushdown_sorts(
         }
     })
     .data()
+}
+
+/// Per-partition capacity of the `BufferExec` that replaces a removed sort.
+///
+/// When `inner` keeps the partitions of the sort's input, each one gets
+/// `buffer_capacity`, as before. When the source split into more partitions, it
+/// chose the count, which can be large, and a partition whose rows sort after
+/// another's keeps reading until its buffer is full, so the partitions share
+/// `buffer_capacity` instead of each taking all of it. A partition still buffers
+/// at least one batch.
+fn partition_buffer_capacity(
+    buffer_capacity: usize,
+    input_partitions: usize,
+    inner: &Arc<dyn ExecutionPlan>,
+) -> usize {
+    let partitions = inner.output_partitioning().partition_count();
+    if partitions == input_partitions {
+        buffer_capacity
+    } else {
+        (buffer_capacity / partitions).max(1)
+    }
 }
 
 /// Whether a node below this sort has a fetch. A fetch keeps the first rows in the
