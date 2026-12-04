@@ -10,6 +10,8 @@ Loads ``conf.py`` from a``docs/source`` directory located at
 - the site base URL used for the sitemap
 - the version switcher.
 
+It also removes the "has not been released yet" note from the upgrade guide.
+
 Why?
 
 Documentation from older release tags do not have the version picker code and
@@ -27,6 +29,7 @@ See docs/scripts/build_versions.sh for building past releases
 
 import os
 from pathlib import Path
+import re
 import sys
 
 source = Path(os.environ["DATAFUSION_DOCS_SOURCE"]).resolve()
@@ -74,6 +77,22 @@ def _add_generate_nav_html(app, pagename, templatename, context, doctree):
     context.setdefault("generate_nav_html", generate_nav_html)
 
 
+# Release tags are created with the upgrade guide still saying the release
+# "has not been released yet". Releases before 53.0.0 follow that note with a
+# link to the release tracking issue.
+_UNRELEASED_NOTE = re.compile(
+    r"^\*\*Note:\*\* DataFusion `[^`]+` has not been released yet\."
+    r".*?(?:\n[ \t]*\n|\Z)"
+    r"(?:You can see the current \[status of .*?(?:\n[ \t]*\n|\Z))?",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _remove_unreleased_note(app, docname, source):
+    if docname.startswith("library-user-guide/upgrading"):
+        source[0] = _UNRELEASED_NOTE.sub("", source[0])
+
+
 _release_setup = globals().get("setup")
 
 
@@ -81,3 +100,4 @@ def setup(app):
     if _release_setup is not None:
         _release_setup(app)
     app.connect("html-page-context", _add_generate_nav_html)
+    app.connect("source-read", _remove_unreleased_note)
