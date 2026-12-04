@@ -106,6 +106,11 @@ If you review PRs with the help of an AI tool, read all comments first, remove
 detail that is unnecessary or you don't understand, and explain the rest in your
 own words so that each comment makes a clear, specific request.
 
+An AI-assisted review is held to the same standard as any other review,
+described in [Reviewing Pull Requests](pr_review.md). In particular,
+[review the change as a whole](pr_review.md#review-the-change-as-a-whole) and
+make your own judgment rather than relying on the AI tool's assessment.
+
 ## Better ways to contribute than an "AI dump"
 
 It's recommended to write a high-quality issue with a clear problem statement
