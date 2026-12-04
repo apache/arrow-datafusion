@@ -1393,7 +1393,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1401,10 +1401,6 @@ pub struct PhysicalPlanNode {
 pub mod physical_plan_node {
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum PhysicalPlanType {
-        #[prost(message, tag = "1")]
-        ParquetScan(super::ParquetScanExecNode),
-        #[prost(message, tag = "2")]
-        CsvScan(super::CsvScanExecNode),
         #[prost(message, tag = "3")]
         Empty(super::EmptyExecNode),
         #[prost(message, tag = "4")]
@@ -1431,8 +1427,6 @@ pub mod physical_plan_node {
         Window(::prost::alloc::boxed::Box<super::WindowAggExecNode>),
         #[prost(message, tag = "16")]
         CrossJoin(::prost::alloc::boxed::Box<super::CrossJoinExecNode>),
-        #[prost(message, tag = "17")]
-        AvroScan(super::AvroScanExecNode),
         #[prost(message, tag = "18")]
         Extension(super::PhysicalExtensionNode),
         #[prost(message, tag = "19")]
@@ -1447,36 +1441,24 @@ pub mod physical_plan_node {
         NestedLoopJoin(::prost::alloc::boxed::Box<super::NestedLoopJoinExecNode>),
         #[prost(message, tag = "23")]
         Analyze(::prost::alloc::boxed::Box<super::AnalyzeExecNode>),
-        #[prost(message, tag = "24")]
-        JsonSink(::prost::alloc::boxed::Box<super::JsonSinkExecNode>),
         #[prost(message, tag = "25")]
         SymmetricHashJoin(::prost::alloc::boxed::Box<super::SymmetricHashJoinExecNode>),
         #[prost(message, tag = "26")]
         Interleave(super::InterleaveExecNode),
         #[prost(message, tag = "27")]
         PlaceholderRow(super::PlaceholderRowExecNode),
-        #[prost(message, tag = "28")]
-        CsvSink(::prost::alloc::boxed::Box<super::CsvSinkExecNode>),
-        #[prost(message, tag = "29")]
-        ParquetSink(::prost::alloc::boxed::Box<super::ParquetSinkExecNode>),
         #[prost(message, tag = "30")]
         Unnest(::prost::alloc::boxed::Box<super::UnnestExecNode>),
-        #[prost(message, tag = "31")]
-        JsonScan(super::JsonScanExecNode),
         #[prost(message, tag = "32")]
         Cooperative(::prost::alloc::boxed::Box<super::CooperativeExecNode>),
         #[prost(message, tag = "33")]
         GenerateSeries(super::GenerateSeriesNode),
         #[prost(message, tag = "34")]
         SortMergeJoin(::prost::alloc::boxed::Box<super::SortMergeJoinExecNode>),
-        #[prost(message, tag = "35")]
-        MemoryScan(super::MemoryScanExecNode),
         #[prost(message, tag = "36")]
         AsyncFunc(::prost::alloc::boxed::Box<super::AsyncFuncExecNode>),
         #[prost(message, tag = "37")]
         Buffer(::prost::alloc::boxed::Box<super::BufferExecNode>),
-        #[prost(message, tag = "38")]
-        ArrowScan(super::ArrowScanExecNode),
         #[prost(message, tag = "39")]
         ScalarSubquery(::prost::alloc::boxed::Box<super::ScalarSubqueryExecNode>),
         #[prost(message, tag = "40")]
@@ -1485,6 +1467,10 @@ pub mod physical_plan_node {
         ),
         #[prost(message, tag = "41")]
         AsOfJoin(::prost::alloc::boxed::Box<super::AsOfJoinExecNode>),
+        #[prost(message, tag = "42")]
+        DataSource(super::DataSourceExecNode),
+        #[prost(message, tag = "43")]
+        DataSink(::prost::alloc::boxed::Box<super::DataSinkExecNode>),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1526,17 +1512,6 @@ pub struct JsonSink {
     >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct JsonSinkExecNode {
-    #[prost(message, optional, boxed, tag = "1")]
-    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
-    #[prost(message, optional, tag = "2")]
-    pub sink: ::core::option::Option<JsonSink>,
-    #[prost(message, optional, tag = "3")]
-    pub sink_schema: ::core::option::Option<super::datafusion_common::Schema>,
-    #[prost(message, optional, tag = "4")]
-    pub sort_order: ::core::option::Option<PhysicalSortExprNodeCollection>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CsvSink {
     #[prost(message, optional, tag = "1")]
     pub config: ::core::option::Option<FileSinkConfig>,
@@ -1544,17 +1519,6 @@ pub struct CsvSink {
     pub writer_options: ::core::option::Option<
         super::datafusion_common::CsvWriterOptions,
     >,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CsvSinkExecNode {
-    #[prost(message, optional, boxed, tag = "1")]
-    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
-    #[prost(message, optional, tag = "2")]
-    pub sink: ::core::option::Option<CsvSink>,
-    #[prost(message, optional, tag = "3")]
-    pub sink_schema: ::core::option::Option<super::datafusion_common::Schema>,
-    #[prost(message, optional, tag = "4")]
-    pub sort_order: ::core::option::Option<PhysicalSortExprNodeCollection>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ParquetSortingColumn {
@@ -1585,17 +1549,6 @@ pub struct ParquetSink {
     /// Sorting-column metadata to write to each Parquet row group.
     #[prost(message, optional, tag = "3")]
     pub sorting_columns: ::core::option::Option<ParquetSortingColumns>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ParquetSinkExecNode {
-    #[prost(message, optional, boxed, tag = "1")]
-    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
-    #[prost(message, optional, tag = "2")]
-    pub sink: ::core::option::Option<ParquetSink>,
-    #[prost(message, optional, tag = "3")]
-    pub sink_schema: ::core::option::Option<super::datafusion_common::Schema>,
-    #[prost(message, optional, tag = "4")]
-    pub sort_order: ::core::option::Option<PhysicalSortExprNodeCollection>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UnnestExecNode {
@@ -1683,7 +1636,7 @@ pub mod physical_expr_node {
         TryCast(::prost::alloc::boxed::Box<super::PhysicalTryCastNode>),
         /// window expressions
         #[prost(message, tag = "15")]
-        WindowExpr(super::PhysicalWindowExprNode),
+        WindowExpr(::prost::alloc::boxed::Box<super::PhysicalWindowExprNode>),
         /// was PhysicalDateTimeIntervalExprNode date_time_interval_expr = 17;
         #[prost(message, tag = "16")]
         ScalarUdf(super::PhysicalScalarUdfNode),
@@ -1757,6 +1710,11 @@ pub struct PhysicalScalarUdfNode {
     pub nullable: bool,
     #[prost(string, tag = "6")]
     pub return_field_name: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "7")]
+    pub return_field_metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalHigherOrderUdfNode {
@@ -1828,6 +1786,12 @@ pub struct PhysicalWindowExprNode {
     pub ignore_nulls: bool,
     #[prost(bool, tag = "12")]
     pub distinct: bool,
+    #[prost(message, optional, boxed, tag = "13")]
+    pub filter: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalExprNode>>,
+    #[prost(bool, tag = "14")]
+    pub is_reversed: bool,
+    #[prost(message, repeated, tag = "15")]
+    pub ordering_req: ::prost::alloc::vec::Vec<PhysicalSortExprNode>,
     #[prost(oneof = "physical_window_expr_node::WindowFunction", tags = "3, 10")]
     pub window_function: ::core::option::Option<
         physical_window_expr_node::WindowFunction,
@@ -2105,88 +2069,6 @@ pub struct FileScanExecConf {
     /// legacy behavior of deriving this from output_ordering.
     #[prost(bool, optional, tag = "17")]
     pub preserve_order: ::core::option::Option<bool>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ParquetScanExecNode {
-    #[prost(message, optional, tag = "1")]
-    pub base_conf: ::core::option::Option<FileScanExecConf>,
-    #[prost(message, optional, tag = "3")]
-    pub predicate: ::core::option::Option<PhysicalExprNode>,
-    #[prost(message, optional, tag = "4")]
-    pub parquet_options: ::core::option::Option<
-        super::datafusion_common::TableParquetOptions,
-    >,
-    #[prost(message, optional, tag = "5")]
-    pub sort_order_for_reorder: ::core::option::Option<PhysicalSortExprNodeCollection>,
-    #[prost(bool, tag = "6")]
-    pub reverse_row_groups: bool,
-    /// Source-specific footer prefetch size. Absent means no hint.
-    #[prost(uint64, optional, tag = "7")]
-    pub metadata_size_hint: ::core::option::Option<u64>,
-    /// Reverse the rows within each row group too, making a reversed scan
-    /// exactly ordered. Only meaningful with `reverse_row_groups`.
-    #[prost(bool, tag = "8")]
-    pub reverse_rows: bool,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CsvScanExecNode {
-    #[prost(message, optional, tag = "1")]
-    pub base_conf: ::core::option::Option<FileScanExecConf>,
-    #[prost(bool, tag = "2")]
-    pub has_header: bool,
-    #[prost(string, tag = "3")]
-    pub delimiter: ::prost::alloc::string::String,
-    #[prost(string, tag = "4")]
-    pub quote: ::prost::alloc::string::String,
-    #[prost(bool, tag = "7")]
-    pub newlines_in_values: bool,
-    #[prost(bool, tag = "8")]
-    pub truncate_rows: bool,
-    /// Custom one-byte line terminator. Absent means the default newline terminator.
-    #[prost(bytes = "vec", optional, tag = "9")]
-    pub terminator: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(bool, tag = "10")]
-    pub match_columns_by_header: bool,
-    #[prost(oneof = "csv_scan_exec_node::OptionalEscape", tags = "5")]
-    pub optional_escape: ::core::option::Option<csv_scan_exec_node::OptionalEscape>,
-    #[prost(oneof = "csv_scan_exec_node::OptionalComment", tags = "6")]
-    pub optional_comment: ::core::option::Option<csv_scan_exec_node::OptionalComment>,
-}
-/// Nested message and enum types in `CsvScanExecNode`.
-pub mod csv_scan_exec_node {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum OptionalEscape {
-        #[prost(string, tag = "5")]
-        Escape(::prost::alloc::string::String),
-    }
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum OptionalComment {
-        #[prost(string, tag = "6")]
-        Comment(::prost::alloc::string::String),
-    }
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct JsonScanExecNode {
-    #[prost(message, optional, tag = "1")]
-    pub base_conf: ::core::option::Option<FileScanExecConf>,
-    /// Absent means newline-delimited JSON for compatibility with older payloads.
-    #[prost(bool, optional, tag = "2")]
-    pub newline_delimited: ::core::option::Option<bool>,
-    /// Absent means false: a JSON number or boolean in a string column is an error.
-    #[prost(bool, optional, tag = "3")]
-    pub coerce_primitive: ::core::option::Option<bool>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AvroScanExecNode {
-    #[prost(message, optional, tag = "1")]
-    pub base_conf: ::core::option::Option<FileScanExecConf>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ArrowScanExecNode {
-    #[prost(message, optional, tag = "1")]
-    pub base_conf: ::core::option::Option<FileScanExecConf>,
-    #[prost(enumeration = "ArrowIpcFormat", tag = "2")]
-    pub format: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryScanExecNode {
@@ -2848,6 +2730,184 @@ pub struct PhysicalScalarSubqueryExprNode {
         ::prost::alloc::string::String,
     >,
 }
+/// A `DataSourceExec`: the plan-level wrapper around a `DataSource`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DataSourceExecNode {
+    #[prost(message, optional, tag = "1")]
+    pub source: ::core::option::Option<DataSourceNode>,
+}
+/// A `DataSource` implementation.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DataSourceNode {
+    #[prost(oneof = "data_source_node::SourceType", tags = "1, 2, 15")]
+    pub source_type: ::core::option::Option<data_source_node::SourceType>,
+}
+/// Nested message and enum types in `DataSourceNode`.
+pub mod data_source_node {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum SourceType {
+        #[prost(message, tag = "1")]
+        File(super::FileScanNode),
+        #[prost(message, tag = "2")]
+        Memory(super::MemoryScanExecNode),
+        #[prost(message, tag = "15")]
+        Extension(super::ExtensionDataSourceNode),
+    }
+}
+/// A `FileScanConfig`: the format-agnostic base plus its `FileSource`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FileScanNode {
+    #[prost(message, optional, tag = "1")]
+    pub base: ::core::option::Option<FileScanExecConf>,
+    #[prost(message, optional, tag = "2")]
+    pub source: ::core::option::Option<FileSourceNode>,
+}
+/// A `FileSource` implementation.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FileSourceNode {
+    #[prost(oneof = "file_source_node::FileSourceType", tags = "1, 2, 3, 4, 5, 15")]
+    pub file_source_type: ::core::option::Option<file_source_node::FileSourceType>,
+}
+/// Nested message and enum types in `FileSourceNode`.
+pub mod file_source_node {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum FileSourceType {
+        #[prost(message, tag = "1")]
+        Parquet(super::ParquetSourceNode),
+        #[prost(message, tag = "2")]
+        Csv(super::CsvSourceNode),
+        #[prost(message, tag = "3")]
+        Json(super::JsonSourceNode),
+        #[prost(message, tag = "4")]
+        Avro(super::AvroSourceNode),
+        #[prost(message, tag = "5")]
+        Arrow(super::ArrowSourceNode),
+        #[prost(message, tag = "15")]
+        Extension(super::ExtensionFileSourceNode),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ParquetSourceNode {
+    #[prost(message, optional, tag = "1")]
+    pub predicate: ::core::option::Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "2")]
+    pub parquet_options: ::core::option::Option<
+        super::datafusion_common::TableParquetOptions,
+    >,
+    #[prost(message, optional, tag = "3")]
+    pub sort_order_for_reorder: ::core::option::Option<PhysicalSortExprNodeCollection>,
+    #[prost(bool, tag = "4")]
+    pub reverse_row_groups: bool,
+    /// Source-specific footer prefetch size. Absent means no hint.
+    #[prost(uint64, optional, tag = "5")]
+    pub metadata_size_hint: ::core::option::Option<u64>,
+    /// Reverse the rows within each row group too, making a reversed scan
+    /// exactly ordered. Only meaningful with `reverse_row_groups`.
+    #[prost(bool, tag = "6")]
+    pub reverse_rows: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CsvSourceNode {
+    #[prost(bool, tag = "1")]
+    pub has_header: bool,
+    #[prost(string, tag = "2")]
+    pub delimiter: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub quote: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub newlines_in_values: bool,
+    #[prost(bool, tag = "7")]
+    pub truncate_rows: bool,
+    /// Custom one-byte line terminator. Absent means the default newline terminator.
+    #[prost(bytes = "vec", optional, tag = "8")]
+    pub terminator: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(bool, tag = "9")]
+    pub match_columns_by_header: bool,
+    #[prost(oneof = "csv_source_node::OptionalEscape", tags = "4")]
+    pub optional_escape: ::core::option::Option<csv_source_node::OptionalEscape>,
+    #[prost(oneof = "csv_source_node::OptionalComment", tags = "5")]
+    pub optional_comment: ::core::option::Option<csv_source_node::OptionalComment>,
+}
+/// Nested message and enum types in `CsvSourceNode`.
+pub mod csv_source_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum OptionalEscape {
+        #[prost(string, tag = "4")]
+        Escape(::prost::alloc::string::String),
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum OptionalComment {
+        #[prost(string, tag = "5")]
+        Comment(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct JsonSourceNode {
+    /// Absent means newline-delimited JSON.
+    #[prost(bool, optional, tag = "1")]
+    pub newline_delimited: ::core::option::Option<bool>,
+    /// Absent means false: a JSON number or boolean in a string column is an error.
+    #[prost(bool, optional, tag = "2")]
+    pub coerce_primitive: ::core::option::Option<bool>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AvroSourceNode {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ArrowSourceNode {
+    #[prost(enumeration = "ArrowIpcFormat", tag = "1")]
+    pub format: i32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExtensionDataSourceNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExtensionFileSourceNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+/// A `DataSinkExec`: the plan-level wrapper around a `DataSink`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DataSinkExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub sink: ::core::option::Option<DataSinkNode>,
+    #[prost(message, optional, tag = "3")]
+    pub sort_order: ::core::option::Option<PhysicalSortExprNodeCollection>,
+}
+/// A `DataSink` implementation.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DataSinkNode {
+    #[prost(oneof = "data_sink_node::SinkType", tags = "1, 2, 3, 15")]
+    pub sink_type: ::core::option::Option<data_sink_node::SinkType>,
+}
+/// Nested message and enum types in `DataSinkNode`.
+pub mod data_sink_node {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum SinkType {
+        #[prost(message, tag = "1")]
+        Json(super::JsonSink),
+        #[prost(message, tag = "2")]
+        Csv(super::CsvSink),
+        #[prost(message, tag = "3")]
+        Parquet(super::ParquetSink),
+        #[prost(message, tag = "15")]
+        Extension(super::ExtensionDataSinkNode),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExtensionDataSinkNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum AsOfMatchOperator {
@@ -3122,7 +3182,7 @@ impl PhysicalDurationFormat {
         }
     }
 }
-/// Identifies which Arrow IPC format an ArrowScanExecNode reads.
+/// Identifies which Arrow IPC format an `ArrowSource` reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ArrowIpcFormat {

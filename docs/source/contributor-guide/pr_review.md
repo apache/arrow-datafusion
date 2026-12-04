@@ -78,6 +78,14 @@ Check that the description:
 
 [pr template]: https://github.com/apache/datafusion/blob/main/.github/pull_request_template.md
 
+## Review the Change as a Whole
+
+As the reviewer, you should understand how the change affects the subsystem it
+modifies, and evaluate whether the change is a good and useful one for the
+project. If you do not understand the affected code well enough to make that
+judgment, say so in your review and request review from another reviewer who
+has worked on that subsystem.
+
 ## Review the Code Comments
 
 The goal of code comments is to help future readers of the code understand what

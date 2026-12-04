@@ -266,15 +266,14 @@ impl FileSource for JsonSource {
         datafusion_physical_plan::apply_expression_roots(self.projection.source.iter(), f)
     }
 
-    /// Emit a `JsonScan` node wrapping the shared base config.
+    /// Emit a `JsonSourceNode` carrying the JSON options.
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_file_source(
         &self,
-        base: &FileScanConfig,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileSourceNode>> {
         use datafusion_proto_models::protobuf;
-        use protobuf::physical_plan_node::PhysicalPlanType;
+        use protobuf::file_source_node::FileSourceType;
 
         // Exhaustive destructure: adding a field to `JsonSource` without
         // deciding how it is serialized is a compile error, not a silent
@@ -292,8 +291,7 @@ impl FileSource for JsonSource {
             coerce_primitive,
         } = self;
 
-        let node = protobuf::JsonScanExecNode {
-            base_conf: Some(base.try_to_proto(ctx)?),
+        let node = protobuf::JsonSourceNode {
             newline_delimited: if *newline_delimited {
                 None
             } else {
@@ -301,57 +299,36 @@ impl FileSource for JsonSource {
             },
             coerce_primitive: coerce_primitive.then_some(true),
         };
-        Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(PhysicalPlanType::JsonScan(node)),
+        Ok(Some(protobuf::FileSourceNode {
+            file_source_type: Some(FileSourceType::Json(node)),
         }))
     }
 }
 
 #[cfg(feature = "proto")]
 impl JsonSource {
-    /// Reconstructs a `DataSourceExec` from a protobuf `JsonScan`.
+    /// Reconstructs a `JsonSource` from its protobuf representation. `base`
+    /// is the enclosing scan's shared config, used for the table schema.
     ///
     /// Payloads without a mode default to newline-delimited JSON, and payloads without
     /// `coerce_primitive` default to `false`.
-    pub fn try_from_proto(
-        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
-        ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+    pub fn try_from_proto_file_source(
+        node: &datafusion_proto_models::protobuf::JsonSourceNode,
+        base: &datafusion_proto_models::protobuf::FileScanExecConf,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn FileSource>> {
         use datafusion_datasource::file_scan_config::FileScanConfig;
-        use datafusion_datasource::source::DataSourceExec;
-        use datafusion_proto_models::protobuf;
 
-        let Some(protobuf::physical_plan_node::PhysicalPlanType::JsonScan(scan)) =
-            &node.physical_plan_type
-        else {
-            return datafusion_common::internal_err!(
-                "PhysicalPlanNode is not a JsonScan"
-            );
-        };
-
-        // Exhaustive destructure: a new field on `JsonScanExecNode` is a
-        // compile error here rather than a silently ignored wire field.
-        let protobuf::JsonScanExecNode {
-            base_conf,
+        let datafusion_proto_models::protobuf::JsonSourceNode {
             newline_delimited,
             coerce_primitive,
-        } = scan;
-
-        let base_conf = base_conf.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
-                "JsonScanExecNode is missing required field 'base_conf'"
-            )
-        })?;
-
-        let table_schema = FileScanConfig::parse_table_schema_from_proto(base_conf)?;
-        let source = Arc::new(
+        } = node;
+        let table_schema = FileScanConfig::parse_table_schema_from_proto(base)?;
+        Ok(Arc::new(
             JsonSource::new(table_schema)
                 .with_newline_delimited(newline_delimited.unwrap_or(true))
                 .with_coerce_primitive(coerce_primitive.unwrap_or(false)),
-        );
-
-        let conf = FileScanConfig::try_from_proto(base_conf, ctx, source)?;
-        Ok(DataSourceExec::from_data_source(conf))
+        ))
     }
 }
 

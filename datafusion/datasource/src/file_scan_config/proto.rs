@@ -10,12 +10,12 @@
 //! [`ExecutionPlanEncodeCtx`](datafusion_physical_plan::proto::ExecutionPlanEncodeCtx) /
 //! [`ExecutionPlanDecodeCtx`](datafusion_physical_plan::proto::ExecutionPlanDecodeCtx)
 //! instead of the raw `PhysicalExtensionCodec` +
-//! `PhysicalProtoConverterExtension`. Every
-//! `FileSource::try_to_proto` hook (CSV, JSON, Arrow, Parquet, Avro) builds its
-//! `*ScanExecNode` around [`FileScanConfig::try_to_proto`] and decodes with
-//! [`FileScanConfig::try_from_proto`], keeping a single copy of the shared
-//! wire logic. Existing fields remain wire-compatible with the old central
-//! serializer; new options use optional fields with legacy defaults.
+//! `PhysicalProtoConverterExtension`. Every file scan (CSV, JSON, Arrow,
+//! Parquet, Avro) encodes its shared part with [`FileScanConfig::try_to_proto`]
+//! and decodes it with [`FileScanConfig::try_from_proto`], keeping a single
+//! copy of the shared wire logic. Existing fields remain wire-compatible with
+//! the old central serializer; new options use optional fields with legacy
+//! defaults.
 //!
 //! Child physical expressions (sort orderings, hash/range partitioning, and
 //! projection expressions) are (de)serialized through `ctx.encode_expr` /
@@ -49,8 +49,8 @@ impl FileScanConfig {
     /// Serialize the shared, format-agnostic part of a file scan into a
     /// [`protobuf::FileScanExecConf`].
     ///
-    /// Each concrete [`FileSource::try_to_proto`]
-    /// wraps the returned value in its own `*ScanExecNode`. Existing fields are
+    /// The value becomes the `base` of a `FileScanNode`, next to the
+    /// [`FileSource`]'s own `FileSourceNode`. Existing fields are
     /// byte-compatible with the former `serialize_file_scan_config` in
     /// `datafusion-proto`.
     pub fn try_to_proto(
