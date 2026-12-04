@@ -590,7 +590,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           sum(l.l_discount), sum(l.l_tax)
         FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey
         GROUP BY o.o_orderpriority"###,
-        density: 1.0,
+        density: 0.25,
         prob_hit: 1.0,
         build_size: "15M",
         probe_size: "60M_4_decimal_payload",
