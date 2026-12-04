@@ -8222,6 +8222,40 @@ SELECT count(DISTINCT b) FROM (
 ----
 7
 
+# https://github.com/apache/datafusion/issues/26626
+query II
+SELECT count(*) OVER (PARTITION BY a + NULL) AS x,
+       count(*) OVER (PARTITION BY a) AS y
+FROM (SELECT 1 AS a UNION ALL SELECT 2);
+----
+2 1
+2 1
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+query II
+SELECT count(*) OVER (PARTITION BY a + NULL) AS x,
+       count(*) OVER (PARTITION BY a) AS y
+FROM (SELECT 1 AS a UNION ALL SELECT 2);
+----
+2 1
+2 1
+
+statement ok
+set datafusion.optimizer.repartition_windows = false;
+
+query II
+SELECT count(*) OVER (PARTITION BY a + NULL) AS x,
+       count(*) OVER (PARTITION BY a) AS y
+FROM (SELECT 1 AS a UNION ALL SELECT 2);
+----
+2 1
+2 1
+
+statement ok
+reset datafusion.optimizer.repartition_windows;
+
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
 # restore that value rather than resetting.
 statement ok
