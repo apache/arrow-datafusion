@@ -10,6 +10,7 @@ mod walk; // Submodule containing SortKeyWalk
 pub use joins::*;
 pub use union::*;
 
+use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::mem;
 use std::sync::Arc;
@@ -1413,17 +1414,37 @@ impl EquivalenceProperties {
     /// # Returns
     ///
     /// A new `ProjectionMapping` with source expressions in normal form.
-    fn normalize_mapping(&self, mapping: &ProjectionMapping) -> ProjectionMapping {
-        mapping
-            .iter()
-            // A volatile source is evaluated again by the projection, so it
-            // does not carry any ordering from the input.
-            .filter(|(source, _)| !is_volatile(source))
-            .map(|(source, target)| {
-                let normal_source = self.eq_group.normalize_expr(Arc::clone(source));
-                (normal_source, target.clone())
-            })
-            .collect()
+    fn normalize_mapping<'a>(
+        &self,
+        mapping: &'a ProjectionMapping,
+    ) -> Cow<'a, ProjectionMapping> {
+        if self.eq_group.is_empty() {
+            let mut rest = mapping.iter();
+            let Some(first_volatile) = rest.position(|(source, _)| is_volatile(source))
+            else {
+                return Cow::Borrowed(mapping);
+            };
+            return Cow::Owned(
+                mapping
+                    .iter()
+                    .take(first_volatile)
+                    .chain(rest.filter(|(source, _)| !is_volatile(source)))
+                    .map(|(source, target)| (Arc::clone(source), target.clone()))
+                    .collect(),
+            );
+        }
+        Cow::Owned(
+            mapping
+                .iter()
+                // A volatile source is evaluated again by the projection, so it
+                // does not carry any ordering from the input.
+                .filter(|(source, _)| !is_volatile(source))
+                .map(|(source, target)| {
+                    let normal_source = self.eq_group.normalize_expr(Arc::clone(source));
+                    (normal_source, target.clone())
+                })
+                .collect(),
+        )
     }
 
     /// Computes projected orderings based on a given projection mapping.
@@ -1450,15 +1471,16 @@ impl EquivalenceProperties {
     ) -> Vec<LexOrdering> {
         // Normalize source expressions in the mapping:
         let mapping = self.normalize_mapping(mapping);
+        let mapping = mapping.as_ref();
         // Substitution examines every source that refers to an ordered column, and building the
         // orderings examines every source, even one that refers to no ordered column (it then
         // gets an empty set of dependencies). Sharing one cache across both steps builds the
         // unbounded range of a wide column referenced by many sources only once.
         let column_ranges = ColumnRanges::default();
         oeq_class =
-            Self::substitute_oeq_class(&self.schema, &mapping, oeq_class, &column_ranges);
+            Self::substitute_oeq_class(&self.schema, mapping, oeq_class, &column_ranges);
         // Get dependency map for existing orderings:
-        let dependency_map = self.construct_dependency_map(oeq_class, &mapping);
+        let dependency_map = self.construct_dependency_map(oeq_class, mapping);
         let orderings = mapping.iter().flat_map(|(source, targets)| {
             referred_dependencies(&dependency_map, source)
                 .into_iter()
