@@ -4125,6 +4125,131 @@ fn test_unparse_aggregate_with_repeated_limits_combines_offset() -> Result<()> {
     Ok(())
 }
 
+fn stacked_limit_plans() -> Result<Vec<LogicalPlan>> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let scan = || table_scan(Some("t"), &schema, None);
+    Ok(vec![
+        scan()?.limit(0, Some(1))?.limit(0, Some(0))?.build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .limit(0, Some(0))?
+            .project(vec![lit(7)])?
+            .build()?,
+        scan()?
+            .aggregate(vec![] as Vec<Expr>, vec![count_udaf().call(vec![lit(1)])])?
+            .limit(0, Some(1))?
+            .limit(0, Some(0))?
+            .build()?,
+        scan()?.limit(1, Some(2))?.limit(0, Some(1))?.build()?,
+        scan()?.limit(0, Some(2))?.limit(1, Some(1))?.build()?,
+        scan()?.limit(0, Some(1))?.limit(2, None)?.build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(0))?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .limit(1, None)?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .sort_with_limit(vec![col("a").sort(true, true)], Some(0))?
+            .build()?,
+    ])
+}
+
+/// A Limit below another Limit (directly or through Sort/Filter) must not
+/// write into the same query: it would overwrite the outer LIMIT/OFFSET.
+#[test]
+fn test_unparse_stacked_limits() -> Result<()> {
+    let sqls = stacked_limit_plans()?
+        .iter()
+        .map(|plan| Ok(plan_to_sql(plan)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r"
+    SELECT * FROM (SELECT * FROM t LIMIT 1) LIMIT 0
+    SELECT 7 FROM (SELECT * FROM (SELECT * FROM t LIMIT 1) LIMIT 0)
+    SELECT * FROM (SELECT count(1) FROM t LIMIT 1) LIMIT 0
+    SELECT * FROM (SELECT * FROM t LIMIT 2 OFFSET 1) LIMIT 1
+    SELECT * FROM (SELECT * FROM t LIMIT 2) LIMIT 1 OFFSET 1
+    SELECT * FROM (SELECT * FROM t LIMIT 1) OFFSET 2
+    SELECT * FROM (SELECT * FROM t LIMIT 1) ORDER BY a ASC NULLS FIRST LIMIT 0
+    SELECT * FROM (SELECT * FROM t LIMIT 1) WHERE (a > 0) OFFSET 1
+    SELECT * FROM (SELECT * FROM t LIMIT 1) ORDER BY a ASC NULLS FIRST LIMIT 0
+    ");
+    Ok(())
+}
+
+#[test]
+fn test_unparse_stacked_limits_with_derived_table_alias() -> Result<()> {
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = stacked_limit_plans()?
+        .iter()
+        .map(|plan| Ok(unparser.plan_to_sql(plan)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" LIMIT 0
+    SELECT 7 FROM (SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" LIMIT 0) AS "derived_limit"
+    SELECT * FROM (SELECT count(1) FROM "t" LIMIT 1) AS "derived_limit" LIMIT 0
+    SELECT * FROM (SELECT * FROM "t" LIMIT 2 OFFSET 1) AS "derived_limit" LIMIT 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 2) AS "derived_limit" LIMIT 1 OFFSET 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" OFFSET 2
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 0
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" WHERE ("derived_limit"."a" > 0) OFFSET 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 0
+    "#);
+    Ok(())
+}
+
+/// Clauses written into the outer query must reference the first derived
+/// relation below them, not the base table. The inner queries still apply
+/// Sort/Filter before LIMIT; that is a separate bug and not pinned here.
+#[test]
+fn test_unparse_stacked_limits_derived_scope() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let scan = || table_scan(Some("t"), &schema, None);
+    let row_number = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        params: WindowFunctionParams {
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![col("a").sort(true, true)],
+            window_frame: WindowFrame::new(None),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }))
+    .alias("rn");
+    let plans = [
+        scan()?
+            .limit(0, Some(1))?
+            .sort(vec![col("a").sort(true, true)])?
+            .filter(col("a").gt(lit(0)))?
+            .project(vec![lit(7)])?
+            .limit(0, Some(2))?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .window(vec![row_number])?
+            .limit(0, Some(2))?
+            .build()?,
+    ];
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = plans
+        .iter()
+        .map(|plan| Ok(unparser.plan_to_sql(plan)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT 7 FROM (SELECT * FROM "t" ORDER BY "t"."a" ASC NULLS FIRST LIMIT 1) AS "derived_sort" WHERE ("derived_sort"."a" > 0) LIMIT 2
+    SELECT *, row_number() OVER (ORDER BY "derived_window_input"."a" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn" FROM (SELECT * FROM "t" WHERE ("t"."a" > 0) LIMIT 1) AS "derived_window_input" LIMIT 2
+    "#);
+    Ok(())
+}
+
 /// Projection → Sort(DESC) → Sort(ASC) → Aggregate. Two stacked Sorts
 /// fold into a single ORDER BY using the outermost (top) Sort's order;
 /// the inner Sort is reordered by the outer one and is therefore

@@ -30,14 +30,15 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
+use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::optimizer::{
     OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
 };
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::prelude::{ParquetReadOptions, SessionContext, col, lit};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, LogicalPlanBuilder};
 use datafusion_sql::unparser::dialect::{DefaultDialect, DuckDBDialect, MySqlDialect};
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
@@ -879,6 +880,95 @@ async fn optimized_filter_after_projection() -> Result<()> {
         "SELECT * FROM (SELECT `t`.`a`, rand() AS `x` FROM `t`) AS `derived_projection` WHERE (`x` > CAST(`derived_projection`.`a` AS DOUBLE))"
     );
 
+    Ok(())
+}
+
+/// Unparsed stacked `Limit` nodes must return the same rows as the plan:
+/// an inner Limit (directly or through Sort/Filter) must not overwrite the
+/// outer LIMIT/OFFSET.
+#[tokio::test]
+async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (a int) as values (1), (5), (11)")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("create table e (a int)").await?.collect().await?;
+
+    type BuildPlan = fn(LogicalPlanBuilder) -> Result<LogicalPlanBuilder>;
+    // (plan, expected rows on `t`, expected rows on `e`)
+    let cases: [(BuildPlan, usize, usize); 10] = [
+        (|b| b.limit(0, Some(1))?.limit(0, Some(0)), 0, 0),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .limit(0, Some(0))?
+                    .project(vec![lit(7)])
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+                    .limit(0, Some(1))?
+                    .limit(0, Some(0))
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+                    .limit(0, Some(1))?
+                    .limit(0, Some(0))?
+                    .project(vec![lit(7)])
+            },
+            0,
+            0,
+        ),
+        (|b| b.limit(1, Some(2))?.limit(0, Some(1)), 1, 0),
+        (|b| b.limit(0, Some(2))?.limit(1, Some(1)), 1, 0),
+        (|b| b.limit(0, Some(1))?.limit(2, None), 0, 0),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .sort(vec![col("a").sort(true, true)])?
+                    .limit(0, Some(0))
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .filter(col("a").gt(lit(0)))?
+                    .limit(1, None)
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .sort_with_limit(vec![col("a").sort(true, true)], Some(0))
+            },
+            0,
+            0,
+        ),
+    ];
+
+    for (build, expected_t, expected_e) in cases {
+        for (table, expected) in [("t", expected_t), ("e", expected_e)] {
+            let scan = ctx.table(table).await?.into_unoptimized_plan();
+            let plan = build(LogicalPlanBuilder::from(scan))?.build()?;
+            let sql = plan_to_sql(&plan)?.to_string();
+            let plan_rows = ctx.execute_logical_plan(plan).await?.count().await?;
+            let sql_rows = ctx.sql(&sql).await?.count().await?;
+            assert_eq!(plan_rows, expected, "plan rows on {table}: {sql}");
+            assert_eq!(sql_rows, expected, "SQL rows on {table}: {sql}");
+        }
+    }
     Ok(())
 }
 

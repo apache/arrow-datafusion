@@ -53,6 +53,9 @@ impl QueryBuilder {
         self.offset = value;
         self
     }
+    pub(super) fn has_limit_or_offset(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some()
+    }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
         self
