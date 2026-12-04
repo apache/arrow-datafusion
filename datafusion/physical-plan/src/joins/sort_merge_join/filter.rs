@@ -84,8 +84,8 @@ impl FilterMetadata {
             "row_indices and filter_mask must have same length"
         );
 
-        self.filter_mask.extend(filter_mask);
-        self.row_indices.extend(row_indices);
+        self.filter_mask.append_array(filter_mask);
+        self.row_indices.append_array(row_indices);
         self.batch_ids
             .resize(self.batch_ids.len() + row_indices.len(), batch_id);
     }
