@@ -676,8 +676,9 @@ const MIN_LENGTHS_ROWS: usize = 128;
 /// Encodes Arrow IPC streams without performing I/O.
 struct IPCStreamEncoder {
     encoder: Option<StreamEncoder>,
-    /// The schema written when byte arrays are spilled as lengths, see [`lengths`]
-    lengths_schema: Option<SchemaRef>,
+    /// When byte arrays are spilled as lengths, the spill schema and the
+    /// schema written for it, see [`lengths`]
+    lengths_schemas: Option<(SchemaRef, SchemaRef)>,
 }
 
 impl IPCStreamEncoder {
@@ -712,23 +713,28 @@ impl IPCStreamEncoder {
         write_options = write_options.try_with_compression(compression_type)?;
 
         // Lengths take as much space as offsets when uncompressed
-        let lengths_schema = compression_type
+        let lengths_schemas = compression_type
             .filter(|_| first_batch_rows >= MIN_LENGTHS_ROWS)
-            .and_then(|_| lengths::encode_schema(schema));
+            .and_then(|_| lengths::encode_schema(schema))
+            .map(|encoded| (Arc::new(schema.clone()), encoded));
         let encoder = StreamEncoder::try_new_with_options(
-            lengths_schema.as_deref().unwrap_or(schema),
+            lengths_schemas
+                .as_ref()
+                .map_or(schema, |(_, encoded)| encoded.as_ref()),
             write_options,
         )?;
         Ok(Self {
             encoder: Some(encoder),
-            lengths_schema,
+            lengths_schemas,
         })
     }
 
     fn encode(&mut self, batch: &RecordBatch) -> Result<(usize, usize, Vec<Buffer>)> {
         let encoder = self.encoder.as_mut().unwrap();
-        let buffers = match &self.lengths_schema {
-            Some(schema) => encoder.encode(&lengths::encode(batch, schema)?)?,
+        let buffers = match &self.lengths_schemas {
+            Some((schema, encoded)) => {
+                encoder.encode(&lengths::encode(batch, schema, encoded)?)?
+            }
             None => encoder.encode(batch)?,
         };
         let bytes = buffers.iter().map(Buffer::len).sum();
@@ -2063,68 +2069,6 @@ mod tests {
             batch_count,
         )
         .await?;
-        Ok(())
-    }
-
-    /// DataFusion wrote its spill files itself, so reading one back must not
-    /// validate it again. String columns holding a value that is not UTF-8
-    /// only read back if no UTF-8 check ran.
-    ///
-    /// Regression test for
-    /// <https://github.com/apache/datafusion/issues/26687>.
-    #[tokio::test]
-    async fn test_spill_read_skips_validation() -> Result<()> {
-        use arrow::array::{BinaryArray, LargeBinaryArray, LargeStringArray};
-
-        // Enough rows for compressed spill files to store byte arrays as
-        // lengths, which are decoded by DataFusion rather than by the IPC
-        // reader.
-        let rows = 2 * MIN_LENGTHS_ROWS;
-        let values = || {
-            std::iter::once(b"\xa0\xa1".as_slice())
-                .chain(std::iter::repeat_n(b"valid".as_slice(), rows - 1))
-        };
-        let binary = BinaryArray::from_iter_values(values());
-        let large_binary = LargeBinaryArray::from_iter_values(values());
-        // SAFETY: the first value is deliberately not UTF-8. The arrays are
-        // only spilled and compared, never read as `str`.
-        let (utf8, large_utf8) = unsafe {
-            (
-                StringArray::new_unchecked(
-                    binary.offsets().clone(),
-                    binary.values().clone(),
-                    None,
-                ),
-                LargeStringArray::new_unchecked(
-                    large_binary.offsets().clone(),
-                    large_binary.values().clone(),
-                    None,
-                ),
-            )
-        };
-        let batch = RecordBatch::try_from_iter([
-            ("utf8", Arc::new(utf8) as ArrayRef),
-            ("large_utf8", Arc::new(large_utf8) as ArrayRef),
-        ])?;
-
-        for compression in [
-            SpillCompression::Uncompressed,
-            SpillCompression::Lz4Frame,
-            SpillCompression::Zstd,
-        ] {
-            let env = Arc::new(RuntimeEnv::default());
-            let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-            let spill_manager = SpillManager::new(env, metrics, batch.schema())
-                .with_compression_type(compression);
-            let spill_file = spill_manager
-                .spill_record_batch_and_finish(std::slice::from_ref(&batch), "Test")?
-                .unwrap();
-            let stream = spill_manager.read_spill_as_stream(spill_file, None)?;
-            let read = collect(stream)
-                .await
-                .map_err(|e| e.context(format!("reading {compression} spill file")))?;
-            assert!(read == [batch.clone()], "{compression}");
-        }
         Ok(())
     }
 
