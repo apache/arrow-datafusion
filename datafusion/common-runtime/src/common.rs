@@ -24,6 +24,7 @@ pub struct SpawnedTask<R> {
 }
 
 impl<R: 'static> SpawnedTask<R> {
+    #[track_caller]
     pub fn spawn<T>(task: T) -> Self
     where
         T: Future<Output = R>,
@@ -36,6 +37,7 @@ impl<R: 'static> SpawnedTask<R> {
         Self { inner }
     }
 
+    #[track_caller]
     pub fn spawn_blocking<T>(task: T) -> Self
     where
         T: FnOnce() -> R,
