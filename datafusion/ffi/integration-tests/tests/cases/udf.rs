@@ -124,6 +124,17 @@ mod tests {
             "output_ordering requires exactly one input"
         );
 
+        let strict = ExprProperties::new_unknown().with_strictly_order_preserving(true);
+        assert!(foreign_func.strictly_order_preserving(&[strict])?);
+        assert!(
+            !foreign_func.strictly_order_preserving(&[ExprProperties::new_unknown()])?
+        );
+        let err = foreign_func.strictly_order_preserving(&[]).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "strictly_order_preserving requires exactly one input"
+        );
+
         Ok(())
     }
 

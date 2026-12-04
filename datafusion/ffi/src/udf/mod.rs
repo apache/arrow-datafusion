@@ -123,6 +123,12 @@ pub struct FFI_ScalarUDF {
         udf: &Self,
         inputs: SVec<FFI_ExprProperties>,
     ) -> FFI_Result<FFI_SortProperties>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::strictly_order_preserving`].
+    pub strictly_order_preserving: unsafe extern "C" fn(
+        udf: &Self,
+        inputs: SVec<FFI_ExprProperties>,
+    ) -> FFI_Result<bool>,
 }
 
 unsafe impl Send for FFI_ScalarUDF {}
@@ -209,6 +215,19 @@ unsafe extern "C" fn output_ordering_fn_wrapper(
         .collect::<Result<Vec<_>>>()
         .and_then(|inputs| udf.inner().output_ordering(&inputs))
         .map(|ordering| FFI_SortProperties::from(&ordering));
+
+    sresult!(result)
+}
+
+unsafe extern "C" fn strictly_order_preserving_fn_wrapper(
+    udf: &FFI_ScalarUDF,
+    inputs: SVec<FFI_ExprProperties>,
+) -> FFI_Result<bool> {
+    let result = inputs
+        .into_iter()
+        .map(ExprProperties::try_from)
+        .collect::<Result<Vec<_>>>()
+        .and_then(|inputs| udf.inner().strictly_order_preserving(&inputs));
 
     sresult!(result)
 }
@@ -329,6 +348,7 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
             preserves_lex_ordering: preserves_lex_ordering_fn_wrapper,
             with_updated_config: with_updated_config_fn_wrapper,
             output_ordering: output_ordering_fn_wrapper,
+            strictly_order_preserving: strictly_order_preserving_fn_wrapper,
         }
     }
 }
@@ -567,6 +587,17 @@ impl ScalarUDFImpl for ForeignScalarUDF {
 
         df_result!(result).map(|ordering| SortProperties::from(&ordering))
     }
+
+    fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {
+        let inputs = inputs
+            .iter()
+            .map(FFI_ExprProperties::try_from)
+            .collect::<Result<SVec<_>>>()?;
+
+        let result = unsafe { (self.udf.strictly_order_preserving)(&self.udf, inputs) };
+
+        df_result!(result)
+    }
 }
 
 #[cfg(test)]
@@ -622,6 +653,16 @@ mod tests {
             match inputs {
                 [input] => Ok(-input.sort_properties),
                 _ => internal_err!("output_ordering requires exactly one input"),
+            }
+        }
+
+        fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {
+            // Follow the input, which differs from the default of `false`.
+            match inputs {
+                [input] => Ok(input.strictly_order_preserving),
+                _ => {
+                    internal_err!("strictly_order_preserving requires exactly one input")
+                }
             }
         }
 
@@ -787,6 +828,43 @@ mod tests {
             assert_contains!(
                 err.to_string(),
                 "output_ordering requires exactly one input"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_udf_strictly_order_preserving_round_trip() -> Result<()> {
+        use datafusion_common::assert_contains;
+        use datafusion_expr::Volatility;
+
+        let original_udf = Arc::new(ScalarUDF::from(PlacementUDF {
+            signature: Signature::uniform(
+                1,
+                vec![DataType::Int64],
+                Volatility::Immutable,
+            ),
+        }));
+        let mut ffi_udf = FFI_ScalarUDF::from(original_udf);
+
+        let strict = ExprProperties::new_unknown().with_strictly_order_preserving(true);
+        let not_strict = ExprProperties::new_unknown();
+
+        let local_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(local_udf.is::<PlacementUDF>());
+
+        ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(foreign_udf.is::<ForeignScalarUDF>());
+
+        for udf in [local_udf, foreign_udf] {
+            assert!(udf.strictly_order_preserving(std::slice::from_ref(&strict))?);
+            assert!(!udf.strictly_order_preserving(std::slice::from_ref(&not_strict))?);
+            let err = udf.strictly_order_preserving(&[]).unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                "strictly_order_preserving requires exactly one input"
             );
         }
 

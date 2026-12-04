@@ -176,6 +176,19 @@ impl ScalarUDFImpl for PlacementUDF {
             ),
         }
     }
+
+    fn strictly_order_preserving(
+        &self,
+        inputs: &[ExprProperties],
+    ) -> datafusion_common::Result<bool> {
+        // Follow the input, which differs from the default of `false`.
+        match inputs {
+            [input] => Ok(input.strictly_order_preserving),
+            _ => datafusion_common::internal_err!(
+                "strictly_order_preserving requires exactly one input"
+            ),
+        }
+    }
 }
 
 pub(crate) extern "C" fn create_placement_func() -> FFI_ScalarUDF {
