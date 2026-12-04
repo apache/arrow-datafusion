@@ -62,6 +62,7 @@ use futures::StreamExt;
 ///
 /// Pairs are recorded as runs and expanded only at the freeze, where a run of
 /// buffered rows is copied as a range rather than gathered row by row.
+#[derive(Clone, Copy)]
 pub(super) struct PairRun {
     streamed_row: usize,
     /// Index in `buffered_data` of the batch that the buffered rows come from,
@@ -90,6 +91,61 @@ impl PairRun {
             source: self.buffered_batch_idx,
             start: self.buffered_row,
             len: self.len,
+        }
+    }
+}
+
+/// The pairs of an Inner join that passed its filter and are not materialized
+/// yet, in output order (see
+/// [`MaterializingSortMergeJoinStream::materialize_kept_pairs`]). Their runs
+/// address the current streamed batch and the buffered batches by position, so
+/// they are materialized before either changes.
+#[derive(Default)]
+pub(super) struct KeptPairs {
+    runs: Vec<PairRun>,
+    /// Total number of pairs in `runs`
+    num_pairs: usize,
+}
+
+impl KeptPairs {
+    /// Appends the pairs of `runs` at which `kept` is set, as runs split at the
+    /// pairs that are not kept.
+    fn append(&mut self, runs: &[PairRun], kept: &BooleanArray) {
+        let mut runs = runs.iter();
+        let (mut run, mut run_start) = (runs.next(), 0);
+        for (start, end) in kept.values().set_slices() {
+            let mut start = start;
+            while let Some(r) = run {
+                let run_end = run_start + r.len;
+                if run_end <= start {
+                    (run, run_start) = (runs.next(), run_end);
+                    continue;
+                }
+                debug_assert!(
+                    r.buffered_batch_idx.is_some(),
+                    "Inner pairs have a buffered row"
+                );
+                let kept_run = PairRun {
+                    buffered_row: r.buffered_row + (start - run_start),
+                    len: end.min(run_end) - start,
+                    ..*r
+                };
+                self.num_pairs += kept_run.len;
+                match self.runs.last_mut() {
+                    Some(last)
+                        if last.streamed_row == kept_run.streamed_row
+                            && kept_run.continues(last) =>
+                    {
+                        last.len += kept_run.len
+                    }
+                    _ => self.runs.push(kept_run),
+                }
+                if end <= run_end {
+                    break;
+                }
+                start = run_end;
+                (run, run_start) = (runs.next(), run_end);
+            }
         }
     }
 }
@@ -787,6 +843,18 @@ struct FrozenPairs {
     passed: Option<BooleanArray>,
 }
 
+/// What [`MaterializingSortMergeJoinStream::materialize_pairs`] makes of the
+/// pairs of a freeze.
+#[expect(clippy::large_enum_variant)]
+enum Freeze {
+    /// The pairs, materialized to stage now
+    Frozen(FrozenPairs),
+    /// The pairs of an Inner join at which this is set passed its filter, too few
+    /// to make a batch that the output coalescer passes on uncopied (see
+    /// [`KeptPairs`])
+    Kept(BooleanArray),
+}
+
 /// Represents a record batch from streamed input.
 ///
 /// Also stores information of matching rows from buffered batches.
@@ -1093,6 +1161,9 @@ pub(super) struct MaterializingSortMergeJoinStream {
     // ========================================================================
     /// Staging output array builders
     pub joined_record_batches: JoinedRecordBatches,
+    /// The pairs of an Inner join that passed the filter, waiting to fill a
+    /// batch
+    pub kept_pairs: KeptPairs,
     /// Output buffer. Currently used by filtering as it requires double buffering
     /// to avoid small/empty batches. Non-filtered joins output directly from
     /// `joined_record_batches.joined_batches`
@@ -1418,6 +1489,7 @@ impl MaterializingSortMergeJoinStream {
                 joined_batches: new_output_coalescer(Arc::clone(&schema), batch_size),
                 filter_metadata: FilterMetadata::new(),
             },
+            kept_pairs: KeptPairs::default(),
             output: new_output_coalescer(schema, batch_size),
             batch_size,
             join_type,
@@ -1718,6 +1790,7 @@ impl MaterializingSortMergeJoinStream {
         // the inputs they came from.
         self.restore_spilled_batches_for_freeze().await?;
         self.freeze_all()?;
+        self.materialize_kept_pairs(true)?;
         self.release_inputs();
 
         // Verify metadata alignment before final output
@@ -1922,6 +1995,9 @@ impl MaterializingSortMergeJoinStream {
                 Some(batch) => {
                     if batch.num_rows() > 0 {
                         self.freeze_streamed()?;
+                        // Kept pairs address the streamed batch that this one
+                        // replaces.
+                        self.materialize_kept_pairs(true)?;
                         self.join_metrics.input_batches().add(1);
                         self.join_metrics.input_rows().add(batch.num_rows());
                         // The runs, which the freeze emptied, keep their capacity.
@@ -2255,6 +2331,9 @@ impl MaterializingSortMergeJoinStream {
     //   2. freezes NULLs joined to dequeued buffered batch to "release" it
     fn freeze_dequeuing_buffered(&mut self) -> Result<()> {
         self.freeze_streamed()?;
+        // Kept pairs address the buffered batches by position, which the dequeue
+        // shifts.
+        self.materialize_kept_pairs(true)?;
         // Only freeze and produce the first batch in buffered_data as the batch is fully processed
         self.freeze_buffered(1)?;
 
@@ -2380,7 +2459,15 @@ impl MaterializingSortMergeJoinStream {
             return Ok(());
         }
 
-        let frozen = self.materialize_pairs(runs, &summary)?;
+        let frozen = match self.materialize_pairs(runs, &summary)? {
+            Freeze::Frozen(frozen) => frozen,
+            Freeze::Kept(kept) => {
+                self.kept_pairs.append(runs, &kept);
+                return self.materialize_kept_pairs(false);
+            }
+        };
+        // Pairs kept by earlier freezes precede these in the output.
+        self.materialize_kept_pairs(true)?;
         // Track which buffered rows had all filter matches fail, so full join can
         // emit them as null-joined later.
         if self.join_type == JoinType::Full
@@ -2434,11 +2521,15 @@ impl MaterializingSortMergeJoinStream {
     /// Otherwise, and when both sides' rows form ranges, as in a 1:1 join, so
     /// that the columns materialize as slices, it materializes every pair and
     /// then filters them.
+    ///
+    /// When an Inner join filters first and its filter passes too few pairs to
+    /// make a batch on their own, it returns them as kept instead, to be
+    /// materialized with the pairs of later freezes.
     fn materialize_pairs(
         &self,
         runs: &[PairRun],
         summary: &RunsSummary,
-    ) -> Result<FrozenPairs> {
+    ) -> Result<Freeze> {
         let num_pairs = summary.num_pairs;
         let streamed_rows = StreamedRows::new(runs, summary);
         let buffered_rows = self.buffered_rows(runs, summary)?;
@@ -2458,11 +2549,9 @@ impl MaterializingSortMergeJoinStream {
                 filter
             }
             _ => {
-                return self.materialize_all_pairs(
-                    &streamed_rows,
-                    &buffered_rows,
-                    num_pairs,
-                );
+                return self
+                    .materialize_all_pairs(&streamed_rows, &buffered_rows, num_pairs)
+                    .map(Freeze::Frozen);
             }
         };
 
@@ -2501,12 +2590,23 @@ impl MaterializingSortMergeJoinStream {
             passed.clone()
         };
         let num_kept = kept.true_count();
+        // The output coalescer would copy a batch of so few pairs again (see
+        // `new_output_coalescer`).
+        if !self.deferred_filtering
+            && self
+                .joined_record_batches
+                .joined_batches
+                .biggest_coalesce_batch_size()
+                .is_none_or(|limit| num_kept <= limit)
+        {
+            return Ok(Freeze::Kept(kept));
+        }
         if num_kept == 0 {
-            return Ok(FrozenPairs {
+            return Ok(Freeze::Frozen(FrozenPairs {
                 batch: RecordBatch::new_empty(Arc::clone(&self.schema)),
                 metadata: None,
                 passed: Some(passed),
-            });
+            }));
         }
 
         // Filter the filter's columns once, and gather the other emitted columns
@@ -2549,11 +2649,95 @@ impl MaterializingSortMergeJoinStream {
         } else {
             None
         };
-        Ok(FrozenPairs {
+        Ok(Freeze::Frozen(FrozenPairs {
             batch,
             metadata,
             passed: Some(passed),
-        })
+        }))
+    }
+
+    /// Materializes the kept pairs in batches that complete the output
+    /// coalescer's partial batch, so that it passes later batches on without
+    /// copying them. With `flush`, the pairs left over join the partial batch.
+    fn materialize_kept_pairs(&mut self, flush: bool) -> Result<()> {
+        // The most rows that the coalescer copies into its partial batch, where
+        // it would pass more on as a partial batch of their own
+        let limit = self
+            .joined_record_batches
+            .joined_batches
+            .biggest_coalesce_batch_size()
+            .unwrap_or(self.batch_size);
+        while self.kept_pairs.num_pairs > 0 {
+            let room = self.batch_size
+                - self
+                    .joined_record_batches
+                    .joined_batches
+                    .get_buffered_rows();
+            let num_pairs = if self.kept_pairs.num_pairs >= room {
+                room
+            } else if flush {
+                self.kept_pairs.num_pairs.min(limit)
+            } else {
+                return Ok(());
+            };
+            debug_assert!(num_pairs > 0, "empty batch of kept pairs");
+            // The last run that the batch reads, cut to the pairs it reads
+            let (mut end, mut covered) = (0, 0);
+            let runs = &mut self.kept_pairs.runs;
+            while covered + runs[end].len < num_pairs {
+                covered += runs[end].len;
+                end += 1;
+            }
+            let last = runs[end];
+            let read = num_pairs - covered;
+            runs[end].len = read;
+            let batch =
+                self.materialize_runs(&self.kept_pairs.runs[..=end], num_pairs)?;
+            let runs = &mut self.kept_pairs.runs;
+            if read < last.len {
+                runs[end] = PairRun {
+                    buffered_row: last.buffered_row + read,
+                    len: last.len - read,
+                    ..last
+                };
+                runs.drain(..end);
+            } else {
+                runs.drain(..=end);
+            }
+            self.kept_pairs.num_pairs -= num_pairs;
+            self.joined_record_batches
+                .push_batch_without_metadata(batch);
+        }
+        Ok(())
+    }
+
+    /// The emitted columns of the `num_pairs` pairs of `runs`, each of which has
+    /// a buffered row.
+    fn materialize_runs(
+        &self,
+        runs: &[PairRun],
+        num_pairs: usize,
+    ) -> Result<RecordBatch> {
+        let summary = RunsSummary::new(runs, num_pairs);
+        // A projection can leave a side without emitted columns, whose rows are
+        // then not needed.
+        let streamed_columns = if self.streamed_columns.is_empty() {
+            vec![]
+        } else {
+            StreamedRows::new(runs, &summary)
+                .columns(&self.streamed_batch.batch, &self.streamed_columns)?
+        };
+        let buffered_columns = if self.buffered_columns.is_empty() {
+            vec![]
+        } else {
+            self.buffered_rows(runs, &summary)?
+                .columns(&self.buffered_columns)?
+        };
+        new_batch(
+            &self.schema,
+            self.join_columns(streamed_columns, buffered_columns),
+            num_pairs,
+        )
     }
 
     /// Materializes every pair, then evaluates the join filter, if any, on them.

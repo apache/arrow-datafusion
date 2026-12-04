@@ -8909,3 +8909,106 @@ async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
     }
     Ok(())
 }
+
+/// An Inner join whose filter keeps few pairs, as TPC-DS q72's does, holds the
+/// pairs that pass over several freezes and materializes them a batch at a time.
+/// Every streamed row of a key meets the key's 150 buffered rows, which the
+/// 64-row buffered batches split, and `c2 * 10 < c1` keeps about 5% of the
+/// pairs. So the kept pairs span many freezes, and they are pending when a
+/// 25-row streamed batch ends and when a key's buffered batches are dequeued.
+/// The output must be the rows of the unfiltered join that pass the filter, in
+/// the same order, also when the buffered batches spill, and every batch but the
+/// last must be full. Below `batch_size` 32, a freeze can keep more pairs than
+/// the output coalescer copies, which then pass it as a batch of their own.
+#[tokio::test]
+async fn join_inner_selective_filter_materializes_kept_pairs_in_batches() -> Result<()> {
+    let (left_batches, left_schema) =
+        early_filtering_batches(["a1", "b1", "c1"], 5, |_| 40, 3, 25);
+    let (right_batches, right_schema) =
+        early_filtering_batches(["a2", "b2", "c2"], 5, |_| 150, 4, 64);
+    let on = early_filtering_on(&left_schema, &right_schema)?;
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c2", 0)),
+            Operator::Multiply,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+        )),
+        Operator::Lt,
+        Arc::new(Column::new("c1", 1)),
+    ));
+    let filter = early_filter(expression, &["c2", "c1"], &left_schema, &right_schema);
+    let join = |filter| {
+        SortMergeJoinExec::try_new(
+            build_table_from_batches(left_batches.clone()),
+            build_table_from_batches(right_batches.clone()),
+            on.clone(),
+            filter,
+            Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )
+    };
+    let unfiltered = join(None)?;
+    let filtered = join(Some(filter))?;
+    let spilling = RuntimeEnvBuilder::new()
+        .with_memory_limit(100, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
+    for (batch_size, full_batches) in [(5, false), (32, true), (300, true), (8192, true)]
+    {
+        let config = SessionConfig::new().with_batch_size(batch_size);
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(config.clone()));
+        let pairs = arrow::compute::concat_batches(
+            &unfiltered.schema(),
+            &common::collect(unfiltered.execute(0, Arc::clone(&task_ctx))?).await?,
+        )?;
+        // Columns of the join schema `a1, b1, c1, a2, b2, c2`
+        let column = |i: usize| {
+            pairs
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .clone()
+        };
+        let passed: BooleanArray = column(2)
+            .iter()
+            .zip(column(5).iter())
+            .map(|pair| Some(matches!(pair, (Some(c1), Some(c2)) if c2 * 10 < c1)))
+            .collect();
+        let expected = filter_record_batch(&pairs, &passed)?;
+        let percent_kept = 100 * expected.num_rows() / pairs.num_rows();
+        assert!(
+            (1..10).contains(&percent_kept),
+            "{percent_kept}% of pairs kept"
+        );
+
+        let spilling_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(Arc::clone(&spilling)),
+        );
+        for ctx in [&task_ctx, &spilling_ctx] {
+            let output = common::collect(filtered.execute(0, Arc::clone(ctx))?).await?;
+            if full_batches {
+                let (last, others) = output.split_last().unwrap();
+                assert!(
+                    others.iter().all(|b| b.num_rows() == batch_size)
+                        && last.num_rows() <= batch_size,
+                    "batch sizes {:?} with batch_size {batch_size}",
+                    output.iter().map(|b| b.num_rows()).collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(
+                arrow::compute::concat_batches(&filtered.schema(), &output)?,
+                expected,
+                "batch_size {batch_size}"
+            );
+        }
+        assert!(filtered.metrics().unwrap().spill_count().unwrap() > 0);
+    }
+    Ok(())
+}
