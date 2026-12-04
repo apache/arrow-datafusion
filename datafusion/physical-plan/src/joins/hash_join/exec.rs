@@ -6072,6 +6072,56 @@ mod tests {
         Ok(())
     }
 
+    /// With an empty probe side, no matched rows sit in the output coalescer
+    /// ahead of the unmatched build rows, so a single oversized batch would
+    /// pass through it unsplit.
+    #[rstest]
+    #[tokio::test]
+    async fn join_with_empty_probe_emits_unmatched_build_rows_in_batch_size_chunks(
+        #[values(JoinType::Left, JoinType::Full)] join_type: JoinType,
+        #[values(true, false)] use_perfect_hash_join_as_possible: bool,
+        #[values(true, false)] enable_migration_hash_join: bool,
+    ) -> Result<()> {
+        let batch_size = 8;
+        let task_ctx = prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
+        let mut session_config = task_ctx.session_config().clone();
+        session_config
+            .options_mut()
+            .execution
+            .enable_migration_hash_join = enable_migration_hash_join;
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        let num_build_rows = 100;
+        let (left, right, on) = final_build_rows_inputs(num_build_rows, &[]);
+
+        let (_, batches, metrics) = join_collect(
+            left,
+            right,
+            on,
+            &join_type,
+            NullEquality::NullEqualsNothing,
+            task_ctx,
+        )
+        .await?;
+        assert_phj_used(&metrics, use_perfect_hash_join_as_possible);
+
+        for batch in &batches {
+            assert!(
+                batch.num_rows() <= batch_size,
+                "{join_type} join emitted a batch of {} rows with batch_size {batch_size}",
+                batch.num_rows()
+            );
+        }
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, num_build_rows as usize);
+        assert_eq!(
+            build_rows_with_match_flag(&batches),
+            expected_final_build_rows(join_type, num_build_rows, &[])
+        );
+
+        Ok(())
+    }
+
     /// A `fetch` limit that is reached in the middle of the final build-side
     /// rows stops the emission at exactly `fetch` rows.
     #[rstest]
