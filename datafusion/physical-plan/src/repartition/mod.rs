@@ -188,7 +188,7 @@ enum PartitionedBatch {
     Batch(RecordBatch),
     /// Rows selected from `batch` by an owned, reusable index buffer.
     Indexed {
-        batch: RecordBatch,
+        batch: Arc<RecordBatch>,
         indices: Vec<u32>,
     },
 }
@@ -340,12 +340,12 @@ impl SharedCoalescer {
     /// into `out` without materializing an intermediate batch.
     fn push_indices_and_drain(
         &self,
-        batch: RecordBatch,
+        batch: &RecordBatch,
         indices: &UInt32Array,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let mut c = self.inner.lock();
-        c.push_batch_with_indices(batch, indices)?;
+        c.push_batch_with_indices_ref(batch, indices)?;
         while let Some(b) = c.next_completed_batch() {
             out.push(b);
         }
@@ -1486,6 +1486,7 @@ impl BatchPartitioner {
                 partition_reducer.partition_indices(hash_buffer, indices);
                 timer.done();
 
+                let batch = Arc::new(batch);
                 Ok(indices
                     .iter_mut()
                     .enumerate()
@@ -1494,7 +1495,7 @@ impl BatchPartitioner {
                             (
                                 partition,
                                 PartitionedBatch::Indexed {
-                                    batch: batch.clone(),
+                                    batch: Arc::clone(&batch),
                                     indices: std::mem::take(indices),
                                 },
                             )
@@ -2612,7 +2613,7 @@ impl RepartitionExec {
                                     let indices = UInt32Array::from(indices);
                                     let result =
                                         output_channel.coalescer.push_indices_and_drain(
-                                            batch,
+                                            batch.as_ref(),
                                             &indices,
                                             &mut coalesced,
                                         );
@@ -3238,6 +3239,34 @@ mod tests {
         assert_eq!(indices, expected);
         assert_eq!(indices.as_ptr(), pointer);
         assert_eq!(indices.capacity(), capacity);
+
+        Ok(())
+    }
+
+    #[test]
+    fn partition_outputs_share_input_batch() -> Result<()> {
+        let schema = test_schema(false);
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(
+            vec![col("c0", &schema)?],
+            4,
+            metrics::Time::default(),
+        )?;
+
+        let outputs = partitioner.partition_for_output(create_batch())?;
+        let batches = outputs
+            .iter()
+            .map(|(_, batch)| match batch {
+                PartitionedBatch::Indexed { batch, .. } => batch,
+                PartitionedBatch::Batch(_) => panic!("expected indexed batch"),
+            })
+            .collect::<Vec<_>>();
+
+        assert!(batches.len() > 1);
+        assert!(
+            batches[1..]
+                .iter()
+                .all(|batch| Arc::ptr_eq(batches[0], batch))
+        );
 
         Ok(())
     }
