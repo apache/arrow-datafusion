@@ -1635,6 +1635,40 @@ fn test_sort_pushdown_through_union_inexact_input_keeps_sort() {
 }
 
 #[test]
+fn test_sort_pushdown_through_union_under_coalesce_unchanged() {
+    // Every input is exact, but the coalesce above the union keeps the sort,
+    // so the exact rewrites would not pay off and the plan is unchanged.
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let plan = sort_exec(ordering, coalesce_partitions_exec(union));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+        -   CoalescePartitionsExec
+        -     UnionExec
+        -       TestScan
+        -       TestScan
+      output:
+        Ok:
+          - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+          -   CoalescePartitionsExec
+          -     UnionExec
+          -       TestScan
+          -       TestScan
+    "
+    );
+}
+
+#[test]
 fn test_sort_pushdown_through_union_unsupported_input_keeps_sort() {
     // A `FilterExec` input can't take the ordering, so the sort stays. No input
     // is inexact, so the plan is unchanged.
