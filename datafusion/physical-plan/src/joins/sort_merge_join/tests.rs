@@ -7486,6 +7486,257 @@ async fn bitwise_key_group_above_deferred_pair_limit_is_buffered() -> Result<()>
     Ok(())
 }
 
+/// A join filter over columns `c1` (left) and `c2` (right) of the given
+/// types, each the third column of its side.
+fn c1_c2_filter(
+    expression: PhysicalExprRef,
+    c1_type: DataType,
+    c2_type: DataType,
+) -> JoinFilter {
+    JoinFilter::new(
+        expression,
+        vec![
+            ColumnIndex {
+                index: 2,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: 2,
+                side: JoinSide::Right,
+            },
+        ],
+        Arc::new(Schema::new(vec![
+            Field::new("c1", c1_type, true),
+            Field::new("c2", c2_type, true),
+        ])),
+    )
+}
+
+/// Only filters that compare fixed-width columns are evaluated from queued
+/// row pairs: gathering a variable-width or run-end encoded column once per
+/// pair can overflow it, and an expression that can fail must not be
+/// evaluated for pairs the buffered path would have stopped before.
+#[test]
+fn bitwise_can_defer_filter() {
+    use super::bitwise_stream::can_defer_filter;
+    use datafusion_physical_expr::expressions::{
+        CastExpr, IsNotNullExpr, IsNullExpr, NotExpr,
+    };
+
+    let c1 = || Arc::new(Column::new("c1", 0)) as PhysicalExprRef;
+    let c2 = || Arc::new(Column::new("c2", 1)) as PhysicalExprRef;
+    let binary = |left: PhysicalExprRef, op: Operator, right: PhysicalExprRef| {
+        Arc::new(BinaryExpr::new(left, op, right)) as PhysicalExprRef
+    };
+    let zero = || Arc::new(Literal::new(ScalarValue::Int32(Some(0)))) as PhysicalExprRef;
+    let int_filter = |expression| {
+        can_defer_filter(&c1_c2_filter(expression, DataType::Int32, DataType::Int32))
+    };
+
+    // Comparisons, and what combines or negates them
+    for op in [
+        Operator::Eq,
+        Operator::NotEq,
+        Operator::Lt,
+        Operator::LtEq,
+        Operator::Gt,
+        Operator::GtEq,
+        Operator::IsDistinctFrom,
+        Operator::IsNotDistinctFrom,
+    ] {
+        assert!(int_filter(binary(c1(), op, c2())), "{op}");
+    }
+    assert!(int_filter(binary(
+        binary(c1(), Operator::Lt, c2()),
+        Operator::And,
+        binary(c2(), Operator::NotEq, zero()),
+    )));
+    assert!(int_filter(binary(
+        Arc::new(NotExpr::new(binary(c1(), Operator::Eq, c2()))),
+        Operator::Or,
+        Arc::new(IsNullExpr::new(c1())),
+    )));
+    assert!(int_filter(Arc::new(IsNotNullExpr::new(c2()))));
+
+    // Expressions that can fail on the data of a pair
+    for op in [
+        Operator::Plus,
+        Operator::Minus,
+        Operator::Multiply,
+        Operator::Divide,
+        Operator::Modulo,
+    ] {
+        assert!(
+            !int_filter(binary(binary(c1(), op, c2()), Operator::Gt, zero())),
+            "{op}"
+        );
+    }
+    assert!(!int_filter(binary(
+        Arc::new(CastExpr::new(c1(), DataType::Int8, None)),
+        Operator::Lt,
+        c2(),
+    )));
+
+    // Fixed-width columns only
+    let run_end_encoded = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+        Arc::new(Field::new("values", DataType::Int32, true)),
+    );
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
+    for (data_type, deferred) in [
+        (DataType::Int64, true),
+        (DataType::Float64, true),
+        (DataType::Boolean, true),
+        (DataType::Date32, true),
+        (DataType::Decimal128(12, 2), true),
+        (DataType::Utf8, false),
+        (DataType::Utf8View, false),
+        (DataType::Binary, false),
+        (run_end_encoded, false),
+        (dictionary, false),
+    ] {
+        // One side at a time: either column makes the filter ineligible.
+        for (c1_type, c2_type) in [
+            (data_type.clone(), DataType::Int64),
+            (DataType::Int64, data_type.clone()),
+        ] {
+            let filter =
+                c1_c2_filter(binary(c1(), Operator::NotEq, c2()), c1_type, c2_type);
+            assert_eq!(can_defer_filter(&filter), deferred, "{data_type}");
+        }
+    }
+}
+
+/// A filter that can fail keeps the buffered path, which stops at the first
+/// inner row matching every outer row of the group. Here `8 / 2 > 0` settles
+/// the key group before `8 / 0` is evaluated; the key group ends inside both
+/// batches, so it would otherwise be evaluated from queued row pairs, all of
+/// them.
+#[tokio::test]
+async fn bitwise_filter_that_can_fail_stops_at_first_match() -> Result<()> {
+    // Key 1 matches; keys 2 and 3 are on one side only.
+    let left = build_table(
+        ("a1", &vec![0, 1]),
+        ("b1", &vec![1, 2]),
+        ("c1", &vec![8, 1]),
+    );
+    let right = build_table(
+        ("a2", &vec![0, 1, 2]),
+        ("b1", &vec![1, 1, 3]),
+        ("c2", &vec![2, 0, 1]),
+    );
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+    )];
+    // c1 / c2 > 0
+    let filter = c1_c2_filter(
+        Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c1", 0)),
+                Operator::Divide,
+                Arc::new(Column::new("c2", 1)),
+            )),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+        )),
+        DataType::Int32,
+        DataType::Int32,
+    );
+
+    for (join_type, expected_a1) in [(LeftSemi, vec![0]), (LeftAnti, vec![1])] {
+        let join = join_with_filter(
+            Arc::clone(&left),
+            Arc::clone(&right),
+            on.clone(),
+            filter.clone(),
+            join_type,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?;
+        let batches =
+            common::collect(join.execute(0, Arc::new(TaskContext::default()))?).await?;
+        let a1: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(a1, expected_a1, "{join_type:?}");
+    }
+    Ok(())
+}
+
+/// A filter over a variable-width column keeps the buffered path even for a
+/// small key group that ends inside both batches: a 1-byte pool with
+/// spilling disabled refuses to buffer the inner key group.
+#[tokio::test]
+async fn bitwise_variable_width_filter_keeps_buffered_path() -> Result<()> {
+    use arrow::array::StringArray;
+
+    let table = |names: [&str; 3], keys: Vec<i32>, strings: Vec<&str>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(names[0], DataType::Int32, false),
+            Field::new(names[1], DataType::Int32, false),
+            Field::new(names[2], DataType::Utf8, false),
+        ]));
+        let ids: Vec<i32> = (0..keys.len() as i32).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(StringArray::from(strings)),
+            ],
+        )
+        .unwrap();
+        TestMemoryExec::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    };
+    // Key 1 matches; keys 2 and 3 are on one side only.
+    let left = table(["a1", "b1", "c1"], vec![1, 2], vec!["x", "y"]);
+    let right = table(["a2", "b1", "c2"], vec![1, 3], vec!["z", "w"]);
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+    )];
+    let filter = c1_c2_filter(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c1", 0)),
+            Operator::NotEq,
+            Arc::new(Column::new("c2", 1)),
+        )),
+        DataType::Utf8,
+        DataType::Utf8,
+    );
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(1, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        filter,
+        LeftSemi,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+    let err = common::collect(join.execute(0, task_ctx)?)
+        .await
+        .unwrap_err();
+    assert_contains!(err.to_string(), "Disk spilling disabled");
+    Ok(())
+}
+
 /// A single inner key group spanning several inner batches can spill more
 /// than once under memory pressure. Every spilled slice must still be
 /// evaluated against the outer rows — an earlier spill file must not be

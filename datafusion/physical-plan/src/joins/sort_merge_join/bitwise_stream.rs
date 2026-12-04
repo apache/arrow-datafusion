@@ -65,7 +65,9 @@
 //! queued instead, without buffering the inner rows. The filter then runs
 //! once over the queued pairs of many key groups — when about a batch of
 //! pairs has been queued, or before either current batch is replaced — and
-//! every passing pair sets the matched bit of its outer row.
+//! every passing pair sets the matched bit of its outer row. Only filters
+//! that compare fixed-width columns take this path, see
+//! [`can_defer_filter`].
 //!
 //! ```text
 //!   matched bitset:  [0, 0, 1, 0, 0, ...]
@@ -137,7 +139,7 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::compute::{BatchCoalescer, SortOptions, and, filter_record_batch, not, take};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::util::bit_chunk_iterator::UnalignedBitChunk;
 use arrow::util::bit_util::apply_bitwise_binary_op;
 use datafusion_common::cast::as_boolean_array;
@@ -148,6 +150,10 @@ use datafusion_common::{
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_execution::{
     SendableRecordBatchStream, SpillFile, TryEmitter, async_try_stream,
+};
+use datafusion_expr::Operator;
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 
@@ -163,6 +169,64 @@ use futures::StreamExt;
 /// the buffered path, so a group that would have stopped after its first
 /// inner row does not get slower.
 pub(super) const MAX_DEFERRED_PAIRS_PER_GROUP: usize = 64;
+
+/// Whether the join filter may be evaluated over queued row pairs (see "With
+/// filter, small key groups" in the module docs).
+///
+/// Queued pairs are all evaluated, each filter column gathered with one
+/// `take`, where the buffered path evaluates one inner row at a time and
+/// stops once every outer row of the group has matched. Two conditions keep
+/// that from changing what a join returns:
+///
+/// - Every filter column is fixed-width, so a gathered column holds one
+///   fixed-size value per pair. A variable-width value repeated for every
+///   pair can overflow the offsets of the gathered column, and a run-end
+///   encoded column can outgrow its run-end type.
+/// - The expression only compares, combines and negates columns and
+///   literals. Anything else (arithmetic, casts, functions) can fail on a
+///   pair the buffered path would never have evaluated, which would make an
+///   error depend on where the batch boundaries fall.
+pub(super) fn can_defer_filter(filter: &JoinFilter) -> bool {
+    filter.schema().fields().iter().all(|field| {
+        let data_type = field.data_type();
+        data_type.is_primitive() || data_type == &DataType::Boolean
+    }) && is_infallible_comparison(filter.expression())
+}
+
+/// Whether `expr` is built only from columns, literals, comparisons, `AND`,
+/// `OR`, `NOT`, `IS NULL` and `IS NOT NULL`.
+fn is_infallible_comparison(expr: &PhysicalExprRef) -> bool {
+    if expr.downcast_ref::<Column>().is_some() || expr.downcast_ref::<Literal>().is_some()
+    {
+        return true;
+    }
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        return matches!(
+            binary.op(),
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::And
+                | Operator::Or
+        ) && is_infallible_comparison(binary.left())
+            && is_infallible_comparison(binary.right());
+    }
+    if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        return is_infallible_comparison(not.arg());
+    }
+    if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+        return is_infallible_comparison(is_null.arg());
+    }
+    if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
+        return is_infallible_comparison(is_not_null.arg());
+    }
+    false
+}
 
 /// Evaluates join key expressions against a batch, returning one array per key.
 fn evaluate_join_keys(
@@ -298,9 +362,11 @@ pub(crate) struct BitwiseSortMergeJoinStream {
     // per-group spill file (see [`Self::buffer_inner_key_group`]).
     inner_key_buffer: Vec<RecordBatch>,
 
+    /// Whether there is a filter that [`can_defer_filter`] accepts.
+    defer_filter: bool,
     // Deferred filter evaluation for small key groups: row `i` of the two
     // vectors is one `(outer, inner)` pair, indexing `outer_batch` and
-    // `inner_batch`. Only populated when a filter is present. The pairs are
+    // `inner_batch`. Only populated when `defer_filter` is set. The pairs are
     // evaluated by [`Self::evaluate_deferred_pairs`] once `deferred_pair_limit`
     // of them are queued, and always before either batch is replaced.
     deferred_outer_rows: Vec<u32>,
@@ -420,6 +486,7 @@ impl BitwiseSortMergeJoinStream {
             inner_key_arrays: vec![],
             matched: BooleanBufferBuilder::new(0),
             inner_key_buffer: vec![],
+            defer_filter: filter.as_ref().is_some_and(can_defer_filter),
             deferred_outer_rows: vec![],
             deferred_inner_rows: vec![],
             deferred_pair_limit: batch_size.max(1),
@@ -1067,15 +1134,20 @@ impl BitwiseSortMergeJoinStream {
     /// boundary once per batch), settle the outer group and advance both
     /// cursors without any async machinery.
     ///
-    /// Without a filter the outer group is marked matched. With a filter the
-    /// `(outer, inner)` row pairs of the two groups are queued for
-    /// [`Self::evaluate_deferred_pairs`], provided there are at most
-    /// [`MAX_DEFERRED_PAIRS_PER_GROUP`] of them.
+    /// Without a filter the outer group is marked matched. With a filter that
+    /// [`can_defer_filter`] accepts, the `(outer, inner)` row pairs of the two
+    /// groups are queued for [`Self::evaluate_deferred_pairs`], provided there
+    /// are at most [`MAX_DEFERRED_PAIRS_PER_GROUP`] of them.
     ///
-    /// Returns false — leaving all state unchanged — when either group
-    /// reaches a batch boundary or a filtered group forms too many pairs, in
-    /// which case the caller must take [`Self::process_key_match`].
+    /// Returns false — leaving all state unchanged — when the filter cannot
+    /// be deferred, either group reaches a batch boundary or a filtered group
+    /// forms too many pairs, in which case the caller must take
+    /// [`Self::process_key_match`].
     fn try_process_key_match(&mut self) -> Result<bool> {
+        if self.filter.is_some() && !self.defer_filter {
+            return Ok(false);
+        }
+
         let num_inner = self.inner_batch.as_ref().unwrap().num_rows();
         let inner_from = self.inner_offset;
         let inner_group_end =
@@ -1092,7 +1164,7 @@ impl BitwiseSortMergeJoinStream {
             return Ok(false);
         }
 
-        if self.filter.is_some() {
+        if self.defer_filter {
             let outer_len = outer_group_end - outer_from;
             let inner_len = inner_group_end - inner_from;
             // Both lengths are at least 1, so comparing the quotient avoids
@@ -1100,9 +1172,10 @@ impl BitwiseSortMergeJoinStream {
             if inner_len > MAX_DEFERRED_PAIRS_PER_GROUP / outer_len {
                 return Ok(false);
             }
-            // Batches hold far fewer than `u32::MAX` rows; the hash join
-            // indexes its probe batches with `u32` in the same way.
-            debug_assert!(u32::try_from(num_outer.max(num_inner)).is_ok());
+            // Rows are queued as `u32` indices.
+            if u32::try_from(num_outer.max(num_inner)).is_err() {
+                return Ok(false);
+            }
             for outer_row in outer_from..outer_group_end {
                 for inner_row in inner_from..inner_group_end {
                     self.deferred_outer_rows.push(outer_row as u32);
