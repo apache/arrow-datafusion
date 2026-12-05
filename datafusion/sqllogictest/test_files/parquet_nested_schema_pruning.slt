@@ -629,3 +629,108 @@ DROP TABLE narrow;
 
 statement ok
 DROP TABLE full_schema;
+
+##########
+# A struct-valued field access reads only the leaves under that field.
+##########
+
+statement ok
+COPY (
+  SELECT id,
+         named_struct(
+           'inner', named_struct('a', id, 'b', 'b' || id),
+           'pad', repeat('p', 100) || id
+         ) AS s
+  FROM (VALUES (1), (2), (3)) AS t(id)
+) TO 'test_files/scratch/parquet_nested_schema_pruning/struct_field.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE struct_field
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_nested_schema_pruning/struct_field.parquet';
+
+query I?I
+SELECT id, s['inner'], s['inner']['a'] FROM struct_field ORDER BY id;
+----
+1 {a: 1, b: b1} 1
+2 {a: 2, b: b2} 2
+3 {a: 3, b: b3} 3
+
+# Baseline: the whole struct, including `pad`.
+query TT
+explain analyze select s from struct_field;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=236.0 B<slt:ignore>]
+
+# `s['inner']` returns a struct. The read includes `inner.a` and `inner.b`
+# but not `pad`.
+query TT
+explain analyze select s['inner'] from struct_field;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=156.0 B<slt:ignore>]
+
+# A primitive leaf reads only `inner.a`.
+query TT
+explain analyze select s['inner']['a'] from struct_field;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=79.0 B<slt:ignore>]
+
+# Deeper nesting, with a list and a struct under the accessed field.
+statement ok
+COPY (
+  SELECT id,
+         named_struct(
+           'inner', named_struct(
+             'a', id,
+             'l', [id, id + 1],
+             'deep', named_struct('x', id * 10, 'y', 'y' || id)
+           ),
+           'pad', repeat('p', 100) || id
+         ) AS s
+  FROM (VALUES (1), (2), (3)) AS t(id)
+) TO 'test_files/scratch/parquet_nested_schema_pruning/struct_field_nested.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE struct_field_nested
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_nested_schema_pruning/struct_field_nested.parquet';
+
+query I???I
+SELECT id, s['inner'], s['inner']['deep'], s['inner']['l'], s['inner']['deep']['x']
+FROM struct_field_nested ORDER BY id;
+----
+1 {a: 1, l: [1, 2], deep: {x: 10, y: y1}} {x: 10, y: y1} [1, 2] 10
+2 {a: 2, l: [2, 3], deep: {x: 20, y: y2}} {x: 20, y: y2} [2, 3] 20
+3 {a: 3, l: [3, 4], deep: {x: 30, y: y3}} {x: 30, y: y3} [3, 4] 30
+
+# Baseline: the whole struct.
+query TT
+explain analyze select s from struct_field_nested;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=401.0 B<slt:ignore>]
+
+# A struct result that contains a list and a struct.
+query TT
+explain analyze select s['inner'] from struct_field_nested;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=321.0 B<slt:ignore>]
+
+# A struct result two levels down.
+query TT
+explain analyze select s['inner']['deep'] from struct_field_nested;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=156.0 B<slt:ignore>]
+
+# A list result.
+query TT
+explain analyze select s['inner']['l'] from struct_field_nested;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=86.0 B<slt:ignore>]
+
+# A primitive leaf three levels down.
+query TT
+explain analyze select s['inner']['deep']['x'] from struct_field_nested;
+----
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=79.0 B<slt:ignore>]

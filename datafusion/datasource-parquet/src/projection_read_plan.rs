@@ -367,6 +367,11 @@ impl<'schema> PushdownChecker<'schema> {
     /// 1. The data type is a list variant (List, LargeList, or FixedSizeList)
     /// 2. The expression contains supported list predicates (e.g., array_has_all)
     fn is_nested_type_supported(&self, data_type: &DataType) -> bool {
+        // A projection reads every leaf under a struct-valued `get_field`
+        // path. Row filters still require a primitive result.
+        if self.collect_cast_accesses && matches!(data_type, DataType::Struct(_)) {
+            return true;
+        }
         let is_list = matches!(
             data_type,
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
