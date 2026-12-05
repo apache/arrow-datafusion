@@ -360,9 +360,27 @@ impl ExecutionPlan for CoalescePartitionsExec {
         let result = self.input.try_pushdown_sort(order)?;
 
         // If we have multiple partitions, we can't return Exact even if the
-        // underlying source claims Exact - merging destroys global ordering
-        let has_multiple_partitions =
-            self.input.output_partitioning().partition_count() > 1;
+        // underlying source claims Exact - merging destroys global ordering.
+        // Count them on the answer: an `Exact` input may have split into more
+        // partitions than it had.
+        let has_multiple_partitions = match &result {
+            SortOrderPushdownResult::Exact { inner }
+            | SortOrderPushdownResult::Inexact { inner } => {
+                inner.output_partitioning().partition_count() > 1
+            }
+            SortOrderPushdownResult::Unsupported => false,
+        };
+
+        // Every partition of an `Exact` input is in order, so a merge can replace
+        // this coalesce: return the input itself, with more partitions than this
+        // node, and let the caller merge them (see `PushdownSort`). A fetch here
+        // would be lost, so keep the coalesce then.
+        if has_multiple_partitions
+            && self.fetch.is_none()
+            && let SortOrderPushdownResult::Exact { inner } = result
+        {
+            return Ok(SortOrderPushdownResult::Exact { inner });
+        }
 
         result
             .try_map(|new_input| {

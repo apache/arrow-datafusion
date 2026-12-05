@@ -2152,11 +2152,14 @@ impl ExecutionPlan for RepartitionExec {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
 
-        // Delegate to the child and wrap with a new RepartitionExec
+        // Delegate to the child and wrap with a new RepartitionExec. An `Exact`
+        // child may have split into more partitions; then each output partition
+        // takes rows from several of them and must merge them to stay in order.
         self.input.try_pushdown_sort(order)?.try_map(|new_input| {
+            let split = new_input.output_partitioning().partition_count() > 1;
             let mut new_repartition =
                 RepartitionExec::try_new(new_input, self.partitioning().clone())?;
-            if self.preserve_order {
+            if self.preserve_order || split {
                 new_repartition = new_repartition.with_preserve_order();
             }
             Ok(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)

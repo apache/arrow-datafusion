@@ -1048,6 +1048,11 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// For transparent nodes (that preserve ordering), implement this to delegate to
     /// children and wrap the result with a new instance of this node.
     ///
+    /// An `Exact` answer may have more output partitions than this node, for example
+    /// one file per partition, as long as every partition is in the requested order;
+    /// the optimizer then merges the partitions where a single stream is required. An
+    /// `Inexact` answer must keep this node's partitioning.
+    ///
     /// Default implementation returns `Unsupported`.
     fn try_pushdown_sort(
         &self,
