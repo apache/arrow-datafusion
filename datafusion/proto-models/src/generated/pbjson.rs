@@ -24837,6 +24837,9 @@ impl serde::Serialize for PiecewiseMergeJoinExecNode {
         if self.num_partitions != 0 {
             len += 1;
         }
+        if !self.projection.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PiecewiseMergeJoinExecNode", len)?;
         if let Some(v) = self.buffered.as_ref() {
             struct_ser.serialize_field("buffered", v)?;
@@ -24863,6 +24866,9 @@ impl serde::Serialize for PiecewiseMergeJoinExecNode {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("numPartitions", ToString::to_string(&self.num_partitions).as_str())?;
         }
+        if !self.projection.is_empty() {
+            struct_ser.serialize_field("projection", &self.projection)?;
+        }
         struct_ser.end()
     }
 }
@@ -24884,6 +24890,7 @@ impl<'de> serde::Deserialize<'de> for PiecewiseMergeJoinExecNode {
             "joinType",
             "num_partitions",
             "numPartitions",
+            "projection",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -24895,6 +24902,7 @@ impl<'de> serde::Deserialize<'de> for PiecewiseMergeJoinExecNode {
             Operator,
             JoinType,
             NumPartitions,
+            Projection,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -24923,6 +24931,7 @@ impl<'de> serde::Deserialize<'de> for PiecewiseMergeJoinExecNode {
                             "operator" => Ok(GeneratedField::Operator),
                             "joinType" | "join_type" => Ok(GeneratedField::JoinType),
                             "numPartitions" | "num_partitions" => Ok(GeneratedField::NumPartitions),
+                            "projection" => Ok(GeneratedField::Projection),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -24949,6 +24958,7 @@ impl<'de> serde::Deserialize<'de> for PiecewiseMergeJoinExecNode {
                 let mut operator__ = None;
                 let mut join_type__ = None;
                 let mut num_partitions__ = None;
+                let mut projection__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Buffered => {
@@ -24995,6 +25005,15 @@ impl<'de> serde::Deserialize<'de> for PiecewiseMergeJoinExecNode {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::Projection => {
+                            if projection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projection"));
+                            }
+                            projection__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
                     }
                 }
                 Ok(PiecewiseMergeJoinExecNode {
@@ -25005,6 +25024,7 @@ impl<'de> serde::Deserialize<'de> for PiecewiseMergeJoinExecNode {
                     operator: operator__.unwrap_or_default(),
                     join_type: join_type__.unwrap_or_default(),
                     num_partitions: num_partitions__.unwrap_or_default(),
+                    projection: projection__.unwrap_or_default(),
                 })
             }
         }
