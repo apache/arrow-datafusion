@@ -10,7 +10,7 @@ use crate::expr::{
 };
 use crate::type_coercion::functions::value_fields_with_higher_order_udf;
 use crate::udf_eq::UdfEq;
-use crate::{ColumnarValue, Documentation, Expr, ExprSchemable};
+use crate::{ColumnarValue, Documentation, Expr, ExprSchemable, UDFState};
 use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, FieldRef, Schema};
 use arrow_schema::SchemaRef;
@@ -511,6 +511,18 @@ pub trait HigherOrderUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
 
+    /// The state of this function instance, for serialization.
+    ///
+    /// `Ok(None)` (the default) means the function carries no state and the
+    /// decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// means the decoding session rebuilds the instance from
+    /// `state.payload` with the decoder registered under `state.type_name`
+    /// (see `datafusion_execution::proto::HigherOrderUdfFromProto`, behind
+    /// the `proto` feature).
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        Ok(None)
+    }
+
     /// Returns any aliases (alternate names) for this function.
     ///
     /// Aliases can be used to invoke the same function using different names.
@@ -965,6 +977,11 @@ impl HigherOrderUDF {
         self.inner.name()
     }
 
+    /// See [`HigherOrderUDFImpl::try_encode_state`].
+    pub fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
+    }
+
     /// Returns the aliases for this function.
     ///
     /// See [`HigherOrderUDF::with_aliases`] for more details.
@@ -1097,6 +1114,10 @@ impl AliasedHigherOrderUDFImpl {
 impl HigherOrderUDFImpl for AliasedHigherOrderUDFImpl {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
     }
 
     fn aliases(&self) -> &[String] {

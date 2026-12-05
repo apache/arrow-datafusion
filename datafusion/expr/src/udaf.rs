@@ -33,7 +33,7 @@ use crate::groups_accumulator::GroupsAccumulator;
 use crate::udf_eq::UdfEq;
 use crate::utils::{AggregateOrderSensitivity, format_state_name, ordering_state_fields};
 use crate::{Accumulator, Expr, expr_vec_fmt};
-use crate::{Documentation, Signature};
+use crate::{Documentation, Signature, UDFState};
 
 /// Logical representation of a user-defined [aggregate function] (UDAF).
 ///
@@ -160,6 +160,11 @@ impl AggregateUDF {
     /// See [`AggregateUDFImpl::name`] for more details.
     pub fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    /// See [`AggregateUDFImpl::try_encode_state`].
+    pub fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
     }
 
     /// Returns the aliases for this function.
@@ -451,6 +456,18 @@ where
 pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
+
+    /// The state of this function instance, for serialization.
+    ///
+    /// `Ok(None)` (the default) means the function carries no state and the
+    /// decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// means the decoding session rebuilds the instance from
+    /// `state.payload` with the decoder registered under `state.type_name`
+    /// (see `datafusion_execution::proto::AggregateUdfFromProto`, behind the
+    /// `proto` feature).
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        Ok(None)
+    }
 
     /// Returns any aliases (alternate names) for this function.
     ///
@@ -1566,6 +1583,10 @@ impl AliasedAggregateUDFImpl {
 impl AggregateUDFImpl for AliasedAggregateUDFImpl {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
     }
 
     fn signature(&self) -> &Signature {
