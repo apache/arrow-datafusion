@@ -137,8 +137,14 @@ physical_plan
 02)--PlaceholderRowExec
 
 # array overlap operator is not supported on non-array operands
-query error DataFusion error: This feature is not implemented: Unsupported binary operator: PGOverlap
+query error Cannot infer common array type for overlap operation Int64 && Int64
 select 1 && 2;
+
+query error Cannot infer common array type for overlap operation Utf8 && Utf8
+select 'a' && 'b';
+
+query error Cannot infer common array type for overlap operation List\(Int64\) && Int64
+select [1] && 1;
 
 ### Array casting tests
 

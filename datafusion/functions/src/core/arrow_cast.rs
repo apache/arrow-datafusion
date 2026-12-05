@@ -8,8 +8,8 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::error::ArrowError;
 use datafusion_common::{
     Result, ScalarValue, arrow_datafusion_err, datatype::DataTypeExt,
-    exec_datafusion_err, exec_err, internal_err, types::logical_string,
-    utils::take_function_args,
+    exec_datafusion_err, exec_err, internal_err, metadata::has_extension_type_metadata,
+    types::logical_string, utils::take_function_args,
 };
 
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -153,13 +153,8 @@ impl ScalarUDFImpl for ArrowCastFunc {
         // 1. The source and target types are the same
         // 2. The source has no extension metadata that needs to be stripped
         let new_expr = if source_type == target_type {
-            // Check if source has extension metadata
-            let source_field = source_arg.to_field(info.schema())?;
-            let has_extension_metadata = source_field
-                .1
-                .metadata()
-                .contains_key("ARROW:extension:name");
-            if has_extension_metadata {
+            let (_, source_field) = source_arg.to_field(info.schema())?;
+            if has_extension_type_metadata(source_field.metadata()) {
                 // Need to create a cast to strip extension metadata
                 Expr::Cast(datafusion_expr::Cast {
                     expr: Box::new(source_arg),

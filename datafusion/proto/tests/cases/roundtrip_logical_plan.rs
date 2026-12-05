@@ -2779,6 +2779,7 @@ fn roundtrip_binary_op() {
     test(Operator::NotILikeMatch);
     test(Operator::BitwiseShiftRight);
     test(Operator::BitwiseShiftLeft);
+    test(Operator::Overlap);
     test(Operator::BitwiseAnd);
     test(Operator::BitwiseOr);
     test(Operator::BitwiseXor);
@@ -2824,6 +2825,32 @@ fn roundtrip_null_literal() {
 
     let ctx = SessionContext::new();
     roundtrip_expr_test(test_expr, ctx);
+}
+
+#[test]
+fn roundtrip_alias_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+
+    let metadata = FieldMetadata::from(HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ("description".to_string(), "identifier".to_string()),
+    ]));
+
+    let ctx = SessionContext::new();
+    roundtrip_expr_test(
+        col("c1").alias_with_metadata("my_column", Some(metadata.clone())),
+        ctx.clone(),
+    );
+    roundtrip_expr_test(
+        col("c1").alias_qualified_with_metadata(
+            Some("my_table"),
+            "my_column",
+            Some(metadata),
+        ),
+        ctx.clone(),
+    );
+    roundtrip_expr_test(col("c1").alias("plain"), ctx);
 }
 
 #[test]

@@ -26,6 +26,7 @@ static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub fn sql(c: &mut Criterion) {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
 
     let start = Instant::now();

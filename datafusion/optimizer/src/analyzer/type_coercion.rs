@@ -47,10 +47,9 @@ use datafusion_expr::type_coercion::{
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit,
-    LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan, Operator,
-    Projection, Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WriteOp, is_false, is_not_false, is_not_true, is_not_unknown, is_true, is_unknown,
-    lit, not,
+    LogicalPlan, MaterializedCtePlan, Operator, Projection, Union, ValueOrLambda,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false, is_not_false,
+    is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 
 /// Performs type coercion by determining the schema
@@ -128,25 +127,9 @@ fn coerce_plan_and_subqueries(
             // of a `NULL` column of a `UNION`. Coerce the body first, and give
             // its new schema to the scans before the continuation is coerced.
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                let body =
-                    coerce_plan_and_subqueries(Arc::unwrap_or_clone(cte.cte), config)?;
-                let continuation = with_materialized_cte_scan_schema(
-                    Arc::unwrap_or_clone(cte.continuation),
-                    cte.id,
-                    body.schema(),
-                )?;
-                let continuation = coerce_plan_and_subqueries(continuation, config)?;
-                Ok(Transformed::new(
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        MaterializedCte {
-                            cte: Arc::new(body),
-                            continuation: Arc::new(continuation),
-                            ..cte
-                        },
-                    )),
-                    true,
-                    TreeNodeRecursion::Jump,
-                ))
+                let cte =
+                    cte.coerce_inputs(|plan| coerce_plan_and_subqueries(plan, config))?;
+                Ok(Transformed::new(cte.into(), true, TreeNodeRecursion::Jump))
             }
             _ => Ok(Transformed::no(plan)),
         },
@@ -159,40 +142,6 @@ fn coerce_plan_and_subqueries(
         },
     )
     .map(|t| t.data)
-}
-
-/// Give the fields of `body_schema` to each scan of the materialized CTE `id`
-/// in `continuation`, also in subquery expressions. A scan keeps its
-/// qualifiers and reads only the fields of its projection.
-fn with_materialized_cte_scan_schema(
-    continuation: LogicalPlan,
-    id: MaterializedCteId,
-    body_schema: &DFSchemaRef,
-) -> Result<LogicalPlan> {
-    continuation
-        .transform_down_with_subqueries(|node| match node {
-            // A nested occurrence of the same CTE owns the scans below it.
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(ref nested))
-                if nested.id == id =>
-            {
-                Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
-            }
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
-                if scan.id == id =>
-            {
-                let new_scan = scan.with_body_schema(body_schema)?;
-                if new_scan.schema().inner() == scan.schema().inner() {
-                    return Ok(Transformed::no(LogicalPlan::MaterializedCte(
-                        MaterializedCtePlan::Scan(scan),
-                    )));
-                }
-                Ok(Transformed::yes(LogicalPlan::MaterializedCte(
-                    MaterializedCtePlan::Scan(new_scan),
-                )))
-            }
-            _ => Ok(Transformed::no(node)),
-        })
-        .map(|t| t.data)
 }
 
 /// use the external schema to handle the correlated subqueries case
@@ -678,16 +627,16 @@ impl<'a> TypeCoercionRewriter<'a> {
 
     /// Coerce the value and pattern expressions of a string pattern matching
     /// expression (`LIKE`, `ILIKE` or `SIMILAR TO`) to a common type using
-    /// the provided coercion rules. `LIKE` can preserve a dictionary-encoded
-    /// value expression, while regex array kernels require both operands to
-    /// have the same physical string type.
+    /// the provided coercion rules. `LIKE` can preserve dictionary-encoded or
+    /// run-end encoded Utf8 values, while regex array kernels require both
+    /// operands to have the same physical string type.
     fn coerce_like_operands(
         &self,
         expr: Expr,
         pattern: Expr,
         coercion: fn(&DataType, &DataType) -> Option<DataType>,
         op_name: &str,
-        preserve_utf8_dictionary: bool,
+        preserve_utf8_encoding: bool,
     ) -> Result<(Box<Expr>, Box<Expr>)> {
         let left_type = expr.get_type(self.schema)?;
         let right_type = pattern.get_type(self.schema)?;
@@ -698,7 +647,18 @@ impl<'a> TypeCoercionRewriter<'a> {
         })?;
         let expr = match left_type {
             DataType::Dictionary(_, inner)
-                if preserve_utf8_dictionary && *inner == DataType::Utf8 =>
+                if preserve_utf8_encoding && *inner == DataType::Utf8 =>
+            {
+                Box::new(expr)
+            }
+            DataType::RunEndEncoded(_, values)
+                if preserve_utf8_encoding
+                    && coerced_type == DataType::Utf8
+                    && match values.data_type() {
+                        DataType::Utf8 => true,
+                        DataType::Dictionary(_, inner) => **inner == DataType::Utf8,
+                        _ => false,
+                    } =>
             {
                 Box::new(expr)
             }

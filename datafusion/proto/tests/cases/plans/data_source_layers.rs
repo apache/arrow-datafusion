@@ -218,7 +218,7 @@ fn extension_nodes_without_decoder_error() -> Result<()> {
         },
     ))));
     assert!(
-        err.contains("No decoder for extension DataSource 'my_source'"),
+        err.contains("No decoder is registered for the extension DataSource 'my_source'"),
         "{err}"
     );
 
@@ -232,7 +232,7 @@ fn extension_nodes_without_decoder_error() -> Result<()> {
         )),
     ));
     assert!(
-        err.contains("No decoder for extension FileSource 'my_format'"),
+        err.contains("No decoder is registered for the extension FileSource 'my_format'"),
         "{err}"
     );
 
@@ -247,7 +247,7 @@ fn extension_nodes_without_decoder_error() -> Result<()> {
         }),
     ));
     assert!(
-        err.contains("No decoder for extension DataSink 'my_sink'"),
+        err.contains("No decoder is registered for the extension DataSink 'my_sink'"),
         "{err}"
     );
     Ok(())

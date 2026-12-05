@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# parquet-rs before 53.1.0 left out a row group's `null_count` when it was zero,
+# so for those files a missing count means zero. The files are real output of
+# parquet-rs 53.0.0, see ../../datafusion/core/tests/data/legacy_null_counts/README.md.
+#
+# Each file has three row groups of `v`: [0, 1, 2], [NULL, 100, 101], [200, 201, 202].
+# `custom_created_by.parquet` is the same data with `created_by` overridden, so
+# a missing count stays unknown and nothing may be pruned.
+
+statement ok
+CREATE EXTERNAL TABLE legacy_writer
+STORED AS PARQUET
+LOCATION '../../datafusion/core/tests/data/legacy_null_counts/parquet_rs_53_0_0.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE custom_writer
+STORED AS PARQUET
+LOCATION '../../datafusion/core/tests/data/legacy_null_counts/custom_created_by.parquet';
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = false;
+
+statement ok
+set datafusion.execution.parquet.enable_page_index = false;
+
+statement ok
+set datafusion.explain.analyze_level = summary;
+
+statement ok
+set datafusion.explain.analyze_categories = 'rows';
+
+# ---- legacy_writer ----
+
+query I
+SELECT COUNT(v) FROM legacy_writer;
+----
+8
+
+query I
+SELECT v FROM legacy_writer WHERE v IS NULL;
+----
+NULL
+
+query TT
+EXPLAIN SELECT COUNT(v) FROM legacy_writer;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[count(legacy_writer.v)]]
+02)--TableScan: legacy_writer projection=[v]
+physical_plan
+01)ProjectionExec: expr=[8 as count(legacy_writer.v)]
+02)--PlaceholderRowExec
+
+query TT
+EXPLAIN ANALYZE SELECT v FROM legacy_writer WHERE v IS NULL;
+----
+Plan with Metrics
+01)FilterExec: v@0 IS NULL, metrics=[output_rows=1, selectivity=33.33% (1/3)]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, metrics=[output_rows=3]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/legacy_null_counts/parquet_rs_53_0_0.parquet]]}, projection=[v], file_type=parquet, predicate=v@0 IS NULL, pruning_predicate=v_null_count@0 > 0, required_guarantees=[], metrics=[output_rows=3, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=3 total → 1 matched, page_index_pages_pruned=0 total → 0 matched, limit_pruned_row_groups=0 total → 0 matched, scan_efficiency_ratio=7.07% (56/792)]
+
+# ---- custom_writer ----
+
+query I
+SELECT COUNT(v) FROM custom_writer;
+----
+8
+
+query I
+SELECT v FROM custom_writer WHERE v IS NULL;
+----
+NULL
+
+query TT
+EXPLAIN SELECT COUNT(v) FROM custom_writer;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[count(custom_writer.v)]]
+02)--TableScan: custom_writer projection=[v]
+physical_plan
+01)AggregateExec: mode=Single, gby=[], aggr=[count(custom_writer.v)]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/legacy_null_counts/custom_created_by.parquet]]}, projection=[v], file_type=parquet
+
+query TT
+EXPLAIN ANALYZE SELECT v FROM custom_writer WHERE v IS NULL;
+----
+Plan with Metrics
+01)FilterExec: v@0 IS NULL, metrics=[output_rows=1, selectivity=11.11% (1/9)]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, metrics=[output_rows=9]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/legacy_null_counts/custom_created_by.parquet]]}, projection=[v], file_type=parquet, predicate=v@0 IS NULL, pruning_predicate=v_null_count@0 > 0, required_guarantees=[], metrics=[output_rows=9, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=3 total → 3 matched, page_index_pages_pruned=0 total → 0 matched, limit_pruned_row_groups=0 total → 0 matched, scan_efficiency_ratio=23.85% (186/780)]
+
+statement ok
+reset datafusion.explain.analyze_level;
+
+statement ok
+reset datafusion.explain.analyze_categories;
+
+statement ok
+reset datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+reset datafusion.execution.parquet.enable_page_index;
+
+statement ok
+DROP TABLE legacy_writer;
+
+statement ok
+DROP TABLE custom_writer;

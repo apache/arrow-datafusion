@@ -225,9 +225,18 @@ has fields. Before, this could panic or return another column's values.
 Start from `Statistics::new_unknown`, or project a child's statistics with
 `Statistics::project` if the plan changes its columns:
 
-```rust,ignore
+```rust
+# use datafusion::arrow::datatypes::SchemaRef;
+# use datafusion::common::{Statistics, stats::Precision};
+# struct MyExec { schema: SchemaRef }
+# impl MyExec {
+# fn schema(&self) -> SchemaRef { self.schema.clone() }
+# fn statistics(&self, num_rows: usize) -> Statistics {
 let statistics = Statistics::new_unknown(&self.schema())
     .with_num_rows(Precision::Exact(num_rows));
+# statistics
+# }
+# }
 ```
 
 ### Materialized CTE scans have a projection
@@ -239,23 +248,75 @@ that no scan reads.
 
 A custom optimizer rule that changes the schema of the body of a
 `MaterializedCte` must also change the `projection` of every scan of that CTE,
-because a scan reads the columns of the body by position. Use
-`MaterializedCteScan::with_body_columns` to remap a scan, and
-`MaterializedCteScan::with_body_schema` to give a scan the new types of the
-columns that it reads.
+because a scan reads the columns of the body by position. Use the methods of
+`MaterializedCte` below, which change the body and the scans together.
 
 The `schema` and `projection` fields of `MaterializedCteScan` are private, so
 that the two always match. Read them with `MaterializedCteScan::schema` and
-`MaterializedCteScan::projection`. Build a scan with `MaterializedCteScan::new`
-and `MaterializedCteScan::with_projection`. To build a physical scan with a
+`MaterializedCteScan::projection`. Narrow a scan with
+`MaterializedCteScan::with_projection`. To build a physical scan with a
 projection, use `MaterializedCteScanExec::with_body_projection`. It returns an
 error if the projection does not have one index for each column of the scan
 schema.
 
-`LogicalPlan::check_invariants` checks that each scan of a `MaterializedCte`
-has the names and types of the columns that it reads from the body. The
-optimizer runs this check after each rule in debug builds, so a custom rule
-that does not remap the scans now fails with an error that names the rule.
+The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
+56.0.0, are private. Replace the 56.0.0 API as follows:
+
+| 56.0.0                                                                            | 57.0.0                                         |
+| --------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Read a field of `MaterializedCte`                                                 | `id()`, `name()`, `body()`, `continuation()`   |
+| Read a field of `MaterializedCteScan`                                             | `id()`, `name()`, `schema()`                   |
+| `MaterializedCteId::next`, `MaterializedCteScan::new`, `MaterializedCte::try_new` | `MaterializedCteBuilder::new`, `scan`, `build` |
+| `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
+
+`MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
+
+Build a node with
+`MaterializedCteBuilder`, which allocates the id that binds the scans to the
+node:
+
+```rust,ignore
+let builder = MaterializedCteBuilder::new("c", body);
+// One scan for each reference to the CTE.
+let continuation = LogicalPlan::from(builder.scan());
+let plan = LogicalPlan::from(builder.build(continuation)?);
+```
+
+Use these methods to change a node:
+
+| API                                   | What it does                                                                         |
+| ------------------------------------- | ------------------------------------------------------------------------------------ |
+| `MaterializedCte::map_continuation`   | Replaces the continuation with the result of a closure.                              |
+| `MaterializedCte::map_body`           | Replaces the body with the result of a closure. The scans do not change.             |
+| `MaterializedCte::coerce_inputs`      | Replaces the body, gives its new types to the scans, then replaces the continuation. |
+| `MaterializedCte::prune_body_columns` | Removes the body columns that no scan reads. The scans read the new positions.       |
+| `MaterializedCte::map_inputs_mut`     | Calls a closure that changes the body, then the continuation, in place.              |
+| `renumber_materialized_ctes`          | Gives each `MaterializedCte` in a plan, and its scans, a new id.                     |
+
+`map_continuation`, `map_body`, `coerce_inputs` and `prune_body_columns` check
+that the scans have the names and types of the columns that they read from the
+body. A new id does not change a schema.
+
+`map_inputs_mut`, `LogicalPlan::with_new_exprs` and `TreeNode::map_children`
+replace the inputs without this check. A bottom-up rule can change the body
+when it visits a child, and repair the scans when it visits the
+`MaterializedCte`. `LogicalPlan::check_invariants` checks the scans of every
+`MaterializedCte`. The optimizer runs it after each rule in debug builds and
+after all rules in release builds, so a rule that leaves the scans broken fails
+with an error.
+
+A rule that changes the body must keep the scans valid:
+
+| Change to the body                             | What the scans need                                                                                                                                            |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Removes columns that no scan reads             | Nothing if the removed columns come after every read column. Otherwise, remove them with `prune_body_columns`, which remaps the positions that the scans read. |
+| Reorders columns or removes a read column      | New positions. Rebuild the scans with `MaterializedCteBuilder`.                                                                                                |
+| Changes the type of a column that a scan reads | New schemas. Use `coerce_inputs`.                                                                                                                              |
+
+The closure of `coerce_inputs` runs on the body and then on the continuation.
+After the scans get new types, the closure must recompute the schemas of the
+continuation from its leaves, because the plans above a scan keep their old
+schemas until it does.
 
 ### Null-aware sort-merge joins add a protobuf field
 
@@ -265,7 +326,22 @@ The existing seven-argument `SortMergeJoinExec::try_new` continues
 to create a non-null-aware join. Enable null-aware semantics with
 `.with_null_aware(true)?`:
 
-```rust,ignore
+```rust
+# use std::sync::Arc;
+# use datafusion::arrow::compute::SortOptions;
+# use datafusion::arrow::datatypes::{DataType, Field, Schema};
+# use datafusion::common::{JoinType, NullEquality};
+# use datafusion::error::Result;
+# use datafusion::physical_expr::expressions::Column;
+# use datafusion::physical_plan::ExecutionPlan;
+# use datafusion::physical_plan::empty::EmptyExec;
+# use datafusion::physical_plan::joins::SortMergeJoinExec;
+# use datafusion::physical_plan::joins::utils::JoinOn;
+# fn main() -> Result<()> {
+# let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+# let left: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+# let right: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+# let on: JoinOn = vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0)))];
 let exec = SortMergeJoinExec::try_new(
     left,
     right,
@@ -276,6 +352,8 @@ let exec = SortMergeJoinExec::try_new(
     NullEquality::NullEqualsNothing,
 )?
 .with_null_aware(true)?;
+# Ok(())
+# }
 ```
 
 Both inputs must have a single partition when executed.
@@ -283,6 +361,8 @@ Both inputs must have a single partition when executed.
 The generated protobuf `SortMergeJoinExecNode` type has a new
 `null_aware` field. Exhaustive struct literals must initialize it;
 `false` preserves the previous behavior:
+
+<!-- Not run as a doctest: `datafusion-proto` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
 
 ```rust,ignore
 let node = SortMergeJoinExecNode {
@@ -316,8 +396,16 @@ computed expression as not determined.
 
 **Migration guide:**
 
-```rust,ignore
+```rust
+# use datafusion::common::{
+#     DFSchema, aggregate_functional_dependencies,
+#     aggregate_functional_dependencies_with_computed_inputs,
+# };
+# let (input_schema, aggr_schema) = (&DFSchema::empty(), &DFSchema::empty());
+# let group_by_input_indices: Vec<Option<usize>> = vec![];
+# let computed_input_indices: Vec<Option<Vec<usize>>> = vec![];
 // Before
+# #[expect(deprecated)]
 let deps = aggregate_functional_dependencies(input_schema, &group_by_input_indices, aggr_schema);
 
 // After
@@ -343,16 +431,26 @@ the name `""`.
 
 **Migration guide:**
 
+<!-- Not run as a doctest: the "Before" code uses fields that were removed and so does not compile -->
+
 ```rust,ignore
 // Before
 let arg_types: Vec<DataType> = args.iter().map(|a| a.data_type.clone()).collect();
 let return_type: Option<DataType> = definition.return_type;
+```
 
+<!-- But can run the after -->
+
+```rust
+# use datafusion::arrow::datatypes::DataType;
+# use datafusion::logical_expr::{CreateFunction, OperateFunctionArg};
+# fn example(args: &[OperateFunctionArg], definition: CreateFunction) {
 // After
 let arg_types: Vec<DataType> = args.iter().map(|a| a.field.data_type().clone()).collect();
 let return_type: Option<DataType> = definition
     .return_field
     .map(|field| field.data_type().clone());
+# }
 ```
 
 `CreateFunction::try_new` takes `Option<FieldRef>` for the return type.
@@ -370,6 +468,7 @@ Code that constructs these structs with an exhaustive struct literal must add
 the field or use `..Default::default()`. Builder methods are unaffected:
 
 ```rust
+# use datafusion::prelude::CsvReadOptions;
 // 56.0.0
 let options = CsvReadOptions {
     has_header: true,
@@ -410,30 +509,48 @@ failed. That was indistinguishable from "no schemas", "schema not found", or
 
 Implementations that cannot fail can wrap their existing return value in `Ok`:
 
-```rust
+<!-- Not run as a doctest: the 56.0.0 code is a trait method with a signature that no longer exists -->
+
+```rust,ignore
 // 56.0.0
 fn table_exist(&self, name: &str) -> bool {
     self.tables.contains_key(name)
 }
+```
 
+```rust
+# use datafusion::error::Result;
+# use std::collections::HashMap;
+# struct MySchema { tables: HashMap<String, ()> }
+# impl MySchema {
 // 57.0.0
 fn table_exist(&self, name: &str) -> Result<bool> {
     Ok(self.tables.contains_key(name))
 }
+# }
 ```
 
 Callers need to handle the error, typically with `?`:
 
-```rust
+<!-- Not run as a doctest: the 56.0.0 code does not compile now that the methods return `Result` -->
+
+```rust,ignore
 // 56.0.0
 if let Some(schema) = catalog.schema("public") {
     for table in schema.table_names() { /* ... */ }
 }
+```
 
+```rust
+# use datafusion::catalog::CatalogProvider;
+# use datafusion::error::Result;
+# fn example(catalog: &dyn CatalogProvider) -> Result<()> {
 // 57.0.0
 if let Some(schema) = catalog.schema("public")? {
     for table in schema.table_names()? { /* ... */ }
 }
+# Ok(())
+# }
 ```
 
 The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
@@ -496,11 +613,53 @@ impl FileSource for MySource {
 }
 ```
 
-DataFusion does not decode the `extension` arms yet. Until it does, leave the
-new hook at its default (`Ok(None)`) and keep encoding and decoding the whole
-`DataSourceExec` or `DataSinkExec` in your `PhysicalExtensionCodec`.
+To decode the `extension` arm, implement
+`datafusion_datasource::source::ExtensionDataSourceFromProto` (for a
+`DataSource`) or `datafusion_datasource::file::ExtensionFileSourceFromProto`
+(for a `FileSource`), and register it in the decoding session's
+`ProtoDecoderRegistry`. The decoder receives the payload. A file source decoder
+also receives the scan's `TableSchema`. DataFusion rebuilds `DataSourceExec`
+and `FileScanConfig` around the decoded source.
+
+```rust,ignore
+impl ExtensionFileSourceFromProto for MySource {
+    const NAME: &'static str = "my_crate.MySource";
+
+    fn try_from_proto(
+        payload: &[u8],
+        table_schema: &TableSchema,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn FileSource>> {
+        MySource::decode(payload, table_schema.clone(), ctx)
+    }
+}
+
+let mut config = SessionConfig::new();
+config.update_extension(MySource::register_proto)?;
+```
+
+To decode the `DataSink` `extension` arm, implement
+`datafusion_datasource::sink::ExtensionDataSinkFromProto` and register it in
+the decoding session's `ProtoDecoderRegistry`. DataFusion rebuilds
+`DataSinkExec` around the decoded sink:
+
+```rust,ignore
+let mut config = SessionConfig::new();
+config.update_extension(MySink::register_proto)?;
+```
+
 [Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
 decoder work.
+
+### Missing Parquet null counts from older parquet-rs writers mean zero again
+
+DataFusion 56.0.0 started treating an omitted Parquet `null_count` as unknown.
+parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
+counts, so DataFusion now reads a missing count as zero for files whose
+`created_by` names one of those writers. `IS NULL` row-group pruning,
+`COUNT(column)` from metadata, sort elimination and `NULLS FIRST` TopK pruning
+return for these files without rewriting them. Files from other writers keep
+the 56.0.0 behavior.
 
 ## Past Upgrade Guides
 

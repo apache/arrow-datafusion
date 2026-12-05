@@ -247,6 +247,13 @@ impl<'a> BinaryTypeCoercer<'a> {
                 )
             })
         }
+        Overlap => {
+            list_coercion(lhs, rhs, comparison_coercion).map(Signature::comparison).ok_or_else(|| {
+                plan_datafusion_err!(
+                    "Cannot infer common array type for overlap operation {} {} {}", self.lhs, self.op, self.rhs
+                )
+            })
+        }
         AtArrow | ArrowAt => {
             // Array contains or search (similar to LIKE) operation
             array_coercion(lhs, rhs)
