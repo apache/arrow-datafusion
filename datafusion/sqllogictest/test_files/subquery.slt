@@ -2755,6 +2755,42 @@ SELECT (SELECT count(*) FROM sq_empty), (SELECT v FROM sq_values);
 ## Uncorrelated scalar subqueries in various expression contexts
 #############
 
+# VALUES rows with uncorrelated scalar subqueries
+query II
+VALUES ((SELECT min(v) FROM sq_values), 5);
+----
+1 5
+
+query II rowsort
+SELECT * FROM (VALUES ((SELECT max(v) FROM sq_values), 5), (7, (SELECT min(v) FROM sq_values))) AS t(a, b);
+----
+3 5
+7 1
+
+query I
+VALUES ((SELECT min(v) FROM sq_values)), (20), (30), (40);
+----
+1
+20
+30
+40
+
+statement ok
+CREATE TABLE sq_smallint_target (x SMALLINT);
+
+query I
+INSERT INTO sq_smallint_target VALUES ((SELECT 3) + 2);
+----
+1
+
+query I
+SELECT x FROM sq_smallint_target;
+----
+5
+
+statement ok
+DROP TABLE sq_smallint_target;
+
 # HAVING clause with uncorrelated scalar subquery
 query II rowsort
 SELECT x, count(*) AS cnt FROM sq_main GROUP BY x

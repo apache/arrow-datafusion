@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use crate::datasource::file_format::file_type_to_format;
@@ -36,6 +37,7 @@ use crate::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use crate::physical_plan::materialized_cte::{
     MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
 };
+use crate::physical_plan::memory::{LazyBatchGenerator, LazyMemoryExec};
 use crate::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use crate::physical_plan::repartition::RepartitionExec;
 use crate::physical_plan::sorts::sort::SortExec;
@@ -48,9 +50,9 @@ use crate::physical_plan::{
 };
 use crate::schema_equivalence::schema_satisfied_by;
 
-use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow::compute::SortOptions;
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_schema::Field;
 use datafusion_catalog::ScanArgs;
 use datafusion_catalog::information_schema::InformationSchemaProvider;
@@ -82,9 +84,9 @@ use datafusion_expr::physical_planning_context::{
 };
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{
-    Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
-    Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
-    SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
+    Analyze, BinaryExpr, ColumnarValue, DmlStatement, Explain, ExplainFormat, Extension,
+    FetchType, Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show,
+    ShowKind, SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
     renumber_materialized_ctes,
 };
 use datafusion_physical_expr::aggregate::{
@@ -116,6 +118,7 @@ use futures::{StreamExt, TryStreamExt};
 use indexmap::IndexSet;
 use itertools::{Itertools, multiunzip};
 use log::debug;
+use parking_lot::RwLock;
 use tokio::sync::Mutex;
 
 // Re-export from this module for backwards compatibility.
@@ -781,6 +784,9 @@ impl DefaultPhysicalPlanner {
                     plan
                 }
             }
+            // A values list is evaluated while it is planned, before the scalar
+            // subqueries have run, so rows with a scalar subquery are evaluated
+            // lazily in batches at execution time instead.
             LogicalPlan::Values(Values { values, schema }) => {
                 let exprs = values
                     .iter()
@@ -797,8 +803,28 @@ impl DefaultPhysicalPlanner {
                             .collect::<Result<Vec<Arc<dyn PhysicalExpr>>>>()
                     })
                     .collect::<Result<Vec<_>>>()?;
-                MemorySourceConfig::try_new_as_values(Arc::clone(schema.inner()), exprs)?
-                    as _
+                if values.iter().flatten().any(Expr::contains_scalar_subquery) {
+                    if exprs.is_empty() {
+                        return plan_err!("Values list cannot be empty");
+                    }
+                    let batch_size: usize =
+                        session.config_options().execution.batch_size.into();
+                    let generator = ValuesBatchGenerator {
+                        schema: Arc::clone(schema.inner()),
+                        rows: Arc::new(exprs),
+                        batch_size,
+                        next_row: 0,
+                    };
+                    Arc::new(LazyMemoryExec::try_new(
+                        Arc::clone(schema.inner()),
+                        vec![Arc::new(RwLock::new(generator))],
+                    )?)
+                } else {
+                    MemorySourceConfig::try_new_as_values(
+                        Arc::clone(schema.inner()),
+                        exprs,
+                    )? as _
+                }
             }
             LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
@@ -2945,6 +2971,84 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
     Ok(assignments)
 }
 
+/// Lazily evaluates `VALUES` rows at execution time in batches so that
+/// uncorrelated scalar subqueries have already executed while preserving
+/// schema metadata, single-partition row order, and multi-row batching.
+#[derive(Debug)]
+struct ValuesBatchGenerator {
+    schema: SchemaRef,
+    rows: Arc<Vec<Vec<Arc<dyn PhysicalExpr>>>>,
+    batch_size: usize,
+    next_row: usize,
+}
+
+impl fmt::Display for ValuesBatchGenerator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ValuesBatchGenerator(rows={})", self.rows.len())
+    }
+}
+
+impl LazyBatchGenerator for ValuesBatchGenerator {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn generate_next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.next_row >= self.rows.len() {
+            return Ok(None);
+        }
+
+        let end_row = (self.next_row + self.batch_size).min(self.rows.len());
+        let row_count = end_row - self.next_row;
+
+        let placeholder_schema = Arc::new(Schema::empty());
+        let placeholder_batch = RecordBatch::try_new_with_options(
+            placeholder_schema,
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )?;
+
+        let n_col = self.schema.fields().len();
+        let arrays = (0..n_col)
+            .map(|j| {
+                (self.next_row..end_row)
+                    .map(|i| {
+                        let expr = &self.rows[i][j];
+                        match expr.evaluate(&placeholder_batch)? {
+                            ColumnarValue::Scalar(scalar) => Ok(scalar),
+                            ColumnarValue::Array(array) if array.len() == 1 => {
+                                ScalarValue::try_from_array(&array, 0)
+                            }
+                            ColumnarValue::Array(_) => {
+                                plan_err!("Cannot have array values in a values list")
+                            }
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .and_then(ScalarValue::iter_to_array)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let batch = RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )?;
+
+        self.next_row = end_row;
+        Ok(Some(batch))
+    }
+
+    fn reset_state(&self) -> Arc<RwLock<dyn LazyBatchGenerator>> {
+        Arc::new(RwLock::new(Self {
+            schema: Arc::clone(&self.schema),
+            rows: Arc::clone(&self.rows),
+            batch_size: self.batch_size,
+            next_row: 0,
+        }))
+    }
+}
+
 /// Check if an assignment is an identity assignment (column = column)
 /// These are columns that are not being modified in the UPDATE
 fn is_identity_assignment(expr: &Expr, column_name: &str) -> bool {
@@ -4479,6 +4583,120 @@ mod tests {
         .await?;
 
         assert_contains!(format!("{plan:?}"), "ScalarSubqueryExec");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn values_scalar_subquery_preserves_schema_metadata_and_grouping() -> Result<()>
+    {
+        let ctx = SessionContext::new();
+        let subquery_plan = Arc::new(
+            ctx.sql("SELECT CAST(10 AS BIGINT)")
+                .await?
+                .into_unoptimized_plan(),
+        );
+
+        let mut field_meta = HashMap::new();
+        field_meta.insert("k".to_string(), "v".to_string());
+        let field = Field::new("a", DataType::Int64, false).with_metadata(field_meta);
+        let mut schema_meta = HashMap::new();
+        schema_meta.insert("sk".to_string(), "sv".to_string());
+        let df_schema = Arc::new(DFSchema::from_unqualified_fields(
+            vec![field].into(),
+            schema_meta,
+        )?);
+
+        let values_plan = LogicalPlanBuilder::values_with_schema(
+            vec![vec![scalar_subquery(subquery_plan)], vec![lit(10_i64)]],
+            &df_schema,
+        )?
+        .build()?;
+        let expected_schema = Arc::clone(values_plan.schema().inner());
+
+        let physical_plan = ctx.state().create_physical_plan(&values_plan).await?;
+        assert_eq!(physical_plan.schema().as_ref(), expected_schema.as_ref());
+        assert_eq!(
+            physical_plan
+                .schema()
+                .field(0)
+                .metadata()
+                .get("k")
+                .map(String::as_str),
+            Some("v")
+        );
+
+        let batches =
+            crate::physical_plan::collect(physical_plan, ctx.task_ctx()).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema().as_ref(), expected_schema.as_ref());
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field(0)
+                .metadata()
+                .get("k")
+                .map(String::as_str),
+            Some("v")
+        );
+
+        let col_name = values_plan.schema().field(0).name().clone();
+        let grouped = LogicalPlanBuilder::from(values_plan)
+            .aggregate(vec![col(&col_name)], vec![count_all()])?
+            .build()?;
+        let grouped_batches = ctx.execute_logical_plan(grouped).await?.collect().await?;
+        assert_batches_eq!(
+            &[
+                "+---------+----------+",
+                "| column1 | count(*) |",
+                "+---------+----------+",
+                "| 10      | 2        |",
+                "+---------+----------+",
+            ],
+            &grouped_batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn values_scalar_subquery_batches_large_mixed_rows() -> Result<()> {
+        let ctx = SessionContext::new();
+        let subquery_plan = Arc::new(
+            ctx.sql("SELECT CAST(42 AS BIGINT)")
+                .await?
+                .into_unoptimized_plan(),
+        );
+
+        let mut rows = Vec::with_capacity(16_000);
+        rows.push(vec![scalar_subquery(subquery_plan)]);
+        for i in 1..16_000_i64 {
+            rows.push(vec![lit(i)]);
+        }
+
+        let values_plan = LogicalPlanBuilder::values(rows)?.build()?;
+        let physical_plan = ctx.state().create_physical_plan(&values_plan).await?;
+        assert_eq!(physical_plan.output_partitioning().partition_count(), 1);
+
+        let batches =
+            crate::physical_plan::collect(physical_plan, ctx.task_ctx()).await?;
+        assert!(batches.len() > 1);
+        assert!(batches.len() < 16_000);
+
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 16_000);
+
+        let mut row_idx = 0_i64;
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap();
+            for v in col.iter() {
+                let expected = if row_idx == 0 { 42 } else { row_idx };
+                assert_eq!(v, Some(expected));
+                row_idx += 1;
+            }
+        }
         Ok(())
     }
 
