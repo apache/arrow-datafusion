@@ -73,9 +73,12 @@ use datafusion_execution::TaskContext;
 use prost::Message;
 use prost::bytes::BufMut;
 
+mod composed;
 pub mod file_formats;
 pub mod from_proto;
 pub mod to_proto;
+
+pub use composed::ComposedLogicalExtensionCodec;
 
 pub trait AsLogicalPlan: Debug + Send + Sync + Clone {
     fn try_decode(buf: &[u8]) -> Result<Self>
