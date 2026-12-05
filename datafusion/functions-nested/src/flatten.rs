@@ -5,7 +5,7 @@
 //! [`ScalarUDFImpl`] definitions for flatten function.
 
 use crate::utils::make_scalar_function;
-use arrow::array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait};
+use arrow::array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, UInt64Array};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{
     DataType,
@@ -122,7 +122,7 @@ fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             match values.data_type() {
                 List(_) => {
                     let (inner_field, inner_offsets, inner_values, _) =
-                        as_list_array(&values)?.clone().into_parts();
+                        empty_null_ranges(as_list_array(&values)?)?.into_parts();
                     let offsets =
                         get_offsets_for_flatten::<i32, i32>(inner_offsets, &offsets);
                     let flattened_array = GenericListArray::<i32>::new(
@@ -136,7 +136,7 @@ fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
                 }
                 LargeList(_) => {
                     let (inner_field, inner_offsets, inner_values, _) =
-                        as_large_list_array(&values)?.clone().into_parts();
+                        empty_null_ranges(as_large_list_array(&values)?)?.into_parts();
                     let offsets =
                         get_offsets_for_flatten::<i64, i32>(inner_offsets, &offsets);
                     let flattened_array = GenericListArray::<i64>::new(
@@ -158,7 +158,7 @@ fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             match values.data_type() {
                 List(_) => {
                     let (inner_field, inner_offsets, inner_values, _) =
-                        as_list_array(&values)?.clone().into_parts();
+                        empty_null_ranges(as_list_array(&values)?)?.into_parts();
                     let offsets = get_large_offsets_for_flatten(inner_offsets, &offsets);
                     let flattened_array = GenericListArray::<i64>::new(
                         inner_field,
@@ -171,7 +171,7 @@ fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
                 }
                 LargeList(_) => {
                     let (inner_field, inner_offsets, inner_values, _) =
-                        as_large_list_array(&values)?.clone().into_parts();
+                        empty_null_ranges(as_large_list_array(&values)?)?.into_parts();
                     let offsets =
                         get_offsets_for_flatten::<i64, i64>(inner_offsets, &offsets);
                     let flattened_array = GenericListArray::<i64>::new(
@@ -219,11 +219,82 @@ fn get_large_offsets_for_flatten<O: OffsetSizeTrait, P: OffsetSizeTrait>(
     OffsetBuffer::new(offsets.into())
 }
 
+// A NULL slot can still cover values, which flatten would return; empty those ranges.
+fn empty_null_ranges<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+) -> Result<GenericListArray<O>> {
+    let offsets = list.offsets();
+    let has_hidden_values = list.nulls().is_some_and(|nulls| {
+        nulls
+            .iter()
+            .zip(offsets.windows(2))
+            .any(|(valid, range)| !valid && range[0] != range[1])
+    });
+    if !has_hidden_values {
+        return Ok(list.clone());
+    }
+
+    let mut take_indices = Vec::with_capacity(list.values().len());
+    let mut new_offsets = Vec::with_capacity(offsets.len());
+    new_offsets.push(O::usize_as(0));
+    for (row, range) in offsets.windows(2).enumerate() {
+        if list.is_valid(row) {
+            take_indices.extend(range[0].as_usize() as u64..range[1].as_usize() as u64);
+        }
+        new_offsets.push(O::usize_as(take_indices.len()));
+    }
+    let values = arrow::compute::take(
+        list.values(),
+        &UInt64Array::from_iter_values(take_indices),
+        None,
+    )?;
+    let (field, _, _, nulls) = list.clone().into_parts();
+    Ok(GenericListArray::try_new(
+        field,
+        OffsetBuffer::new(new_offsets.into()),
+        values,
+        nulls,
+    )?)
+}
+
 fn cast_fsl_to_list(array: ArrayRef) -> Result<ArrayRef> {
     match array.data_type() {
         FixedSizeList(field, _) => {
             Ok(arrow::compute::cast(&array, &List(Arc::clone(field)))?)
         }
         _ => Ok(array),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flatten_inner;
+    use arrow::array::{Array, ArrayRef, AsArray, Int32Array, ListArray};
+    use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field, Int32Type};
+    use datafusion_common::Result;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_flatten_null_list_with_nonempty_range() -> Result<()> {
+        let inner = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 4])),
+            Arc::new(Int32Array::from(vec![9, 1, 2, 3])),
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let outer = ListArray::new(
+            Arc::new(Field::new_list_field(inner.data_type().clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2])),
+            Arc::new(inner),
+            None,
+        );
+
+        let result = flatten_inner(&[Arc::new(outer) as ArrayRef])?;
+        let expected =
+            ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(9)])]);
+        assert_eq!(result.as_list::<i32>(), &expected);
+
+        Ok(())
     }
 }
