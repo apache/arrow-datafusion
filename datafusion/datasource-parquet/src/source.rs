@@ -658,6 +658,11 @@ impl FileSource for ParquetSource {
                 .table_parquet_options
                 .global
                 .row_group_range_assignment,
+            read_ahead_bytes: self
+                .table_parquet_options
+                .global
+                .read_ahead_bytes
+                .map(|bytes| bytes as u64),
             reverse_row_groups: self.reverse_row_groups,
             reverse_rows: self.reverse_rows,
             memory_pool: self.memory_pool.clone(),
@@ -791,9 +796,9 @@ impl FileSource for ParquetSource {
                 // predicate is dynamic (e.g. a TopK threshold expression),
                 // the parquet opener will pause the single decoder at row
                 // group boundaries and consult `RowGroupPruner` to drop
-                // RGs the current threshold proves unwinnable, rebuilding
-                // the decoder via `into_builder().with_row_group_selections(...)` to
-                // skip them. The actual pruning count appears as
+                // RGs the current threshold proves unwinnable, with
+                // `ParquetPushDecoder::retain_row_groups`. The actual pruning
+                // count appears as
                 // `row_groups_pruned_dynamic_filter` in EXPLAIN ANALYZE.
                 // We use `contains_dynamic_filter()` (matches both `Watching`
                 // and `AllComplete`) rather than the stricter `Watching(_)`

@@ -398,3 +398,29 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+# EXPERIMENT: pin arrow-rs to the 60.2.0 release plus the push decoder
+# changes that no release has: apache/arrow-rs#11238 (batch-granular
+# `ParquetPushDecoder`) and apache/arrow-rs#12456 (`retain_row_groups` and
+# `active_row_group`). The commit is on pydantic/arrow-rs, branch
+# claude/push-decoder-batch-granularity-60.2.0-v3.
+# The patch covers every arrow crate, so that all of them come from one source.
+[patch.crates-io]
+arrow = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-arith = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-array = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-avro = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-buffer = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-cast = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-cmp = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-csv = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-data = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-flight = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-ipc = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-json = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-ord = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-row = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-schema = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-select = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+arrow-string = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }
+parquet = { git = "https://github.com/pydantic/arrow-rs.git", rev = "f37f753637572dde5602e5b28ac0544aed893259" }

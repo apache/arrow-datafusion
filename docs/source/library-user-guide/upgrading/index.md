@@ -76,6 +76,15 @@ the whole dictionary. Benchmark representative data before setting a high cap.
 Exhaustive Rust and generated protobuf `ParquetOptions` literals must add this
 field as `None` or use `..Default::default()`. The wire format is compatible.
 
+### New field `read_ahead_bytes` added to `ParquetOptions`
+
+`ParquetOptions` gained `read_ahead_bytes: Option<usize>`. `Some(bytes)` makes a
+Parquet scan fetch data ahead of the decoder within a window of that many bytes,
+and decode a batch at a time. The default (`None`) does not change scans.
+
+Exhaustive Rust and generated protobuf `ParquetOptions` literals must add this
+field as `None` or use `..Default::default()`. The wire format is compatible.
+
 ### Substrait consumers use explicit scope context
 
 Add a final `&SubstraitConsumerContext` argument to custom relation and expression
