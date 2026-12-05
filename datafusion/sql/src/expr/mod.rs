@@ -624,6 +624,33 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 any,
             ),
 
+            SQLExpr::RLike {
+                negated,
+                expr,
+                pattern,
+                regexp: _,
+            } => {
+                let fun = self
+                    .context_provider
+                    .get_function_meta("regexp_like")
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Unable to find expected 'regexp_like' function"
+                        )
+                    })?;
+                let args = vec![
+                    self.sql_expr_to_logical_expr(*expr, schema, planner_context)?,
+                    self.sql_expr_to_logical_expr(*pattern, schema, planner_context)?,
+                ];
+                let regexp_like =
+                    Expr::ScalarFunction(ScalarFunction::new_udf(fun, args));
+                Ok(if negated {
+                    Expr::Not(Box::new(regexp_like))
+                } else {
+                    regexp_like
+                })
+            }
+
             SQLExpr::SimilarTo {
                 negated,
                 expr,

@@ -2287,6 +2287,16 @@ SELECT regexp_like('aBc', '(b|d)', 'i');
 
 Additional examples can be found [here](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/builtin_functions/regexp.rs)
 
+#### Alternative Syntax
+
+```sql
+str RLIKE regexp
+```
+
+```sql
+str REGEXP regexp
+```
+
 ### `regexp_match`
 
 Returns the first [regular expression](https://docs.rs/regex/latest/regex/#syntax) matches in a string.

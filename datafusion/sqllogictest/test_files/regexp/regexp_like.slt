@@ -550,3 +550,27 @@ NULL
 
 statement ok
 DROP TABLE t_null_value;
+
+# RLIKE and REGEXP are planned as regexp_like
+query BBBB
+SELECT str RLIKE pattern AS a, str REGEXP pattern AS b, str NOT RLIKE pattern AS c, str NOT REGEXP pattern AS d FROM regexp_test_data;
+----
+NULL NULL NULL NULL
+true true false false
+true true false false
+false false true true
+false false true true
+false false true true
+false false true true
+true true false false
+true true false false
+true true false false
+true true false false
+true true false false
+
+# Case sensitive, like regexp_like without flags
+query T
+SELECT str FROM regexp_test_data WHERE str RLIKE '^A' ORDER BY str;
+----
+ABC
+AbC
