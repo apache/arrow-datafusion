@@ -534,6 +534,50 @@ impl Unparser<'_> {
         }
     }
 
+    /// When an outer Limit has already set LIMIT/OFFSET, the next Limit below
+    /// `input` becomes a `derived_limit` relation (see the Limit arm), so
+    /// clauses written into the current query must reference that relation.
+    /// Once the SELECT is projected, `derived_input_scope` already finds the
+    /// first derived boundary.
+    fn stacked_limit_scope<'a>(
+        input: &'a LogicalPlan,
+        query: &QueryBuilder,
+        select: &SelectBuilder,
+    ) -> Option<DerivedInputScope<'a>> {
+        if select.inside_subquery_alias()
+            || select.already_projected()
+            || !query.has_limit_or_offset()
+        {
+            return None;
+        }
+        match input {
+            LogicalPlan::Limit(_) => {
+                let schema = input.schema().as_ref();
+                let mut names = HashSet::with_capacity(schema.fields().len());
+                // Duplicate names (e.g. from a join) cannot be told apart
+                // through the derived relation.
+                schema
+                    .fields()
+                    .iter()
+                    .all(|field| names.insert(field.name()))
+                    .then_some(DerivedInputScope {
+                        alias: "derived_limit",
+                        schema,
+                    })
+            }
+            LogicalPlan::Filter(filter) => {
+                Self::stacked_limit_scope(filter.input.as_ref(), query, select)
+            }
+            LogicalPlan::Sort(sort) => {
+                Self::stacked_limit_scope(sort.input.as_ref(), query, select)
+            }
+            LogicalPlan::Repartition(repartition) => {
+                Self::stacked_limit_scope(repartition.input.as_ref(), query, select)
+            }
+            _ => None,
+        }
+    }
+
     fn rebase_derived_input_expr(
         &self,
         expr: Expr,
@@ -1206,13 +1250,25 @@ impl Unparser<'_> {
                 self.select_to_sql_recursively(cur, query, select, relation)
             }
             LogicalPlan::Filter(filter) => {
-                let derived_input_scope = Self::derived_input_scope(plan, select);
-                let window = find_window_nodes_within_select(
-                    plan,
-                    None,
-                    select.already_projected(),
-                );
-                let agg = find_agg_node_within_select(plan, select.already_projected());
+                let stacked_limit_scope = query.as_ref().and_then(|q| {
+                    Self::stacked_limit_scope(filter.input.as_ref(), q, select)
+                });
+                let derived_input_scope = stacked_limit_scope
+                    .or_else(|| Self::derived_input_scope(plan, select));
+                // An Aggregate/Window below a derived stacked Limit belongs to
+                // that derived query, not to this SELECT.
+                let (window, agg) = if stacked_limit_scope.is_some() {
+                    (None, None)
+                } else {
+                    (
+                        find_window_nodes_within_select(
+                            plan,
+                            None,
+                            select.already_projected(),
+                        ),
+                        find_agg_node_within_select(plan, select.already_projected()),
+                    )
+                };
 
                 if let (Some(window), true) =
                     (window.as_deref(), self.dialect.supports_qualify())
@@ -1263,8 +1319,12 @@ impl Unparser<'_> {
                 )
             }
             LogicalPlan::Limit(limit) => {
-                // Limit can be top-level plan for derived table
-                if select.already_projected() {
+                // Limit can be top-level plan for derived table. An outer
+                // Limit may also have set LIMIT/OFFSET already; writing this
+                // Limit into the same query would overwrite it.
+                if select.already_projected()
+                    || query.as_ref().is_some_and(|q| q.has_limit_or_offset())
+                {
                     return self.derive_with_dialect_alias(
                         "derived_limit",
                         plan,
@@ -1327,8 +1387,17 @@ impl Unparser<'_> {
                     ))));
                 }
 
-                let derived_input_scope = Self::derived_input_scope(plan, select);
-                let agg = find_agg_node_within_select(plan, select.already_projected());
+                let stacked_limit_scope =
+                    Self::stacked_limit_scope(sort.input.as_ref(), query_ref, select);
+                let derived_input_scope = stacked_limit_scope
+                    .or_else(|| Self::derived_input_scope(plan, select));
+                // An Aggregate below a derived stacked Limit belongs to that
+                // derived query, not to this SELECT.
+                let agg = if stacked_limit_scope.is_some() {
+                    None
+                } else {
+                    find_agg_node_within_select(plan, select.already_projected())
+                };
                 // unproject sort expressions
                 let sort_exprs: Vec<SortExpr> = sort
                     .expr
@@ -1811,7 +1880,12 @@ impl Unparser<'_> {
                 // the Window node itself must contribute its output expressions.
                 let project_window_output = !select.already_projected();
                 if project_window_output
-                    && Self::window_input_requires_derived_subquery(window.input.as_ref())
+                    && (Self::window_input_requires_derived_subquery(
+                        window.input.as_ref(),
+                    ) || query.as_ref().is_some_and(|q| {
+                        Self::stacked_limit_scope(window.input.as_ref(), q, select)
+                            .is_some()
+                    }))
                 {
                     return self
                         .window_to_sql_with_derived_input(window, select, relation);
