@@ -2112,7 +2112,7 @@ impl OrderSensitiveArrayAggAccumulator {
 /// Dictionary GC removes unused values without decoding the dictionary, while
 /// view GC copies only referenced bytes. Recurse into children so nested payloads
 /// cannot retain the source buffers either.
-fn compact_payload(array: ArrayRef) -> Result<ArrayRef> {
+pub(crate) fn compact_payload(array: ArrayRef) -> Result<ArrayRef> {
     match array.data_type() {
         DataType::Utf8View => Ok(Arc::new(array.as_string_view().gc())),
         DataType::BinaryView => Ok(Arc::new(array.as_binary_view().gc())),

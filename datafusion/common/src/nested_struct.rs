@@ -383,7 +383,15 @@ type CompactedListView<O> = (ScalarBuffer<O>, ScalarBuffer<O>, ArrayRef);
 /// ListView ranges may overlap or appear in any order, so selecting each row
 /// independently could duplicate a large number of child values. Merging the
 /// ranges first preserves sharing while excluding unreachable values.
-fn compact_list_view_values<O: arrow::array::OffsetSizeTrait>(
+/// Returns `None` when all child values are reachable.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn compact_list_view_values<O: arrow::array::OffsetSizeTrait>(
     list: &GenericListViewArray<O>,
 ) -> Result<Option<CompactedListView<O>>> {
     let mut dense_end = 0;
