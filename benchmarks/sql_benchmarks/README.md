@@ -20,6 +20,7 @@ in the community:
 | `clickbench`          | ClickBench benchmark                                               |
 | `clickbench extended` | 12 additional, more complex queries against the Clickbench dataset |
 | `clickbench_sorted`   | ClickBench benchmark using a pre-sorted hits file.                 |
+| `first_last_orderings`| Grouped `first_value` / `last_value` and `DISTINCT ON` queries with multi-column orderings |
 | `h2o`                 | The `h2o` benchmark                                                |
 | `hj`                  | Hash join benchmark                                                |
 | `imdb`                | IMDb benchmark                                                     |
@@ -192,6 +193,7 @@ Some benchmarks use custom environment variables as outlined below:
 | PSQ_ROWS                     | Used in the projection_subquery benchmark to size the two inline tables.                                                 | `30000`       |
 | SPILL_VIEWS_LIMIT_REPEATED   | Used in the spill_views benchmark as the memory limit of the `repeated` subgroup.                                        | `40M`         |
 | SPILL_VIEWS_LIMIT_DISTINCT   | Used in the spill_views benchmark as the memory limit of the `distinct` subgroup.                                        | `96M`         |
+| FIRST_LAST_ROWS              | Used in the first_last_orderings benchmark to size the inline table (two rows per group).                                | `2000000`     |
 
 ## How it works
 
