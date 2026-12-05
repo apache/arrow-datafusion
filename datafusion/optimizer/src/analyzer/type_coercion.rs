@@ -14,6 +14,7 @@ use crate::utils::{NamePreserver, merge_into_schema};
 
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::merge_metadata_for_union;
 use datafusion_common::tree_node::{
@@ -1621,7 +1622,10 @@ fn coerce_case_expression(
 ///
 /// **Schema-level metadata merging**: Later schemas take precedence for duplicate keys.
 ///
-/// **Field-level metadata merging**: Later fields take precedence for duplicate metadata keys.
+/// **Field-level metadata merging**: Later fields take precedence for duplicate metadata keys,
+/// except the extension type keys (`ARROW:extension:name` and `ARROW:extension:metadata`):
+/// those come only from inputs whose type already equals the coerced type, because
+/// coercion casts the other inputs and the cast drops their extension type.
 ///
 /// **Type coercion precedence**: The coerced type is determined by iteratively applying
 /// `type_union_coercion()` between the accumulated type and each new input's type. The
@@ -1649,13 +1653,15 @@ fn coerce_case_expression(
 /// **Precedence Summary**:
 /// - **Datatypes**: Folded in input order using `type_union_coercion()`
 /// - **Nullability**: Later inputs can add nullability but cannot remove it (logical OR)
-/// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics)
+/// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics),
+///   except extension type keys, which come only from inputs already of the coerced type
 pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
     let Some(first) = inputs.first() else {
         return plan_err!("UNION requires at least one input");
     };
     coerce_union_schema_with_schema(inputs, first.schema())
 }
+
 fn coerce_union_schema_with_schema(
     inputs: &[Arc<LogicalPlan>],
     base_schema: &DFSchemaRef,
@@ -1683,17 +1689,35 @@ fn coerce_union_schema_with_schema(
         .map(|(i, field)| {
             // The stored schema may already contain an inferred common type. Feeding
             // it back into coercion can change the result, notably for dictionaries.
-            let datatype = coerce_union_type(
-                inputs.iter().map(|plan| plan.schema().field(i).as_ref()),
-            )?;
+            let input_fields: Vec<&Field> = inputs
+                .iter()
+                .map(|plan| plan.schema().field(i).as_ref())
+                .collect();
+
+            let datatype = coerce_union_type(input_fields.iter().copied())?;
             let nullable = field.is_nullable()
                 || inputs
                     .iter()
                     .any(|plan| plan.schema().field(i).is_nullable());
-            let mut field = Field::new(field.name().clone(), datatype, nullable);
-            field.set_metadata(merge_metadata_for_union(
+            let mut metadata = merge_metadata_for_union(
                 all_schemas.iter().map(|schema| schema.field(i).metadata()),
-            ));
+            );
+            // Coercion casts each input not stored as `datatype`, and the cast
+            // drops its extension type, so only the other inputs can supply it.
+            // Anything else differs from the physical union's schema (#26915).
+            for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
+                metadata.remove(key);
+                if let Some(value) = input_fields
+                    .iter()
+                    .rev()
+                    .filter(|f| f.data_type() == &datatype)
+                    .find_map(|f| f.metadata().get(key))
+                {
+                    metadata.insert(key, value.clone());
+                }
+            }
+            let mut field = Field::new(field.name().clone(), datatype, nullable);
+            field.set_metadata(metadata);
             Ok((None, field.into()))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1970,6 +1994,47 @@ mod test {
             EmptyRelation: rows=0
         "
         )
+    }
+
+    #[test]
+    fn coerce_union_schema_extension_type() -> Result<()> {
+        use super::coerce_union_schema;
+        use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+        let input = |data_type: DataType, extension: Option<&str>| {
+            let mut field = Field::new("c", data_type, true);
+            if let Some(extension) = extension {
+                field = field.with_metadata(std::collections::HashMap::from([(
+                    EXTENSION_TYPE_NAME_KEY.to_string(),
+                    extension.to_string(),
+                )]));
+            }
+            DFSchema::from_unqualified_fields(
+                vec![field].into(),
+                std::collections::HashMap::new(),
+            )
+            .map(|schema| {
+                Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(schema),
+                }))
+            })
+        };
+
+        // No input stores arrow.uuid as Binary, so the result drops it
+        let schema = coerce_union_schema(&[
+            input(DataType::FixedSizeBinary(16), Some("arrow.uuid"))?,
+            input(DataType::Binary, None)?,
+        ])?;
+        assert_eq!(schema.field(0).data_type(), &DataType::Binary);
+        assert_eq!(schema.field(0).extension_type_name(), None);
+
+        // Inputs already stored as the coerced type keep their extension type
+        let schema = coerce_union_schema(&[
+            input(DataType::FixedSizeBinary(16), Some("arrow.uuid"))?,
+            input(DataType::FixedSizeBinary(16), Some("arrow.uuid"))?,
+        ])?;
+        assert_eq!(schema.field(0).extension_type_name(), Some("arrow.uuid"));
+        Ok(())
     }
 
     #[test]
