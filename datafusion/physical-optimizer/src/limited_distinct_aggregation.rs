@@ -18,6 +18,8 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 
 use crate::PhysicalOptimizerRule;
+use crate::dictionary_aggregation::DictionaryPreservation;
+use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
 
 /// Pushes a soft limit into unordered DISTINCT aggregations. For
 /// `SELECT DISTINCT a FROM t LIMIT 10`, any ten distinct values are sufficient:
@@ -72,10 +74,20 @@ use crate::PhysicalOptimizerRule;
 #[derive(Debug)]
 pub struct LimitedDistinctAggregation {}
 
+#[derive(Debug)]
+pub(crate) struct LimitedDistinctAggregationWithDictionaryPreservation;
+
 impl LimitedDistinctAggregation {
     /// Create a new `LimitedDistinctAggregation`
     pub fn new() -> Self {
         Self {}
+    }
+
+    /// Create the built-in aggregation pass, which also preserves profitable
+    /// file-native dictionaries without adding another plan traversal.
+    pub(crate) fn new_with_dictionary_preservation()
+    -> LimitedDistinctAggregationWithDictionaryPreservation {
+        LimitedDistinctAggregationWithDictionaryPreservation
     }
 
     /// Rewrite a limit and its immediately adjacent final/partial aggregate pair.
@@ -139,6 +151,50 @@ impl LimitedDistinctAggregation {
         )
         .map(Transformed::yes)
     }
+
+    fn optimize_impl(
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+        preserve_dictionaries: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let optimizer = &context.config_options().optimizer;
+        let optimize_distinct = optimizer.enable_distinct_aggregation_soft_limit;
+        let preserve_dictionaries = preserve_dictionaries
+            && optimizer.enable_dictionary_preservation
+            && context.config_options().execution.collect_statistics;
+        if !optimize_distinct && !preserve_dictionaries {
+            return Ok(plan);
+        }
+
+        // Both optimizations target aggregates at this point in the pipeline.
+        // Keep them in one traversal so enabling dictionary preservation does
+        // not add a whole-plan walk to queries without an eligible column.
+        plan.transform_down(|plan| {
+            let plan = if optimize_distinct {
+                let transformed = Self::transform_limit(plan)?;
+                if transformed.transformed {
+                    return Ok(transformed);
+                }
+                transformed.data
+            } else {
+                plan
+            };
+
+            Ok(
+                match preserve_dictionaries
+                    .then(|| {
+                        DictionaryPreservation::try_rewrite_aggregate(&plan, context)
+                    })
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(rewritten) => Transformed::yes(rewritten),
+                    None => Transformed::no(plan),
+                },
+            )
+        })
+        .data()
+    }
 }
 
 impl Default for LimitedDistinctAggregation {
@@ -153,11 +209,41 @@ impl PhysicalOptimizerRule for LimitedDistinctAggregation {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if config.optimizer.enable_distinct_aggregation_soft_limit {
-            plan.transform_down(Self::transform_limit).data()
-        } else {
-            Ok(plan)
-        }
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Self::optimize_impl(plan, context, false)
+    }
+
+    fn name(&self) -> &str {
+        "LimitedDistinctAggregation"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+impl PhysicalOptimizerRule for LimitedDistinctAggregationWithDictionaryPreservation {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        LimitedDistinctAggregation::optimize_impl(plan, context, true)
     }
 
     fn name(&self) -> &str {

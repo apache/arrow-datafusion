@@ -369,6 +369,85 @@ pub struct Statistics {
     pub column_statistics: Vec<ColumnStatistics>,
 }
 
+/// Physical statistics for the columns stored in a single data file.
+///
+/// Unlike [`ColumnStatistics`], which describes the values produced by a plan,
+/// this metadata describes how a file stores those values. File formats can
+/// attach it to a [`PartitionedFile`](https://docs.rs/datafusion-datasource/latest/datafusion_datasource/struct.PartitionedFile.html)
+/// so scan-aware optimizers can make conservative format-specific decisions.
+///
+/// # Public Only for Internal Use
+///
+/// This is not a public API and is for internal use only; see the
+/// [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysicalFileStatistics {
+    /// Exact number of rows described by the file footer.
+    ///
+    /// `None` means the format did not provide a valid count or the count
+    /// could not be represented by `usize`.
+    pub num_rows: Option<usize>,
+    /// Statistics keyed by column index in the file schema.
+    ///
+    /// Only columns requested by the scan are present. Entries are sorted by
+    /// index so wide schemas do not require a dense vector for every file.
+    pub column_statistics: Vec<(usize, PhysicalColumnStatistics)>,
+}
+
+impl PhysicalFileStatistics {
+    /// Returns statistics for `column_index` when they were collected.
+    pub fn column(&self, column_index: usize) -> Option<&PhysicalColumnStatistics> {
+        if let Ok(index) = self
+            .column_statistics
+            .binary_search_by_key(&column_index, |(index, _)| *index)
+        {
+            return Some(&self.column_statistics[index].1);
+        }
+        // Keep this accessor correct for external/internal-test construction
+        // that does not uphold the sorted representation invariant.
+        self.column_statistics
+            .iter()
+            .find_map(|(index, statistics)| {
+                (*index == column_index).then_some(statistics)
+            })
+    }
+
+    /// Returns the collected column indices.
+    pub fn column_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.column_statistics.iter().map(|(index, _)| *index)
+    }
+}
+
+/// Physical statistics for one column stored in a data file.
+///
+/// # Public Only for Internal Use
+///
+/// This is not a public API and is for internal use only; see the
+/// [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysicalColumnStatistics {
+    /// Conservative upper bound on the number of distinct dictionary values
+    /// across the file.
+    ///
+    /// `None` means at least one data page is not dictionary encoded, or the
+    /// format does not provide enough metadata to prove an upper bound.
+    pub dictionary_distinct_count_upper_bound: Option<usize>,
+    /// Native value type used by dictionary pages for this column.
+    ///
+    /// `None` means the type cannot be preserved by the dictionary reader.
+    pub native_dictionary_value_type: Option<DataType>,
+    /// Smallest decoded value-byte count per row among non-empty row groups.
+    ///
+    /// The denominator includes null rows, making this a conservative lower
+    /// bound for the average non-null value width.
+    pub min_row_group_value_bytes_per_row: Option<usize>,
+    /// Smallest ratio of decoded value bytes to uncompressed encoded column
+    /// bytes among non-empty row groups.
+    pub min_row_group_value_bytes_per_encoded_byte: Option<usize>,
+}
+
 /// Returns `true` when the statistics prove that the input contains no rows.
 ///
 /// Inexact or absent row counts are not sufficient to treat an input as empty.
@@ -1193,6 +1272,30 @@ mod tests {
     use crate::assert_contains;
     use arrow::datatypes::Field;
     use std::sync::Arc;
+
+    #[test]
+    fn physical_file_statistics_column_handles_sparse_and_unsorted_entries() {
+        let first = PhysicalColumnStatistics {
+            dictionary_distinct_count_upper_bound: Some(1),
+            ..Default::default()
+        };
+        let second = PhysicalColumnStatistics {
+            dictionary_distinct_count_upper_bound: Some(2),
+            ..Default::default()
+        };
+        let statistics = PhysicalFileStatistics {
+            num_rows: None,
+            column_statistics: vec![(17, first), (3, second)],
+        };
+
+        assert_eq!(
+            statistics
+                .column(3)
+                .and_then(|column| column.dictionary_distinct_count_upper_bound),
+            Some(2)
+        );
+        assert!(statistics.column(4).is_none());
+    }
 
     #[test]
     fn test_get_value() {

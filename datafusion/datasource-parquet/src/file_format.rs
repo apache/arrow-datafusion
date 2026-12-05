@@ -411,6 +411,7 @@ async fn fetch_stats_and_ordering(
     file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
     file_metadata_cache: Arc<FileMetadataCache>,
     table_schema: &SchemaRef,
+    physical_column_indices: Option<&[usize]>,
 ) -> Result<datafusion_datasource::file_format::FileMeta> {
     let metadata = DFParquetMetadata::new(store, object)
         .with_metadata_size_hint(metadata_size_hint)
@@ -418,14 +419,87 @@ async fn fetch_stats_and_ordering(
         .with_file_metadata_cache(Some(file_metadata_cache))
         .fetch_metadata()
         .await?;
-    let statistics =
-        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
+    let native_file_schema =
+        DFParquetMetadata::native_schema_from_parquet_metadata(&metadata)?;
+    let (statistics, physical_statistics) = match physical_column_indices {
+        Some(column_indices) => {
+            let (statistics, physical_statistics) =
+                DFParquetMetadata::statistics_and_physical_from_parquet_metadata_with_schema(
+                    &metadata,
+                    table_schema,
+                    &native_file_schema,
+                    column_indices,
+                )?;
+            (statistics, Some(physical_statistics))
+        }
+        None => (
+            DFParquetMetadata::statistics_from_parquet_metadata_with_schema(
+                &metadata,
+                table_schema,
+                &native_file_schema,
+            )?,
+            None,
+        ),
+    };
     let ordering =
         crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
-    Ok(
-        datafusion_datasource::file_format::FileMeta::new(statistics)
-            .with_ordering(ordering),
-    )
+    let file_meta = datafusion_datasource::file_format::FileMeta::new(statistics)
+        .with_ordering(ordering);
+    Ok(match physical_statistics {
+        Some(physical_statistics) => {
+            file_meta.with_physical_statistics(physical_statistics)
+        }
+        None => file_meta,
+    })
+}
+
+async fn infer_stats_and_ordering_impl(
+    format: &ParquetFormat,
+    state: &dyn Session,
+    store: &Arc<dyn ObjectStore>,
+    table_schema: SchemaRef,
+    object: &ObjectMeta,
+    physical_column_indices: Option<Vec<usize>>,
+) -> Result<datafusion_datasource::file_format::FileMeta> {
+    let file_decryption_properties =
+        get_file_decryption_properties(state, &format.options, &object.location).await?;
+    let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+    let metadata_size_hint = format.metadata_size_hint();
+
+    // Decoding the footer and converting its statistics is CPU bound and
+    // grows with the number of columns. Callers such as `ListingTable` run
+    // this for many files concurrently from a single planning task, so run
+    // it in its own task to spread that work over the runtime's threads
+    // instead of decoding every file on the thread polling the planner.
+    // As in `spawn_buffered`, only spawn from a multi-thread tokio runtime.
+    let store = Arc::clone(store);
+    let object = object.clone();
+    let fetch = async move {
+        fetch_stats_and_ordering(
+            store.as_ref(),
+            &object,
+            metadata_size_hint,
+            file_decryption_properties,
+            file_metadata_cache,
+            &table_schema,
+            physical_column_indices.as_deref(),
+        )
+        .await
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            SpawnedTask::spawn(fetch)
+                .join_unwind()
+                .await
+                .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+        }
+        // Otherwise do the work on this task, where the caller polls it
+        // together with the other files (for example in `ListingTable`'s
+        // `buffer_unordered`).
+        _ => fetch.await,
+    }
 }
 
 #[async_trait]
@@ -629,47 +703,27 @@ impl FileFormat for ParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<datafusion_datasource::file_format::FileMeta> {
-        let file_decryption_properties =
-            get_file_decryption_properties(state, &self.options, &object.location)
-                .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
-        let metadata_size_hint = self.metadata_size_hint();
-
-        // Decoding the footer and converting its statistics is CPU bound and
-        // grows with the number of columns. Callers such as `ListingTable` run
-        // this for many files concurrently from a single planning task, so run
-        // it in its own task to spread that work over the runtime's threads
-        // instead of decoding every file on the thread polling the planner.
-        // As in `spawn_buffered`, only spawn from a multi-thread tokio runtime.
-        let store = Arc::clone(store);
-        let object = object.clone();
-        let fetch = async move {
-            fetch_stats_and_ordering(
-                store.as_ref(),
-                &object,
-                metadata_size_hint,
-                file_decryption_properties,
-                file_metadata_cache,
-                &table_schema,
-            )
+        infer_stats_and_ordering_impl(self, state, store, table_schema, object, None)
             .await
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor()
-                    == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
-                SpawnedTask::spawn(fetch)
-                    .join_unwind()
-                    .await
-                    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
-            }
-            // Otherwise do the work on this task, where the caller polls it
-            // together with the other files (for example in `ListingTable`'s
-            // `buffer_unordered`).
-            _ => fetch.await,
-        }
+    }
+
+    async fn infer_stats_and_ordering_with_physical_statistics(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        table_schema: SchemaRef,
+        object: &ObjectMeta,
+        physical_column_indices: &[usize],
+    ) -> Result<datafusion_datasource::file_format::FileMeta> {
+        infer_stats_and_ordering_impl(
+            self,
+            state,
+            store,
+            table_schema,
+            object,
+            Some(physical_column_indices.to_vec()),
+        )
+        .await
     }
 
     async fn create_physical_plan(

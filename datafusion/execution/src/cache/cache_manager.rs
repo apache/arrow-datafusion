@@ -6,7 +6,7 @@ use crate::cache::default_cache::DefaultCache;
 pub use crate::cache::{Cache, CacheValue, SchemaFingerprint, TableScopedPath};
 use datafusion_common::HashMap;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
-use datafusion_common::{Result, Statistics};
+use datafusion_common::{PhysicalFileStatistics, Result, Statistics};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -76,11 +76,12 @@ pub type ListFilesCache = dyn Cache<TableScopedPath, CachedFileList>;
 /// [`ListingTable`]: https://docs.rs/datafusion/latest/datafusion/datasource/listing/struct.ListingTable.html
 pub type FileMetadataCache = dyn Cache<Path, CachedFileMetadataEntry>;
 
-/// Cached metadata for a file, including statistics and ordering.
+/// Cached metadata for a file, including logical and physical statistics and
+/// ordering.
 ///
 /// This struct embeds the [`ObjectMeta`] used for cache validation,
 /// the `file_schema` fingerprint, cached statistics, and ordering information.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CachedFileMetadata {
     /// File metadata used for cache validation (size, last_modified).
     pub meta: ObjectMeta,
@@ -91,6 +92,19 @@ pub struct CachedFileMetadata {
     /// Cached ordering for the file.
     pub ordering: Option<LexOrdering>,
 }
+
+impl PartialEq for CachedFileMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.meta == other.meta
+            && self.schema_fingerprint == other.schema_fingerprint
+            && self.statistics == other.statistics
+            && self.ordering == other.ordering
+            && self.physical_statistics() == other.physical_statistics()
+            && self.physical_statistics_coverage() == other.physical_statistics_coverage()
+    }
+}
+
+impl Eq for CachedFileMetadata {}
 
 impl CachedFileMetadata {
     /// Create a new cached file metadata entry.
@@ -106,6 +120,53 @@ impl CachedFileMetadata {
             statistics,
             ordering,
         }
+    }
+
+    /// Return cached physical per-column statistics for the file, if present.
+    pub fn physical_statistics(&self) -> Option<&Arc<PhysicalFileStatistics>> {
+        self.schema_fingerprint.physical_statistics()
+    }
+
+    /// Return column indices for which physical statistics were requested.
+    ///
+    /// This includes columns whose format returned no usable evidence, so a
+    /// cache hit does not repeatedly decode the same footer.
+    pub fn physical_statistics_coverage(&self) -> &[usize] {
+        self.schema_fingerprint.physical_statistics_coverage()
+    }
+
+    /// Attach physical per-column statistics to this cache entry.
+    pub fn with_physical_statistics(
+        self,
+        physical_statistics: PhysicalFileStatistics,
+    ) -> Self {
+        self.with_shared_physical_statistics(Arc::new(physical_statistics))
+    }
+
+    /// Attach shared physical per-column statistics to this cache entry.
+    pub fn with_shared_physical_statistics(
+        mut self,
+        physical_statistics: Arc<PhysicalFileStatistics>,
+    ) -> Self {
+        Arc::make_mut(&mut self.schema_fingerprint)
+            .set_physical_statistics(physical_statistics);
+        self
+    }
+
+    /// Record columns for which physical statistics were requested.
+    pub fn with_physical_statistics_coverage(
+        mut self,
+        column_indices: Vec<usize>,
+    ) -> Self {
+        if column_indices.is_empty()
+            && self.physical_statistics().is_none()
+            && self.physical_statistics_coverage().is_empty()
+        {
+            return self;
+        }
+        Arc::make_mut(&mut self.schema_fingerprint)
+            .set_physical_statistics_coverage(column_indices);
+        self
     }
 
     /// Check if this cached entry is still valid for the given metadata.
@@ -138,8 +199,11 @@ impl DFHeapSize for CachedFileMetadata {
             + self.meta.e_tag.heap_size(ctx)
             + self.meta.location.as_ref().heap_size(ctx)
             + self.statistics.heap_size(ctx)
-        // Do not deep-count `schema_fingerprint`: each ListingTable shares one
-        // fingerprint across all cached files.
+            + self
+                .schema_fingerprint
+                .physical_statistics_cache_heap_size(ctx)
+        // Do not count shared schema columns: each ListingTable shares them
+        // across all cached files. The detached sidecar shell is counted above.
         //TODO add ordering once LexOrdering/PhysicalExpr implements DFHeapSize
     }
 }

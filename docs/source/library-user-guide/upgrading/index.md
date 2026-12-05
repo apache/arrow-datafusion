@@ -661,6 +661,20 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### New fields for automatic dictionary preservation
+
+The automatic dictionary preservation path adds this field to a public,
+exhaustively constructible struct:
+
+- `OptimizerOptions::enable_dictionary_preservation: bool` (default `true`)
+
+Downstream crates that construct `OptimizerOptions` with exhaustive literals
+must add the corresponding field. Set `enable_dictionary_preservation` to
+`false` to retain the previous behavior. Code that uses
+`ConfigOptions::default()` requires no change. `FileMeta` also gains physical
+statistics, but it is
+`#[non_exhaustive]`; `FileMeta::new(...)` initializes the new field to `None`.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

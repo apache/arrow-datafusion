@@ -7,14 +7,15 @@ use crate::helpers::{
     expr_applicable_for_cols, filter_partitioned_file, pruned_partition_list,
 };
 use crate::{ListingOptions, ListingTableConfig};
-use arrow::datatypes::{Field, Metadata, Schema, SchemaBuilder, SchemaRef};
+use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, SchemaRef};
 use async_trait::async_trait;
 use datafusion_catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::{Precision, is_known_empty};
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
-    Constraints, DFSchema, SchemaExt, SplitPoint, Statistics, internal_datafusion_err,
-    plan_err, project_schema,
+    Constraints, DFSchema, PhysicalFileStatistics, SchemaExt, SplitPoint, Statistics,
+    internal_datafusion_err, plan_err, project_schema,
 };
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
@@ -34,7 +35,8 @@ use datafusion_expr::dml::InsertOp;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    Expr, Partitioning as LogicalPartitioning, TableProviderFilterPushDown, TableType,
+    Expr, Operator, Partitioning as LogicalPartitioning, TableProviderFilterPushDown,
+    TableType,
 };
 use datafusion_physical_expr::{create_lex_ordering, create_physical_partitioning};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
@@ -60,6 +62,23 @@ pub struct ListFilesResult {
     pub grouped_by_partition: bool,
     /// Boundaries between file groups, empty unless `grouped_by_partition` is true.
     pub partition_split_points: Vec<SplitPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictionaryFilterUse {
+    Unreferenced,
+    Supported,
+    Unsupported,
+}
+
+impl DictionaryFilterUse {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::Supported, _) | (_, Self::Supported) => Self::Supported,
+            (Self::Unreferenced, Self::Unreferenced) => Self::Unreferenced,
+        }
+    }
 }
 
 /// Built in [`TableProvider`] that reads data from one or more files as a single table.
@@ -631,6 +650,99 @@ impl TableProvider for ListingTable {
 }
 
 impl ListingTable {
+    fn filter_dictionary_use(expr: &Expr, column_name: &str) -> DictionaryFilterUse {
+        let references_column = |expr: &Expr| {
+            expr.exists(|expr| {
+                Ok(matches!(expr, Expr::Column(column) if column.name == column_name))
+            })
+            .expect("logical expression column search is infallible")
+        };
+        match expr {
+            Expr::BinaryExpr(binary) => match binary.op {
+                Operator::And | Operator::Or => {
+                    Self::filter_dictionary_use(binary.left.as_ref(), column_name)
+                        .combine(Self::filter_dictionary_use(
+                            binary.right.as_ref(),
+                            column_name,
+                        ))
+                }
+                Operator::Eq => {
+                    let is_column = |expr: &Expr| matches!(expr, Expr::Column(column) if column.name == column_name);
+                    if (is_column(binary.left.as_ref())
+                        && matches!(binary.right.as_ref(), Expr::Literal(_, _)))
+                        || (is_column(binary.right.as_ref())
+                            && matches!(binary.left.as_ref(), Expr::Literal(_, _)))
+                    {
+                        DictionaryFilterUse::Supported
+                    } else if references_column(expr) {
+                        DictionaryFilterUse::Unsupported
+                    } else {
+                        DictionaryFilterUse::Unreferenced
+                    }
+                }
+                _ if references_column(expr) => DictionaryFilterUse::Unsupported,
+                _ => DictionaryFilterUse::Unreferenced,
+            },
+            Expr::InList(in_list)
+                if !in_list.negated
+                    && !in_list.list.is_empty()
+                    && matches!(in_list.expr.as_ref(), Expr::Column(column) if column.name == column_name)
+                    && in_list
+                        .list
+                        .iter()
+                        .all(|expr| matches!(expr, Expr::Literal(_, _))) =>
+            {
+                DictionaryFilterUse::Supported
+            }
+            _ if references_column(expr) => DictionaryFilterUse::Unsupported,
+            _ => DictionaryFilterUse::Unreferenced,
+        }
+    }
+
+    fn physical_statistics_columns(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+    ) -> Vec<usize> {
+        let options = state.config_options();
+        if !options.execution.collect_statistics
+            || !options.optimizer.enable_dictionary_preservation
+        {
+            return vec![];
+        }
+
+        let file_fields = self.file_schema.fields();
+        let is_utf8_view = |index: &usize| {
+            file_fields
+                .get(*index)
+                .is_some_and(|field| field.data_type() == &DataType::Utf8View)
+        };
+        let mut columns: Vec<_> = match projection {
+            Some(projection) => projection.iter().copied().filter(is_utf8_view).collect(),
+            None => (0..file_fields.len()).filter(is_utf8_view).collect(),
+        };
+        columns.sort_unstable();
+        columns.dedup();
+
+        // Avoid inspecting predicates for scans that cannot use physical
+        // string statistics. This is the common path for numeric projections
+        // and when the optimization is disabled.
+        if columns.is_empty() || filters.is_empty() {
+            return columns;
+        }
+
+        columns.retain(|index| {
+            file_fields.get(*index).is_some_and(|field| {
+                filters.iter().all(|filter| {
+                    Self::filter_dictionary_use(filter, field.name())
+                        != DictionaryFilterUse::Unsupported
+                })
+            })
+        });
+        columns
+    }
+
     fn scan_with_args_boxed<'a>(
         &'a self,
         state: &'a dyn Session,
@@ -671,6 +783,15 @@ impl ListingTable {
             filters.iter().cloned().partition(|filter| {
                 can_be_evaluated_for_partition_pruning(&table_partition_col_names, filter)
             });
+        let physical_statistics_columns = if limit.is_none() {
+            // A data filter can remain transparent to a dictionary grouping
+            // column when it does not reference that column. Equality and
+            // `IN` filters can also benefit when the string is discarded
+            // immediately afterwards.
+            self.physical_statistics_columns(state, projection.as_deref(), &filters)
+        } else {
+            vec![]
+        };
 
         let declared_output_partitioning = self.options.output_partitioning.as_ref();
 
@@ -697,6 +818,7 @@ impl ListingTable {
                 &partition_filters,
                 &filters,
                 statistic_file_limit,
+                &physical_statistics_columns,
             )
             .await?;
 
@@ -950,8 +1072,19 @@ impl ListingTable {
         filters: &'a [Expr],
         limit: Option<usize>,
     ) -> datafusion_common::Result<ListFilesResult> {
-        self.list_files_for_scan_inner(ctx, filters, &[], limit)
-            .await
+        let physical_statistics_columns = if limit.is_none() {
+            self.physical_statistics_columns(ctx, None, filters)
+        } else {
+            vec![]
+        };
+        self.list_files_for_scan_inner(
+            ctx,
+            filters,
+            &[],
+            limit,
+            &physical_statistics_columns,
+        )
+        .await
     }
 
     async fn list_files_for_scan_inner<'a>(
@@ -960,6 +1093,7 @@ impl ListingTable {
         partition_filters: &'a [Expr],
         data_filters: &'a [Expr],
         limit: Option<usize>,
+        physical_statistics_columns: &[usize],
     ) -> datafusion_common::Result<ListFilesResult> {
         // Declared layouts must retain their partition identities, including empty groups.
         if let Some(output_partitioning) = self.options.output_partitioning.as_ref() {
@@ -967,11 +1101,18 @@ impl ListingTable {
                 ctx,
                 output_partitioning,
                 partition_filters,
+                physical_statistics_columns,
             )
             .await
         } else {
-            self.list_files_for_regular_scan(ctx, partition_filters, data_filters, limit)
-                .await
+            self.list_files_for_regular_scan(
+                ctx,
+                partition_filters,
+                data_filters,
+                limit,
+                physical_statistics_columns,
+            )
+            .await
         }
     }
 
@@ -981,6 +1122,7 @@ impl ListingTable {
         store: &'a Arc<dyn ObjectStore>,
         listing_time_filters: &'a [Expr],
         file_limit: Option<usize>,
+        physical_statistics_columns: &[usize],
     ) -> datafusion_common::Result<(FileGroup, bool)> {
         // list files (with partitions)
         let file_list = future::try_join_all(self.table_paths.iter().map(|table_path| {
@@ -1009,15 +1151,29 @@ impl ListingTable {
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
-                let (statistics, ordering) = if ctx.config().collect_statistics() {
-                    self.do_collect_statistics_and_ordering(ctx, store, &part_file)
+                let (statistics, ordering, physical_statistics) =
+                    if ctx.config().collect_statistics() {
+                        self.do_collect_statistics_and_ordering(
+                            ctx,
+                            store,
+                            &part_file,
+                            physical_statistics_columns,
+                        )
                         .await?
-                } else {
-                    (Arc::new(Statistics::new_unknown(&self.file_schema)), None)
-                };
-                Ok(part_file
+                    } else {
+                        (
+                            Arc::new(Statistics::new_unknown(&self.file_schema)),
+                            None,
+                            None,
+                        )
+                    };
+                let mut part_file = part_file
                     .with_statistics(statistics)
-                    .with_ordering(ordering))
+                    .with_ordering(ordering);
+                if let Some(statistics) = physical_statistics {
+                    part_file.extensions.insert_arc(statistics);
+                }
+                Ok(part_file)
             })
             .boxed()
             .buffer_unordered(
@@ -1073,6 +1229,7 @@ impl ListingTable {
         filters: &'a [Expr],
         data_filters: &'a [Expr],
         limit: Option<usize>,
+        physical_statistics_columns: &[usize],
     ) -> datafusion_common::Result<ListFilesResult> {
         let file_group_count = ctx.config().target_partitions();
         if file_group_count == 0 {
@@ -1092,7 +1249,13 @@ impl ListingTable {
             });
         };
         let (file_group, inexact_stats) = self
-            .collect_files_for_scan(ctx, &store, filters, limit)
+            .collect_files_for_scan(
+                ctx,
+                &store,
+                filters,
+                limit,
+                physical_statistics_columns,
+            )
             .await?;
         let pruning_predicate = self.file_statistics_pruning_predicate(ctx, data_filters);
 
@@ -1149,6 +1312,7 @@ impl ListingTable {
         ctx: &'a dyn Session,
         output_partitioning: &LogicalPartitioning,
         filters: &'a [Expr],
+        physical_statistics_columns: &[usize],
     ) -> datafusion_common::Result<ListFilesResult> {
         let Some(file_group_count) = output_partitioning.partition_count() else {
             return datafusion_common::not_impl_err!(
@@ -1171,8 +1335,9 @@ impl ListingTable {
                 partition_split_points: vec![],
             });
         };
-        let (file_group, inexact_stats) =
-            self.collect_files_for_scan(ctx, &store, &[], None).await?;
+        let (file_group, inexact_stats) = self
+            .collect_files_for_scan(ctx, &store, &[], None, physical_statistics_columns)
+            .await?;
         let mut file_groups = file_group.split_files(file_group_count);
         if !file_groups.is_empty() {
             file_groups.resize_with(file_group_count, || FileGroup::new(vec![]));
@@ -1246,48 +1411,107 @@ impl ListingTable {
         ctx: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         part_file: &PartitionedFile,
-    ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
+        physical_statistics_columns: &[usize],
+    ) -> datafusion_common::Result<(
+        Arc<Statistics>,
+        Option<LexOrdering>,
+        Option<Arc<PhysicalFileStatistics>>,
+    )> {
         let path = TableScopedPath {
             table: part_file.table_reference.clone(),
             path: part_file.object_meta.location.clone(),
         };
         let meta = &part_file.object_meta;
-
         // Check cache first. The key stays `{table, path}` for cheap lookups;
         // the cached value carries the schema fingerprint to prevent reusing
         // stats computed under a different file schema.
-        if let Some(cache) = &self.collected_statistics
-            && let Some(cached) = cache.get(&path)
-            && cached.is_valid_for(meta, &self.file_schema_fingerprint)
+        let cached = self
+            .collected_statistics
+            .as_ref()
+            .and_then(|cache| cache.get(&path))
+            .filter(|cached| cached.is_valid_for(meta, &self.file_schema_fingerprint));
+        let physical_coverage_complete = cached.as_ref().is_some_and(|cached| {
+            physical_statistics_columns.iter().all(|column| {
+                cached
+                    .physical_statistics_coverage()
+                    .binary_search(column)
+                    .is_ok()
+            })
+        });
+        if let Some(cached) = &cached
+            && physical_coverage_complete
         {
             // Return cached statistics and ordering
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+            return Ok((
+                Arc::clone(&cached.statistics),
+                cached.ordering.clone(),
+                (!physical_statistics_columns.is_empty())
+                    .then(|| cached.physical_statistics().map(Arc::clone))
+                    .flatten(),
+            ));
         }
 
+        let requested_physical_columns = merge_physical_statistics_columns(
+            physical_statistics_columns,
+            cached
+                .as_ref()
+                .map(|cached| cached.physical_statistics_coverage()),
+        );
+
         // Cache miss or invalid: fetch both statistics and ordering in a single metadata read
-        let file_meta = self
-            .options
-            .format
-            .infer_stats_and_ordering(ctx, store, Arc::clone(&self.file_schema), meta)
-            .await?;
+        let file_meta = if !requested_physical_columns.is_empty() {
+            self.options
+                .format
+                .infer_stats_and_ordering_with_physical_statistics(
+                    ctx,
+                    store,
+                    Arc::clone(&self.file_schema),
+                    meta,
+                    &requested_physical_columns,
+                )
+                .await?
+        } else {
+            self.options
+                .format
+                .infer_stats_and_ordering(ctx, store, Arc::clone(&self.file_schema), meta)
+                .await?
+        };
 
         let statistics = Arc::new(file_meta.statistics);
+        let physical_statistics = file_meta.physical_statistics.map(Arc::new);
 
         // Store in cache
         if let Some(cache) = &self.collected_statistics {
-            cache.put(
-                &path,
-                CachedFileMetadata::new(
-                    meta.clone(),
-                    Arc::clone(&self.file_schema_fingerprint),
-                    Arc::clone(&statistics),
-                    file_meta.ordering.clone(),
-                ),
+            let cached = CachedFileMetadata::new(
+                meta.clone(),
+                Arc::clone(&self.file_schema_fingerprint),
+                Arc::clone(&statistics),
+                file_meta.ordering.clone(),
             );
+            let cached = match &physical_statistics {
+                Some(physical_statistics) => cached
+                    .with_shared_physical_statistics(Arc::clone(physical_statistics)),
+                None => cached,
+            }
+            .with_physical_statistics_coverage(requested_physical_columns);
+            cache.put(&path, cached);
         }
 
-        Ok((statistics, file_meta.ordering))
+        Ok((statistics, file_meta.ordering, physical_statistics))
     }
+}
+
+fn merge_physical_statistics_columns(
+    requested: &[usize],
+    cached: Option<&[usize]>,
+) -> Vec<usize> {
+    let mut columns = requested.to_vec();
+    if let Some(cached) = cached {
+        columns.extend_from_slice(cached);
+    }
+    columns.sort_unstable();
+    columns.dedup();
+    columns
 }
 
 /// Processes a stream of partitioned files and returns a `FileGroup` containing the files.
@@ -1417,6 +1641,51 @@ mod tests {
             .with_schema(schema);
 
         ListingTable::try_new(config).unwrap()
+    }
+
+    #[test]
+    fn physical_statistics_cache_requests_union_of_column_coverage() {
+        assert_eq!(
+            merge_physical_statistics_columns(&[7, 3, 7], Some(&[9, 3, 1])),
+            vec![1, 3, 7, 9]
+        );
+        assert_eq!(merge_physical_statistics_columns(&[7], None), vec![7]);
+    }
+
+    #[test]
+    fn dictionary_filter_support_matches_tpch_candidates() {
+        use datafusion_expr::{col, lit};
+
+        assert_eq!(
+            ListingTable::filter_dictionary_use(
+                &col("p_type").not_like(lit("MEDIUM POLISHED%")),
+                "p_type"
+            ),
+            DictionaryFilterUse::Unsupported
+        );
+
+        let q19_filter = col("l_shipinstruct")
+            .eq(lit("DELIVER IN PERSON"))
+            .and(col("l_shipmode").in_list(vec![lit("AIR"), lit("AIR REG")], false));
+        assert_eq!(
+            ListingTable::filter_dictionary_use(&q19_filter, "l_shipinstruct"),
+            DictionaryFilterUse::Supported
+        );
+        assert_eq!(
+            ListingTable::filter_dictionary_use(&q19_filter, "l_shipmode"),
+            DictionaryFilterUse::Supported
+        );
+        assert_eq!(
+            ListingTable::filter_dictionary_use(&q19_filter, "unused"),
+            DictionaryFilterUse::Unreferenced
+        );
+        assert_eq!(
+            ListingTable::filter_dictionary_use(
+                &col("l_shipmode").in_list(vec![lit("AIR")], true),
+                "l_shipmode"
+            ),
+            DictionaryFilterUse::Unsupported
+        );
     }
 
     /// Helper to create a PhysicalSortExpr

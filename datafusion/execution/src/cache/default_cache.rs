@@ -307,7 +307,10 @@ mod tests {
     use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
     use datafusion_common::instant::Instant;
     use datafusion_common::stats::Precision;
-    use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
+    use datafusion_common::{
+        ColumnStatistics, PhysicalColumnStatistics, PhysicalFileStatistics, ScalarValue,
+        Statistics,
+    };
     use datafusion_expr::ColumnarValue;
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -882,6 +885,92 @@ mod tests {
 
         let entry = entries.get(&path_3).unwrap();
         assert_eq!(entry.value.meta.size, 2048); // Should be updated value
+    }
+
+    #[test]
+    fn test_statistics_cache_shares_physical_statistics_on_get() {
+        let meta = create_test_meta("test", 1024);
+        let cache = DefaultCache::new(DEFAULT_FILE_STATISTICS_MEMORY_LIMIT);
+        let schema =
+            Schema::new(vec![Field::new("test_column", DataType::Utf8View, true)]);
+        let path = TableScopedPath {
+            path: meta.location.clone(),
+            table: None,
+        };
+        let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(&schema));
+        let physical_statistics = Arc::new(PhysicalFileStatistics {
+            num_rows: None,
+            column_statistics: (0..64)
+                .map(|index| (index, PhysicalColumnStatistics::default()))
+                .collect(),
+        });
+        let cached_value = CachedFileMetadata::new(
+            meta,
+            Arc::clone(&schema_fingerprint),
+            Arc::new(Statistics::new_unknown(&schema)),
+            None,
+        );
+        let logical_size = cached_value.size();
+        let empty_coverage = cached_value
+            .clone()
+            .with_physical_statistics_coverage(vec![]);
+        assert!(Arc::ptr_eq(
+            &schema_fingerprint,
+            &empty_coverage.schema_fingerprint
+        ));
+        assert_eq!(empty_coverage.size(), logical_size);
+
+        let cached_value = cached_value
+            .with_shared_physical_statistics(Arc::clone(&physical_statistics));
+
+        assert_ne!(empty_coverage, cached_value);
+        assert!(!Arc::ptr_eq(
+            &schema_fingerprint,
+            &cached_value.schema_fingerprint
+        ));
+        assert_eq!(
+            schema_fingerprint.as_ref(),
+            cached_value.schema_fingerprint.as_ref()
+        );
+        assert!(cached_value.size() > logical_size);
+
+        assert!(Arc::ptr_eq(
+            &physical_statistics,
+            cached_value
+                .physical_statistics()
+                .expect("physical statistics should be present")
+        ));
+        assert_eq!(
+            cached_value.physical_statistics_coverage(),
+            (0..64).collect::<Vec<_>>()
+        );
+
+        let updated = cached_value
+            .clone()
+            .with_physical_statistics_coverage(vec![1, 3]);
+        assert_ne!(cached_value, updated);
+        assert_eq!(updated.physical_statistics_coverage(), &[1, 3]);
+        assert_eq!(
+            cached_value.physical_statistics_coverage(),
+            (0..64).collect::<Vec<_>>()
+        );
+        assert!(Arc::ptr_eq(
+            &physical_statistics,
+            updated
+                .physical_statistics()
+                .expect("physical statistics should remain shared")
+        ));
+
+        cache.put(&path, cached_value);
+        let cached = cache.get(&path).expect("cache entry should be present");
+        let cached_physical_statistics = cached
+            .physical_statistics()
+            .expect("physical statistics should be present");
+
+        assert!(Arc::ptr_eq(
+            &physical_statistics,
+            cached_physical_statistics
+        ));
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
