@@ -1029,6 +1029,25 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         plan: LogicalPlan,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        self.plan_selection_internal(selection, plan, planner_context, false)
+    }
+
+    pub(crate) fn plan_pipe_selection(
+        &self,
+        selection: SQLExpr,
+        plan: LogicalPlan,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        self.plan_selection_internal(Some(selection), plan, planner_context, true)
+    }
+
+    fn plan_selection_internal(
+        &self,
+        selection: Option<SQLExpr>,
+        plan: LogicalPlan,
+        planner_context: &mut PlannerContext,
+        allow_window_functions: bool,
+    ) -> Result<LogicalPlan> {
         match selection {
             Some(predicate_expr) => {
                 let fallback_schemas = plan.fallback_normalize_schemas();
@@ -1047,14 +1066,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         "Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"
                     );
                 }
-                // WHERE is evaluated before window functions are computed, so
-                // they may not appear there either
-                reject_window_functions(
-                    &filter_expr,
-                    "WHERE",
-                    QUALIFY_HELP,
-                    window_span,
-                )?;
+                if !allow_window_functions {
+                    // WHERE is evaluated before window functions are computed, so
+                    // they may not appear there either
+                    reject_window_functions(
+                        &filter_expr,
+                        "WHERE",
+                        QUALIFY_HELP,
+                        window_span,
+                    )?;
+                }
 
                 let mut using_columns = HashSet::new();
                 expr_to_columns(&filter_expr, &mut using_columns)?;
@@ -1073,6 +1094,32 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .as_slice(),
                     &[using_columns],
                 )?;
+
+                if allow_window_functions {
+                    let window_func_exprs =
+                        find_window_exprs(std::slice::from_ref(&filter_expr));
+                    if !window_func_exprs.is_empty() {
+                        let original_columns: Vec<Expr> = plan
+                            .schema()
+                            .columns()
+                            .into_iter()
+                            .map(Expr::Column)
+                            .collect();
+                        let window_plan = LogicalPlanBuilder::window_plan(
+                            plan,
+                            window_func_exprs.clone(),
+                        )?;
+                        let filter_expr_post_window =
+                            rebase_expr(&filter_expr, &window_func_exprs, &window_plan)?;
+                        let builder = LogicalPlanBuilder::from(window_plan)
+                            .filter(filter_expr_post_window)?;
+                        return if original_columns.is_empty() {
+                            builder.build()
+                        } else {
+                            builder.project(original_columns)?.build()
+                        };
+                    }
+                }
 
                 Ok(LogicalPlan::Filter(Filter::try_new(
                     filter_expr,
