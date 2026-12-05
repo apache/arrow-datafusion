@@ -16,7 +16,7 @@
 //!
 //! Struct {
 //!     lengths: Int32 [2, null, 3]
-//!     values:  RunEndEncoded { run_ends: [3], values: Binary ["abcde"] }
+//!     utf8:    RunEndEncoded { run_ends: [3], values: Binary ["abcde"] }
 //! }
 //! ```
 //!
@@ -24,6 +24,12 @@
 //! [`decode`] rebuilds the offsets with a running sum. Files whose first batch
 //! has fewer than [`MIN_LENGTHS_ROWS`](super::MIN_LENGTHS_ROWS) rows keep their
 //! offsets.
+//!
+//! The second field is named `utf8` for a string column and `binary` for a
+//! binary one, and [`encode`] only takes a column of the type the spill
+//! schema declares. A file therefore records which of the two its bytes
+//! are, which lets [`decode`] rebuild strings without checking them for
+//! UTF-8 again.
 
 use std::sync::Arc;
 
@@ -39,7 +45,7 @@ use arrow::datatypes::{
     SchemaRef, Utf8Type,
 };
 use datafusion_common::utils::offset_span;
-use datafusion_common::{Result, internal_datafusion_err, internal_err};
+use datafusion_common::{Result, exec_err, internal_datafusion_err, internal_err};
 
 /// Returns the schema that `schema` is spilled as, or `None` if it has no byte
 /// array columns
@@ -60,34 +66,62 @@ pub(super) fn encode_schema(schema: &Schema) -> Option<SchemaRef> {
         .then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
-/// Encodes the byte array columns of `batch` as [`encode_schema`] returned
-/// `schema`, see the [module docs](self)
+/// Encodes the byte array columns of `batch`, which is spilled with the spill
+/// schema `schema`, as [`encode_schema`] returned `encoded` for it, see the
+/// [module docs](self)
+///
+/// A column that `schema` declares as a byte array must have exactly that
+/// type: [`decode`] trusts the bytes of a string column to be UTF-8.
 ///
 /// The other columns keep the fields of `batch`, which can differ from the
 /// spill schema in nested nullability, see `InProgressSpillFile::append_batch`.
-pub(super) fn encode(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+pub(super) fn encode(
+    batch: &RecordBatch,
+    schema: &Schema,
+    encoded: &SchemaRef,
+) -> Result<RecordBatch> {
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
-    for ((field, spilled), column) in batch
+    for (((field, declared), spilled), column) in batch
         .schema_ref()
         .fields()
         .iter()
         .zip(schema.fields())
+        .zip(encoded.fields())
         .zip(batch.columns())
     {
-        let encoded = match (column.data_type(), spilled.data_type()) {
-            (DataType::Utf8, DataType::Struct(struct_fields)) => {
+        let DataType::Struct(struct_fields) = spilled.data_type() else {
+            fields.push(Arc::clone(field));
+            columns.push(Arc::clone(column));
+            continue;
+        };
+        let encoded = match (declared.data_type(), column.data_type()) {
+            (DataType::Utf8, DataType::Utf8) => {
                 encode_bytes::<_, Int32Type>(struct_fields, column.as_string::<i32>())?
             }
-            (DataType::LargeUtf8, DataType::Struct(struct_fields)) => {
+            (DataType::LargeUtf8, DataType::LargeUtf8) => {
                 encode_bytes::<_, Int64Type>(struct_fields, column.as_string::<i64>())?
             }
-            (DataType::Binary, DataType::Struct(struct_fields)) => {
+            (DataType::Binary, DataType::Binary) => {
                 encode_bytes::<_, Int32Type>(struct_fields, column.as_binary::<i32>())?
             }
-            (DataType::LargeBinary, DataType::Struct(struct_fields)) => {
+            (DataType::LargeBinary, DataType::LargeBinary) => {
                 encode_bytes::<_, Int64Type>(struct_fields, column.as_binary::<i64>())?
             }
+            (
+                DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Binary
+                | DataType::LargeBinary,
+                actual,
+            ) => {
+                return exec_err!(
+                    "Cannot spill a {actual} column as '{}', which the spill schema declares as {}",
+                    declared.name(),
+                    declared.data_type()
+                );
+            }
+            // A struct column of the spill schema itself
             _ => {
                 fields.push(Arc::clone(field));
                 columns.push(Arc::clone(column));
@@ -114,15 +148,19 @@ pub(super) fn decode(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
 
 fn encoded_type(data_type: &DataType) -> Option<DataType> {
     let fields = match data_type {
-        DataType::Utf8 | DataType::Binary => encoded_fields::<Int32Type>(),
-        DataType::LargeUtf8 | DataType::LargeBinary => encoded_fields::<Int64Type>(),
+        DataType::Utf8 => encoded_fields::<Int32Type>("utf8"),
+        DataType::LargeUtf8 => encoded_fields::<Int64Type>("utf8"),
+        DataType::Binary => encoded_fields::<Int32Type>("binary"),
+        DataType::LargeBinary => encoded_fields::<Int64Type>("binary"),
         _ => return None,
     };
     Some(DataType::Struct(fields))
 }
 
-/// The fields of the struct a byte array with `L` offsets is spilled as
-fn encoded_fields<L>() -> Fields
+/// The fields of the struct a byte array with `L` offsets is spilled as. Its
+/// bytes go in a field named `values_name`, which tells string columns from
+/// binary ones.
+fn encoded_fields<L>(values_name: &str) -> Fields
 where
     L: ArrowPrimitiveType,
     L::Native: OffsetSizeTrait,
@@ -132,7 +170,7 @@ where
     let values = DataType::RunEndEncoded(Arc::new(run_ends), Arc::new(bytes));
     Fields::from(vec![
         Field::new("lengths", L::DATA_TYPE, true),
-        Field::new("values", values, false),
+        Field::new(values_name, values, false),
     ])
 }
 
@@ -200,11 +238,21 @@ where
         );
     }
 
-    let array = GenericByteArray::<T>::try_new(
-        offsets,
-        bytes.values().slice_with_length(start, len),
-        lengths.nulls().cloned(),
-    )?;
+    // SAFETY: the offsets are a running sum of the lengths that ends at the
+    // last value byte (checked above), and the nulls are as long as the
+    // lengths. The values are valid for `T` because they come from a valid
+    // array of that type: `encode` only takes a column of the type the spill
+    // schema declares, the struct it writes names strings and binary apart,
+    // and the reader matches the file's schema against its own before
+    // decoding. The file itself is trusted, as the IPC reader trusts it
+    // through `with_skip_validation`.
+    let array = unsafe {
+        GenericByteArray::<T>::new_unchecked(
+            offsets,
+            bytes.values().slice_with_length(start, len),
+            lengths.nulls().cloned(),
+        )
+    };
     Ok(Arc::new(array))
 }
 
@@ -214,10 +262,11 @@ mod tests {
     use crate::common::collect;
     use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
     use crate::spill::spill_manager::SpillManager;
-    use arrow::array::StringArray;
+    use arrow::array::{BinaryArray, StringArray};
     use arrow::compute::cast;
     use arrow_ipc::CompressionType;
     use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+    use datafusion_common::assert_contains;
     use datafusion_common::config::SpillCompression;
     use datafusion_execution::runtime_env::RuntimeEnv;
 
@@ -247,6 +296,73 @@ mod tests {
                 .unwrap();
             let stream = spill_manager.read_spill_as_stream(spill_file, None)?;
             assert_eq!(collect(stream).await?, batches, "{compression}");
+        }
+        Ok(())
+    }
+
+    /// Enough `Binary` values that are not UTF-8 for a compressed spill file
+    /// to store them as lengths
+    fn non_utf8_binary() -> ArrayRef {
+        Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
+            b"\xff".as_slice(),
+            crate::spill::MIN_LENGTHS_ROWS,
+        )))
+    }
+
+    /// A byte array column must have the type the spill schema declares.
+    /// Strings are read back without a UTF-8 check, so valid `Binary` values
+    /// that are not UTF-8 must not be written as a `Utf8` column.
+    #[test]
+    fn test_spill_lengths_rejects_another_byte_array_type() -> Result<()> {
+        let binary = non_utf8_binary();
+        let utf8: ArrayRef = Arc::new(StringArray::from_iter_values(
+            std::iter::repeat_n("x", crate::spill::MIN_LENGTHS_ROWS),
+        ));
+        for (declared, column) in [
+            (DataType::Utf8, Arc::clone(&binary)),
+            (DataType::LargeUtf8, cast(&binary, &DataType::LargeBinary)?),
+            (DataType::Binary, utf8),
+        ] {
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("a", declared.clone(), false)]));
+            let expected = format!(
+                "Cannot spill a {} column as 'a', which the spill schema declares as {declared}",
+                column.data_type()
+            );
+            let batch = RecordBatch::try_from_iter([("a", column)])?;
+            for compression in [SpillCompression::Lz4Frame, SpillCompression::Zstd] {
+                let Err(err) = spill_manager(Arc::clone(&schema), compression)
+                    .spill_record_batch_and_finish(std::slice::from_ref(&batch), "Test")
+                else {
+                    panic!(
+                        "spilled a mismatched column as {declared} with {compression}"
+                    );
+                };
+                assert_contains!(err.to_string(), &expected);
+            }
+        }
+        Ok(())
+    }
+
+    /// A compressed spill file records whether a byte array column held
+    /// strings or binary, so `Binary` values cannot be read back as `Utf8`
+    /// through a `SpillManager` with another schema.
+    #[tokio::test]
+    async fn test_spill_lengths_file_names_its_byte_array_type() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([("a", non_utf8_binary())])?;
+        let utf8_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, false)]));
+        for compression in [SpillCompression::Lz4Frame, SpillCompression::Zstd] {
+            let spill_file = spill_manager(batch.schema(), compression)
+                .spill_record_batch_and_finish(std::slice::from_ref(&batch), "Test")?
+                .unwrap();
+            let stream = spill_manager(Arc::clone(&utf8_schema), compression)
+                .read_spill_as_stream(spill_file, None)?;
+            // Not `unwrap_err`: that would format the batches it got instead.
+            let Err(err) = collect(stream).await else {
+                panic!("read Binary values back as Utf8 with {compression}");
+            };
+            assert_contains!(err.to_string(), "Spill file schema mismatch");
         }
         Ok(())
     }

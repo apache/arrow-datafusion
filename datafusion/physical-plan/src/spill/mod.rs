@@ -676,8 +676,9 @@ const MIN_LENGTHS_ROWS: usize = 128;
 /// Encodes Arrow IPC streams without performing I/O.
 struct IPCStreamEncoder {
     encoder: Option<StreamEncoder>,
-    /// The schema written when byte arrays are spilled as lengths, see [`lengths`]
-    lengths_schema: Option<SchemaRef>,
+    /// When byte arrays are spilled as lengths, the spill schema and the
+    /// schema written for it, see [`lengths`]
+    lengths_schemas: Option<(SchemaRef, SchemaRef)>,
 }
 
 impl IPCStreamEncoder {
@@ -712,23 +713,28 @@ impl IPCStreamEncoder {
         write_options = write_options.try_with_compression(compression_type)?;
 
         // Lengths take as much space as offsets when uncompressed
-        let lengths_schema = compression_type
+        let lengths_schemas = compression_type
             .filter(|_| first_batch_rows >= MIN_LENGTHS_ROWS)
-            .and_then(|_| lengths::encode_schema(schema));
+            .and_then(|_| lengths::encode_schema(schema))
+            .map(|encoded| (Arc::new(schema.clone()), encoded));
         let encoder = StreamEncoder::try_new_with_options(
-            lengths_schema.as_deref().unwrap_or(schema),
+            lengths_schemas
+                .as_ref()
+                .map_or(schema, |(_, encoded)| encoded.as_ref()),
             write_options,
         )?;
         Ok(Self {
             encoder: Some(encoder),
-            lengths_schema,
+            lengths_schemas,
         })
     }
 
     fn encode(&mut self, batch: &RecordBatch) -> Result<(usize, usize, Vec<Buffer>)> {
         let encoder = self.encoder.as_mut().unwrap();
-        let buffers = match &self.lengths_schema {
-            Some(schema) => encoder.encode(&lengths::encode(batch, schema)?)?,
+        let buffers = match &self.lengths_schemas {
+            Some((schema, encoded)) => {
+                encoder.encode(&lengths::encode(batch, schema, encoded)?)?
+            }
             None => encoder.encode(batch)?,
         };
         let bytes = buffers.iter().map(Buffer::len).sum();

@@ -77,41 +77,50 @@ fn bench_spill_io(c: &mut Criterion) {
         Field::new("c2", DataType::Date32, true),
         Field::new("c3", DataType::Decimal128(11, 2), true),
     ]));
-    let spill_manager = SpillManager::new(env, metrics, schema);
-
     let mut group = c.benchmark_group("spill_io");
     let rt = Runtime::new().unwrap();
 
-    group.bench_with_input(
-        BenchmarkId::new("StreamReader/read_100", ""),
-        &spill_manager,
-        |b, spill_manager| {
-            b.iter_batched(
-                // Setup phase: Create fresh state for each benchmark iteration.
-                // - generate an ipc file.
-                // This ensures each iteration starts with clean resources.
-                || {
-                    let batch = create_batch(8192, true);
-                    spill_manager
-                        .spill_record_batch_and_finish(&vec![batch; 100], "Test")
-                        .unwrap()
-                        .unwrap()
-                },
-                // Benchmark phase:
-                // - Execute the read operation via SpillManager
-                // - Wait for the consumer to finish processing
-                |spill_file| {
-                    rt.block_on(async {
-                        let stream = spill_manager
-                            .read_spill_as_stream(spill_file, None)
-                            .unwrap();
-                        let _ = collect(stream).await.unwrap();
-                    })
-                },
-                BatchSize::LargeInput,
-            )
-        },
-    );
+    // Compressed spill files store `Utf8` columns as lengths, which the spill
+    // reader itself turns back into offsets, so they are read back separately.
+    for (parameter, compression) in [
+        ("", SpillCompression::Uncompressed),
+        ("lz4_frame", SpillCompression::Lz4Frame),
+        ("zstd", SpillCompression::Zstd),
+    ] {
+        let spill_manager =
+            SpillManager::new(Arc::clone(&env), metrics.clone(), Arc::clone(&schema))
+                .with_compression_type(compression);
+        group.bench_with_input(
+            BenchmarkId::new("StreamReader/read_100", parameter),
+            &spill_manager,
+            |b, spill_manager| {
+                b.iter_batched(
+                    // Setup phase: Create fresh state for each benchmark iteration.
+                    // - generate an ipc file.
+                    // This ensures each iteration starts with clean resources.
+                    || {
+                        let batch = create_batch(8192, true);
+                        spill_manager
+                            .spill_record_batch_and_finish(&vec![batch; 100], "Test")
+                            .unwrap()
+                            .unwrap()
+                    },
+                    // Benchmark phase:
+                    // - Execute the read operation via SpillManager
+                    // - Wait for the consumer to finish processing
+                    |spill_file| {
+                        rt.block_on(async {
+                            let stream = spill_manager
+                                .read_spill_as_stream(spill_file, None)
+                                .unwrap();
+                            let _ = collect(stream).await.unwrap();
+                        })
+                    },
+                    BatchSize::LargeInput,
+                )
+            },
+        );
+    }
     group.finish();
 }
 
