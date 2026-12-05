@@ -1168,8 +1168,11 @@ impl MetadataLoadedParquetOpen {
         // columns are appended after file columns in the table schema),
         // types are the same, and there are no missing columns. Skip the
         // tree walk entirely in that case.
+        // A custom adapter may rewrite expressions even when the schemas
+        // match, for example to read only the shredded leaves of a Variant.
         let needs_rewrite = prepared.predicate.is_some()
-            || prepared.logical_file_schema != physical_file_schema;
+            || prepared.logical_file_schema != physical_file_schema
+            || !prepared.expr_adapter_factory.is_equivalent_to_default();
         if needs_rewrite {
             // When virtual columns are requested, augment the logical and
             // physical schemas passed to the rewriter/simplifier with those
