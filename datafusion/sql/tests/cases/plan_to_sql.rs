@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, Result, TableReference,
+    Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
     assert_contains,
 };
 use datafusion_expr::expr::{Alias, WindowFunction, WindowFunctionParams};
@@ -596,6 +596,62 @@ fn unparse_preserves_derived_aggregate_output_name() -> Result<()> {
     assert_snapshot!(
         sql,
         @r#"SELECT `sum_40j1_46j1_id_41` FROM (SELECT sum(`j1`.`j1_id`) AS `visible`, sum(`j1`.`j1_id`) AS `sum_40j1_46j1_id_41` FROM `j1`)"#
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_group_by_literal() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id, 5, max(j1_id) from j1 group by 2, 1",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "j1"."j1_id", 5, max("j1"."j1_id") FROM "j1" GROUP BY 2, "j1"."j1_id""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id, 'x' as tag, max(j1_id) from j1 group by 2, 1",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "j1"."j1_id", 'x' AS "tag", max("j1"."j1_id") FROM "j1" GROUP BY 2, "j1"."j1_id""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select max(j1_id) from j1 group by 'x'",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT max("j1"."j1_id") FROM "j1" GROUP BY CAST('x' AS VARCHAR)"#,
+    );
+    Ok(())
+}
+
+#[test]
+fn unparse_aggregate_grouped_by_literal() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("j1_id", DataType::Int32, false)]);
+    let plan = table_scan(Some("j1"), &schema, None)?
+        .aggregate(vec![lit(5), col("j1.j1_id")], vec![sum(col("j1.j1_id"))])?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    assert_snapshot!(sql, @r#"SELECT sum("j1"."j1_id"), 5, "j1"."j1_id" FROM "j1" GROUP BY 2, "j1"."j1_id""#);
+    Ok(())
+}
+
+#[test]
+fn unparse_aggregate_grouped_by_null_or_aliased_literal() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("j1_id", DataType::Int32, false)]);
+    let plan = table_scan(Some("j1"), &schema, None)?
+        .aggregate(
+            vec![lit(ScalarValue::Null), lit(3).alias("three")],
+            vec![sum(col("j1.j1_id"))],
+        )?
+        .project(vec![col("sum(j1.j1_id)")])?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT sum("j1"."j1_id") FROM "j1" GROUP BY NULL, CAST(3 AS INTEGER)"#
     );
     Ok(())
 }
