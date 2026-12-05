@@ -167,42 +167,26 @@ fn has_all_column_refs_inner(
     schema_cols: &HashSet<ColumnReference>,
     check_outer_ref_columns: bool,
 ) -> bool {
-    let mut all_present = true;
-    expr.apply(|e| {
-        match e {
-            Expr::Column(c) => {
-                if !schema_cols
-                    .contains(&ColumnReference::new(c.relation.as_ref(), c.name()))
+    !expr
+        .exists(|e| {
+            Ok(match e {
+                Expr::Column(c) | Expr::OuterReferenceColumn(_, c)
+                    if check_outer_ref_columns || matches!(e, Expr::Column(_)) =>
                 {
-                    all_present = false;
-                    return Ok(TreeNodeRecursion::Stop);
+                    !schema_cols
+                        .contains(&ColumnReference::new(c.relation.as_ref(), c.name()))
                 }
-            }
-            Expr::OuterReferenceColumn(_, c) if check_outer_ref_columns => {
-                if !schema_cols
-                    .contains(&ColumnReference::new(c.relation.as_ref(), c.name()))
-                {
-                    all_present = false;
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-            }
-            Expr::Exists(Exists { subquery, .. })
-            | Expr::InSubquery(InSubquery { subquery, .. })
-            | Expr::SetComparison(SetComparison { subquery, .. })
-            | Expr::ScalarSubquery(subquery) => {
-                for outer in &subquery.outer_ref_columns {
-                    if !has_all_column_refs_inner(outer, schema_cols, true) {
-                        all_present = false;
-                        return Ok(TreeNodeRecursion::Stop);
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })
-    .expect("traversal is infallible");
-    all_present
+                Expr::Exists(Exists { subquery, .. })
+                | Expr::InSubquery(InSubquery { subquery, .. })
+                | Expr::SetComparison(SetComparison { subquery, .. })
+                | Expr::ScalarSubquery(subquery) => subquery
+                    .outer_ref_columns
+                    .iter()
+                    .any(|outer| !has_all_column_refs_inner(outer, schema_cols, true)),
+                _ => false,
+            })
+        })
+        .expect("traversal is infallible")
 }
 
 pub(crate) fn replace_qualified_name(

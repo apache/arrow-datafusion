@@ -1775,6 +1775,7 @@ mod tests {
         ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, TableScan,
         TableSource, TableType, UserDefinedLogicalNodeCore, Volatility,
         WindowFunctionDefinition, col, exists, in_list, in_subquery, lit, out_ref_col,
+        scalar_subquery,
     };
 
     use crate::OptimizerContext;
@@ -5245,12 +5246,7 @@ mod tests {
                 .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t2.a")))?
                 .aggregate(Vec::<Expr>::new(), vec![count(col("t3.a"))])?
                 .build()?;
-        let scalar_outer_refs = scalar_subquery_plan.all_out_ref_exprs();
-        let scalar_sq = Expr::ScalarSubquery(Subquery {
-            subquery: Arc::new(scalar_subquery_plan),
-            outer_ref_columns: scalar_outer_refs,
-            spans: Spans::new(),
-        });
+        let scalar_sq = scalar_subquery(Arc::new(scalar_subquery_plan));
         let plan_scalar = LogicalPlanBuilder::from(t1)
             .join(t2, JoinType::Inner, (vec!["t1.a"], vec!["t2.a"]), None)?
             .filter(scalar_sq.eq(lit(1i64)))?
@@ -5337,12 +5333,7 @@ mod tests {
             .filter(col("t3.b").eq(out_ref_col(DataType::UInt32, "t1.b")))?
             .aggregate(Vec::<Expr>::new(), vec![count(col("t3.a"))])?
             .build()?;
-        let outer_ref_columns = subquery.all_out_ref_exprs();
-        let scalar_sq = Expr::ScalarSubquery(Subquery {
-            subquery: Arc::new(subquery),
-            outer_ref_columns,
-            spans: Spans::new(),
-        });
+        let scalar_sq = scalar_subquery(Arc::new(subquery));
 
         let plan = LogicalPlanBuilder::from(t1)
             .join(t2, JoinType::Inner, (vec!["t1.a"], vec!["t2.a"]), None)?
