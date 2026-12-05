@@ -58,6 +58,12 @@ impl SpillManager {
         self
     }
 
+    /// Returns this manager for batches of `schema` instead.
+    pub(crate) fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.schema = schema;
+        self
+    }
+
     /// Returns the schema for batches managed by this SpillManager
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
