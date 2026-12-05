@@ -1547,9 +1547,9 @@ fn rewrite_projection(
 /// Returns the scan with every accepted predicate recorded, and the positions
 /// of the predicates the source applies exactly. Returns `None` when nothing
 /// changes: the scan has a fetch or a positive skip (both apply after the scan
-/// filters), no candidate is eligible, or no predicate is applied exactly and
-/// the scan already records every accepted predicate. The source is not asked
-/// in the first two cases.
+/// filters), no candidate is eligible, the source accepts no candidate, or no
+/// predicate is applied exactly and the scan already records every accepted
+/// predicate. The source is not asked in the first two cases.
 fn push_down_into_table_scan<'a>(
     scan: &TableScan,
     candidates: impl IntoIterator<Item = (usize, &'a Expr)>,
@@ -1590,6 +1590,10 @@ fn push_down_into_table_scan<'a>(
             TableProviderFilterPushDown::Inexact => accepted.push(predicate),
             TableProviderFilterPushDown::Unsupported => {}
         }
+    }
+
+    if accepted.is_empty() {
+        return Ok(None);
     }
 
     let new_scan_filters: Vec<Expr> = scan
@@ -3701,6 +3705,26 @@ mod tests {
                 .eq(lit(1i64))
                 .and(col("b").eq(lit(2i64)).and(col("a").is_not_null())),
         )?
+        .build()?;
+
+        let rewritten =
+            PushDownFilter::new().rewrite(plan.clone(), &OptimizerContext::new())?;
+        assert!(!rewritten.transformed);
+        assert_eq!(rewritten.data, plan);
+        Ok(())
+    }
+
+    /// A source that accepts no predicate leaves the scan as it is, with the
+    /// filters it already records.
+    #[test]
+    fn direct_scan_without_pushdown_keeps_scan_filters() -> Result<()> {
+        let recorded = col("b").eq(lit(2i64));
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![recorded.clone(), recorded],
+            None,
+        )?
+        .filter(col("a").eq(lit(1i64)))?
         .build()?;
 
         let rewritten =
