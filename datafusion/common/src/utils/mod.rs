@@ -1391,6 +1391,70 @@ pub fn get_available_parallelism() -> usize {
     *PARALLELISM
 }
 
+/// Returns the number of physical CPU cores the process may run on, or
+/// [`get_available_parallelism`] when that cannot be determined.
+///
+/// Physical cores are only counted on Linux, and only when the process is not
+/// limited by a CPU quota, as `available_parallelism` then counts the quota
+/// rather than the CPUs.
+pub(crate) fn get_physical_parallelism() -> usize {
+    static PARALLELISM: LazyLock<usize> = LazyLock::new(|| {
+        let available = get_available_parallelism();
+        physical_cores(available).unwrap_or(available)
+    });
+    *PARALLELISM
+}
+
+/// Returns the number of distinct physical cores in this process's affinity
+/// mask, or `None` if the mask does not hold exactly `available` CPUs.
+#[cfg(target_os = "linux")]
+fn physical_cores(available: usize) -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    let cpus = parse_cpu_list(allowed)?;
+    if cpus.len() != available {
+        return None;
+    }
+    let mut cores = HashSet::new();
+    for cpu in &cpus {
+        let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+        let read = |name: &str| {
+            std::fs::read_to_string(format!("{topology}/{name}"))
+                .ok()
+                .map(|s| s.trim().to_string())
+        };
+        cores.insert((read("physical_package_id")?, read("core_id")?));
+    }
+    Some(cores.len())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn physical_cores(_available: usize) -> Option<usize> {
+    None
+}
+
+/// Parses a Linux CPU list such as `0-3,8,10-11`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
+    let mut cpus = vec![];
+    for part in list.trim().split(',') {
+        match part.split_once('-') {
+            Some((start, end)) => {
+                let start: usize = start.parse().ok()?;
+                let end: usize = end.parse().ok()?;
+                if start > end {
+                    return None;
+                }
+                cpus.extend(start..=end);
+            }
+            None => cpus.push(part.parse().ok()?),
+        }
+    }
+    Some(cpus)
+}
+
 /// Converts a collection of function arguments into a fixed-size array of length N
 /// producing a reasonable error message in case of unexpected number of arguments.
 ///
@@ -2452,5 +2516,23 @@ mod tests {
             &[LONG as i32; 64]
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_cpu_list() {
+        assert_eq!(parse_cpu_list("0"), Some(vec![0]));
+        assert_eq!(parse_cpu_list("0-3\n"), Some(vec![0, 1, 2, 3]));
+        assert_eq!(parse_cpu_list("0,16"), Some(vec![0, 16]));
+        assert_eq!(parse_cpu_list("0-1,8,10-11"), Some(vec![0, 1, 8, 10, 11]));
+        assert_eq!(parse_cpu_list(""), None);
+        assert_eq!(parse_cpu_list("3-1"), None);
+        assert_eq!(parse_cpu_list("a"), None);
+    }
+
+    #[test]
+    fn test_physical_parallelism() {
+        let physical = get_physical_parallelism();
+        assert!(physical >= 1);
+        assert!(physical <= get_available_parallelism());
     }
 }

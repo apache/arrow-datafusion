@@ -15,7 +15,7 @@ use crate::parquet_config::{
     DFTimeUnit, RowGroupRangeAssignment,
 };
 use crate::parsers::{CompressionTypeVariant, CsvQuoteStyle};
-use crate::utils::get_available_parallelism;
+use crate::utils::{get_available_parallelism, get_physical_parallelism};
 use crate::{DataFusionError, Result};
 #[cfg(feature = "parquet_encryption")]
 use hex;
@@ -888,8 +888,17 @@ config_namespace! {
         /// Number of partitions for query execution. Increasing partitions can increase
         /// concurrency.
         ///
-        /// Defaults to the number of CPU cores on the system
-        pub target_partitions: usize, transform = ExecutionOptions::normalized_parallelism, default = get_available_parallelism()
+        /// Defaults to the number of physical CPU cores on Linux and the number of
+        /// available CPUs elsewhere. See `target_partitions_physical_cores`.
+        pub target_partitions: usize, transform = ExecutionOptions::normalized_parallelism, default = get_physical_parallelism()
+
+        /// Whether the default `target_partitions` counts physical CPU cores
+        /// (`true`) or hardware threads (`false`). Only makes a difference on
+        /// Linux with simultaneous multithreading (SMT).
+        ///
+        /// Setting this option changes `target_partitions` only if it still has
+        /// its default value.
+        pub target_partitions_physical_cores: bool, default = true
 
         /// The default time zone
         ///
@@ -2019,6 +2028,35 @@ impl ExecutionOptions {
             value.to_owned()
         }
     }
+
+    fn default_target_partitions(&self) -> usize {
+        if self.target_partitions_physical_cores {
+            get_physical_parallelism()
+        } else {
+            get_available_parallelism()
+        }
+    }
+
+    /// Sets `key`, or resets it when `value` is `None`, keeping
+    /// `target_partitions` in step with `target_partitions_physical_cores`
+    /// while it has its default value. An explicit value equal to the default
+    /// is treated as the default.
+    fn set_or_reset(&mut self, key: &str, value: Option<&str>) -> Result<()> {
+        let was_default = self.target_partitions == self.default_target_partitions();
+        match value {
+            Some(value) => self.set(key, value)?,
+            None => self.reset(key)?,
+        }
+        let to_default = match key {
+            "target_partitions" => value.is_none_or(|v| v.parse::<usize>() == Ok(0)),
+            "target_partitions_physical_cores" => was_default,
+            _ => false,
+        };
+        if to_default {
+            self.target_partitions = self.default_target_partitions();
+        }
+        Ok(())
+    }
 }
 
 /// Format used to display `Duration` values in query output. Mirrors
@@ -2296,7 +2334,7 @@ impl ConfigField for ConfigOptions {
         let (key, rem) = key.split_once('.').unwrap_or((key, ""));
         match key {
             "catalog" => self.catalog.set(rem, value),
-            "execution" => self.execution.set(rem, value),
+            "execution" => self.execution.set_or_reset(rem, Some(value)),
             "optimizer" => self.optimizer.set(rem, value),
             "explain" => self.explain.set(rem, value),
             "sql_parser" => self.sql_parser.set(rem, value),
@@ -2322,7 +2360,7 @@ impl ConfigField for ConfigOptions {
 
         match section {
             "catalog" => self.catalog.reset(rem),
-            "execution" => self.execution.reset(rem),
+            "execution" => self.execution.set_or_reset(rem, None),
             "optimizer" => {
                 if rem == "enable_dynamic_filter_pushdown" {
                     let defaults = OptimizerOptions::default();
@@ -4348,9 +4386,71 @@ mod tests {
     #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
     use crate::config::{
-        ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ExtensionOptions,
-        Extensions, TableOptions,
+        ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ConfigOptions,
+        ExtensionOptions, Extensions, TableOptions,
     };
+    use crate::utils::{get_available_parallelism, get_physical_parallelism};
+
+    #[test]
+    fn target_partitions_physical_cores() {
+        let physical = get_physical_parallelism();
+        let available = get_available_parallelism();
+
+        let mut config = ConfigOptions::new();
+        assert_eq!(config.execution.target_partitions, physical);
+        config
+            .set(
+                "datafusion.execution.target_partitions_physical_cores",
+                "false",
+            )
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, available);
+        config
+            .set(
+                "datafusion.execution.target_partitions_physical_cores",
+                "TRUE",
+            )
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, physical);
+
+        config
+            .set("datafusion.execution.target_partitions", "0")
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, physical);
+
+        // An explicit value that differs from both defaults is kept.
+        let explicit = available + 1;
+        config
+            .set(
+                "datafusion.execution.target_partitions",
+                &explicit.to_string(),
+            )
+            .unwrap();
+        config
+            .set(
+                "datafusion.execution.target_partitions_physical_cores",
+                "false",
+            )
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, explicit);
+        assert!(!config.execution.target_partitions_physical_cores);
+
+        config
+            .reset("datafusion.execution.target_partitions")
+            .unwrap();
+        assert_eq!(config.execution.target_partitions, available);
+        config
+            .reset("datafusion.execution.target_partitions_physical_cores")
+            .unwrap();
+        assert!(config.execution.target_partitions_physical_cores);
+        assert_eq!(config.execution.target_partitions, physical);
+
+        assert!(
+            config
+                .set("datafusion.execution.target_partitions_physical_cores", "x")
+                .is_err()
+        );
+    }
 
     #[test]
     fn invalid_temporal_format_is_rejected_before_rendering() {
