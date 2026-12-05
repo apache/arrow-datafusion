@@ -827,20 +827,32 @@ sql_results_file() {
 }
 
 # Runs a SQL benchmark suite with benchmark_runner in its plain (non-Criterion)
-# mode, which writes dfbench-format JSON that `compare` reads. The arguments
-# are the suite name and its options. This function forwards QUERY,
-# SIMULATE_LATENCY, ITERATIONS, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT, each
-# only when it is set, so the runner defaults apply otherwise.
+# mode, which writes dfbench-format JSON that `compare` reads.
+#
+# Usage: run_benchmark_runner <results name> <suite> [suite options...]
+#
+# The results go to ${RESULTS_DIR}/<results name>.json. Pass suite options as
+# flags, not environment variables, so that they show in the trace and do not
+# leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP,
+# SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
+# ITERATIONS defaults to 5, the count dfbench used, unless MAX_TIME is set.
 run_benchmark_runner() {
-    local args=("$@")
+    local results_file="${RESULTS_DIR}/$1.json"
+    shift
+    local args=("$@" -o "${results_file}")
     if [ -n "${QUERY}" ]; then
         args+=(--query "${QUERY}")
+    fi
+    if [ -n "${BENCH_SUBGROUP}" ]; then
+        args+=(--subgroup "${BENCH_SUBGROUP}")
     fi
     if [ "${SIMULATE_LATENCY}" = "true" ]; then
         args+=(--simulate-latency)
     fi
     if [ -n "${ITERATIONS}" ]; then
         args+=(--iterations "${ITERATIONS}")
+    elif [ -z "${MAX_TIME}" ]; then
+        args+=(--iterations 5)
     fi
     if [ -n "${MAX_TIME}" ]; then
         args+=(--max-time "${MAX_TIME}")
@@ -851,6 +863,7 @@ run_benchmark_runner() {
     if [ -n "${LOCKSTEP_OUT}" ]; then
         args+=(--lockstep-out "${LOCKSTEP_OUT}")
     fi
+    echo "RESULTS_FILE: ${results_file}"
     debug_run $CARGO_COMMAND --bin benchmark_runner -- "${args[@]}"
 }
 
@@ -865,15 +878,13 @@ run_tpch() {
     # The parquet run keeps the dfbench file name so that `compare` matches
     # results from older checkouts.
     if [ "$FORMAT" = "parquet" ]; then
-        RESULTS_FILE="${RESULTS_DIR}/tpch_sf${SCALE_FACTOR}.json"
+        RESULTS_NAME="tpch_sf${SCALE_FACTOR}"
     else
-        RESULTS_FILE="${RESULTS_DIR}/tpch_${FORMAT}_sf${SCALE_FACTOR}.json"
+        RESULTS_NAME="tpch_${FORMAT}_sf${SCALE_FACTOR}"
     fi
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpch benchmark..."
-    # dfbench ran tpch 5 times. Keep that default so the port does not change the measurement.
-    ITERATIONS="${ITERATIONS:-5}" run_benchmark_runner tpch --format "${FORMAT}" --scale-factor "${SCALE_FACTOR}" \
-      --path "${DATA_DIR}" -o "${RESULTS_FILE}"
+    run_benchmark_runner "${RESULTS_NAME}" tpch --format "${FORMAT}" --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Synthesizes two parquet datasets used to measure per-file metadata
@@ -1074,11 +1085,9 @@ run_tpch_mem() {
         echo "Internal error: Scale factor not specified"
         exit 1
     fi
-    RESULTS_FILE="${RESULTS_DIR}/tpch_mem_sf${SCALE_FACTOR}.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpch_mem benchmark..."
-    ITERATIONS="${ITERATIONS:-5}" run_benchmark_runner tpch --format mem --scale-factor "${SCALE_FACTOR}" \
-      --path "${DATA_DIR}" -o "${RESULTS_FILE}"
+    run_benchmark_runner "tpch_mem_sf${SCALE_FACTOR}" tpch --format mem --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Runs the tpcds benchmark

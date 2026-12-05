@@ -133,15 +133,15 @@ To verify that datafusion picked up your configuration, run the benchmarks with 
 
 ### Control iterations and timing
 
-`bench.sh run` runs the `tpch` benchmarks with `benchmark_runner`, which writes results that `bench.sh compare` reads.
-For these benchmarks, `bench.sh` forwards the query argument and the following environment variables to `benchmark_runner`.
+For benchmarks that run with `benchmark_runner`, which writes results that `bench.sh compare` reads, `bench.sh` forwards the query argument and the following environment variables to `benchmark_runner`.
 It passes each option only when its variable is set.
 
 | Variable                       | `benchmark_runner` option         | Meaning                                                                        |
 | ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------ |
 | `[query]` argument of `bench.sh run` | `--query` | Runs one query                                                                 |
+| `BENCH_SUBGROUP`               | `--subgroup`                      | Runs one subgroup of the suite                                                 |
 | `SIMULATE_LATENCY=true`        | `--simulate-latency`              | Serves local files as if they were remote object storage                       |
-| `ITERATIONS`                   | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. tpch defaults to 5 |
+| `ITERATIONS`                   | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
 | `MAX_TIME`                     | `--max-time`                      | Runs each query adaptively for up to this many seconds                         |
 | `LOCKSTEP_IN`, `LOCKSTEP_OUT`  | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or none |
 
