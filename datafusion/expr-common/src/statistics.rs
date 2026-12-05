@@ -1673,6 +1673,7 @@ mod tests {
             BitwiseXor,
             BitwiseShiftRight,
             BitwiseShiftLeft,
+            Overlap,
             StringConcat,
             AtArrow,
             ArrowAt,

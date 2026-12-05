@@ -1121,6 +1121,7 @@ impl Unparser<'_> {
             BinaryOperator::BitwiseXor => Ok(Operator::BitwiseXor),
             BinaryOperator::PGBitwiseShiftRight => Ok(Operator::BitwiseShiftRight),
             BinaryOperator::PGBitwiseShiftLeft => Ok(Operator::BitwiseShiftLeft),
+            BinaryOperator::PGOverlap => Ok(Operator::Overlap),
             BinaryOperator::StringConcat => Ok(Operator::StringConcat),
             BinaryOperator::AtArrow => Ok(Operator::AtArrow),
             BinaryOperator::ArrowAt => Ok(Operator::ArrowAt),
@@ -1171,6 +1172,7 @@ impl Unparser<'_> {
             Operator::BitwiseXor => Ok(BinaryOperator::BitwiseXor),
             Operator::BitwiseShiftRight => Ok(BinaryOperator::PGBitwiseShiftRight),
             Operator::BitwiseShiftLeft => Ok(BinaryOperator::PGBitwiseShiftLeft),
+            Operator::Overlap => Ok(BinaryOperator::PGOverlap),
             Operator::StringConcat => Ok(BinaryOperator::StringConcat),
             Operator::AtArrow => Ok(BinaryOperator::AtArrow),
             Operator::ArrowAt => Ok(BinaryOperator::ArrowAt),
@@ -2579,6 +2581,14 @@ mod tests {
                     right: Box::new(col("b")),
                 }),
                 "(a @> b)",
+            ),
+            (
+                Expr::BinaryExpr(BinaryExpr {
+                    left: Box::new(col("a")),
+                    op: Operator::Overlap,
+                    right: Box::new(col("b")),
+                }),
+                "(a && b)",
             ),
         ];
 

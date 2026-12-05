@@ -1384,3 +1384,49 @@ fn test_integer_wide_scale_decimal_comparison_coercion() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_overlap_coercion() -> Result<()> {
+    let int32_field = Arc::new(Field::new_list_field(DataType::Int32, true));
+    let int64_field = Arc::new(Field::new_list_field(DataType::Int64, true));
+    test_coercion_binary_rule!(
+        DataType::List(Arc::clone(&int64_field)),
+        DataType::List(Arc::clone(&int64_field)),
+        Operator::Overlap,
+        DataType::List(Arc::clone(&int64_field))
+    );
+    test_coercion_binary_rule!(
+        DataType::List(Arc::clone(&int32_field)),
+        DataType::LargeList(Arc::clone(&int64_field)),
+        Operator::Overlap,
+        DataType::LargeList(Arc::clone(&int64_field))
+    );
+    test_coercion_binary_rule!(
+        DataType::FixedSizeList(Arc::clone(&int64_field), 2),
+        DataType::List(Arc::clone(&int64_field)),
+        Operator::Overlap,
+        DataType::List(Arc::clone(&int64_field))
+    );
+    assert_eq!(
+        BinaryTypeCoercer::new(
+            &DataType::List(Arc::clone(&int64_field)),
+            &Operator::Overlap,
+            &DataType::List(Arc::clone(&int64_field))
+        )
+        .get_result_type()?,
+        DataType::Boolean
+    );
+
+    for (lhs, rhs) in [
+        (DataType::Int64, DataType::Int64),
+        (DataType::Utf8, DataType::Utf8),
+        (DataType::List(Arc::clone(&int64_field)), DataType::Int64),
+    ] {
+        assert!(
+            BinaryTypeCoercer::new(&lhs, &Operator::Overlap, &rhs)
+                .get_input_types()
+                .is_err()
+        );
+    }
+    Ok(())
+}
