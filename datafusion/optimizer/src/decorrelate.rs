@@ -21,7 +21,7 @@ use datafusion_common::{
     plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
-use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::expr_rewriter::{strip_outer_reference, unnormalize_col};
 use datafusion_expr::logical_plan::builder::unique_field_aliases;
 use datafusion_expr::logical_plan::{Join, JoinType};
 use datafusion_expr::simplify::SimplifyContext;
@@ -67,7 +67,8 @@ pub struct PullUpCorrelatedExpr {
     pub need_handle_count_bug: bool,
     /// mapping from the plan to its expressions' evaluation result on empty batch
     pub collected_count_expr_map: HashMap<LogicalPlan, ExprResultMap>,
-    /// pull up having expr, which must be evaluated after the Join
+    /// Pulled-up HAVING expression, evaluated after the join. Column references
+    /// are unqualified so they survive changes to subquery aliases.
     pub pull_up_having_expr: Option<Expr>,
     /// Outer-reference conditions from a `Filter` that sits directly above a
     /// count-bug `Aggregate`: a `HAVING` clause (or an outer-only filter)
@@ -572,7 +573,7 @@ impl PullUpCorrelatedExpr {
                         plan_err!("Unsupported Subquery plan")
                     }
                     (Some(_), None) => {
-                        self.pull_up_having_expr = pull_up_expr_opt;
+                        self.pull_up_having_expr = pull_up_expr_opt.map(unnormalize_col);
                         let new_plan =
                             LogicalPlanBuilder::from((*plan_filter.input).clone())
                                 .build()?;
