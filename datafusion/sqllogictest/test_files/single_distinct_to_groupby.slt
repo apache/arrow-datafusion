@@ -10,29 +10,29 @@
 #
 # A non-distinct `count` may only join the distinct aggregate when that
 # aggregate reports that it has no specialized `GroupsAccumulator` for its
-# argument types. `x` is the `VARCHAR` that qualifies, `xi` the `INT` that does
+# argument types. `x` is the `DOUBLE` that qualifies, `xi` the `INT` that does
 # not; both hold the same values so the two sides can be compared directly.
 # An aggregate that reports nothing, which is every aggregate but `count`, also
 # does not qualify.
 
 statement ok
-CREATE TABLE t(g INT, x VARCHAR, xi INT, v INT);
+CREATE TABLE t(g INT, x DOUBLE, xi INT, v INT);
 
 # g = 1: four rows, two distinct x, one NULL x, one NULL v
 # g = 2: two rows, x is NULL throughout
 # g = 3: a single row
 statement ok
 INSERT INTO t VALUES
-  (1, '10', 10, 100),
-  (1, '10', 10, NULL),
+  (1, 10, 10, 100),
+  (1, 10, 10, NULL),
   (1, NULL, NULL, 5),
-  (1, '20', 20, 7),
+  (1, 20, 20, 7),
   (2, NULL, NULL, NULL),
   (2, NULL, NULL, 3),
-  (3, '30', 30, 1);
+  (3, 30, 30, 1);
 
 statement ok
-CREATE TABLE empty_t(g INT, x VARCHAR, xi INT, v INT);
+CREATE TABLE empty_t(g INT, x DOUBLE, xi INT, v INT);
 
 statement ok
 set datafusion.explain.logical_plan_only = true;
@@ -311,10 +311,10 @@ ORDER BY count(*) DESC, g;
 ########
 
 statement ok
-CREATE TABLE join_t(x VARCHAR);
+CREATE TABLE join_t(x DOUBLE);
 
 statement ok
-INSERT INTO join_t VALUES ('10'), ('30');
+INSERT INTO join_t VALUES (10), (30);
 
 statement ok
 set datafusion.optimizer.max_passes = 0;
@@ -356,7 +356,7 @@ FROM t GROUP BY g ORDER BY g;
 2 2 0 3 3
 3 1 1 1 1
 
-# rewritten: the same shape over the VARCHAR distinct
+# rewritten: the same shape over the DOUBLE distinct
 query IIIII
 SELECT g, count(*) AS records, count(DISTINCT x) AS distinct_x, sum(v) AS sum_v, max(v) AS max_v
 FROM t GROUP BY g ORDER BY g;
@@ -400,7 +400,7 @@ FROM t GROUP BY g ORDER BY g;
 2 2 0 3 3
 3 1 1 1 1
 
-# rewritten: the same shape over the VARCHAR distinct
+# rewritten: the same shape over the DOUBLE distinct
 query IIIII
 SELECT g, count(*) AS records, count(DISTINCT x) AS distinct_x, sum(v) AS sum_v, max(v) AS max_v
 FROM t GROUP BY g ORDER BY g;

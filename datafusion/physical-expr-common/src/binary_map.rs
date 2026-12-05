@@ -374,9 +374,12 @@ where
         MP: FnMut(Option<&[u8]>) -> V,
         OP: FnMut(V),
     {
-        self.probe::<true, _, _>(values, make_payload_fn, |payload| {
-            observe_payload_fn(payload.expect("insert stores every value"))
-        })
+        self.probe::<true, _, _>(
+            values,
+            make_payload_fn,
+            #[inline(always)]
+            |payload| observe_payload_fn(payload.expect("insert stores every value")),
+        )
     }
 
     /// Looks up each value from `values` without modifying the map.
@@ -404,31 +407,36 @@ where
         MP: FnMut(Option<&[u8]>) -> V,
         OP: FnMut(Option<V>),
     {
-        // Sanity array type
-        match self.output_type {
-            OutputType::Binary => {
-                assert!(matches!(
-                    values.data_type(),
-                    DataType::Binary | DataType::LargeBinary
-                ));
-                self.insert_if_new_inner::<INSERT, MP, OP, GenericBinaryType<O>>(
+        // A wide map accepts narrow input without widening the input offsets.
+        // Keep the existing restriction on large input to narrow maps.
+        match (self.output_type, values.data_type()) {
+            (OutputType::Binary, DataType::Binary) => self
+                .insert_if_new_inner::<INSERT, MP, OP, GenericBinaryType<i32>>(
+                    values,
+                    make_payload_fn,
+                    observe_payload_fn,
+                ),
+            (OutputType::Utf8, DataType::Utf8) => self
+                .insert_if_new_inner::<INSERT, MP, OP, GenericStringType<i32>>(
+                    values,
+                    make_payload_fn,
+                    observe_payload_fn,
+                ),
+            (OutputType::Binary, DataType::LargeBinary) if O::IS_LARGE => {
+                self.insert_if_new_inner::<INSERT, MP, OP, GenericBinaryType<i64>>(
                     values,
                     make_payload_fn,
                     observe_payload_fn,
                 )
             }
-            OutputType::Utf8 => {
-                assert!(matches!(
-                    values.data_type(),
-                    DataType::Utf8 | DataType::LargeUtf8
-                ));
-                self.insert_if_new_inner::<INSERT, MP, OP, GenericStringType<O>>(
+            (OutputType::Utf8, DataType::LargeUtf8) if O::IS_LARGE => {
+                self.insert_if_new_inner::<INSERT, MP, OP, GenericStringType<i64>>(
                     values,
                     make_payload_fn,
                     observe_payload_fn,
                 )
             }
-            _ => unreachable!("View types should use `ArrowBytesViewMap`"),
+            _ => unreachable!("incompatible byte array type {}", values.data_type()),
         }
     }
 
@@ -634,6 +642,18 @@ where
             }
             _ => unreachable!("View types should use `ArrowBytesViewMap`"),
         }
+    }
+
+    /// Returns the byte length of the key at this insertion index.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn key_len(&self, index: usize) -> usize {
+        self.offsets[index + 1].as_usize() - self.offsets[index].as_usize()
     }
 
     /// Copies keys at `indices` into an array without changing this map.
@@ -1240,9 +1260,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8)"
-    )]
+    #[should_panic(expected = "incompatible byte array type LargeBinary")]
     fn test_mismatched_types() {
         // inserting binary into a set that expects strings should panic
         let values: ArrayRef = Arc::new(LargeBinaryArray::from_opt_vec(vec![Some(b"a")]));
@@ -1325,6 +1343,33 @@ mod tests {
         let size_after_values2 = set.size();
         assert!(size_after_values2 > size_after_values1);
         assert!(size_after_values2 > total_strings1_len + total_strings2_len);
+    }
+
+    #[test]
+    fn wide_map_probes_both_input_offset_widths() -> Result<()> {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(""),
+            None,
+            Some("long string value"),
+        ]));
+        for (output, narrow, wide) in [
+            (OutputType::Utf8, DataType::Utf8, DataType::LargeUtf8),
+            (OutputType::Binary, DataType::Binary, DataType::LargeBinary),
+        ] {
+            let mut map = ArrowBytesMap::<i64, usize>::new(output);
+            let narrow = arrow::compute::cast(&input, &narrow)?;
+            let wide = arrow::compute::cast(&input, &wide)?;
+            let mut next = 0..;
+            map.insert_if_new(&narrow, |_| next.next().unwrap(), |_| {});
+            map.insert_if_new(&wide, |_| panic!("duplicate"), |_| {});
+            let mut found = Vec::new();
+            for array in [narrow, Arc::clone(&wide)] {
+                map.find(&array, |id| found.push(id));
+            }
+            assert_eq!(found, [Some(0), Some(1), Some(2)].repeat(2));
+            assert_eq!(map.into_state().as_ref(), wide.as_ref());
+        }
+        Ok(())
     }
 
     #[test]

@@ -585,15 +585,15 @@ mod tests {
         ))
     }
 
-    /// `test` with a `Utf8` `b`, the column the distinct aggregate reads.
+    /// `test` with a `Float64` `b`, the column the distinct aggregate reads.
     ///
-    /// `count(DISTINCT b)` over a string has no specialized
+    /// `count(DISTINCT b)` over a float has no specialized
     /// `GroupsAccumulator`, so it is the case a non-distinct `count` may join.
     /// The `UInt32` `b` of [`test_table_scan`] is the case it may not.
-    fn test_table_scan_utf8_b() -> Result<LogicalPlan> {
+    fn test_table_scan_f64_b() -> Result<LogicalPlan> {
         let schema = Schema::new(vec![
             Field::new("a", DataType::UInt32, false),
-            Field::new("b", DataType::Utf8, false),
+            Field::new("b", DataType::Float64, false),
             Field::new("c", DataType::UInt32, false),
         ]);
         table_scan(Some("test"), &schema, None)?.build()
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn distinct_and_common() -> Result<()> {
-        let table_scan = test_table_scan_utf8_b()?;
+        let table_scan = test_table_scan_f64_b()?;
 
         let plan = LogicalPlanBuilder::from(table_scan)
             .aggregate(
@@ -904,8 +904,8 @@ mod tests {
             @r"
         Projection: test.a, count(alias1) AS count(DISTINCT test.b), CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(test.c) [a:UInt32, count(DISTINCT test.b):Int64, count(test.c):Int64]
           Aggregate: groupBy=[[test.a]], aggr=[[count(alias1), sum(alias2)]] [a:UInt32, count(alias1):Int64, sum(alias2):Int64;N]
-            Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[count(test.c) AS alias2]] [a:UInt32, alias1:Utf8, alias2:Int64]
-              TableScan: test [a:UInt32, b:Utf8, c:UInt32]
+            Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[count(test.c) AS alias2]] [a:UInt32, alias1:Float64, alias2:Int64]
+              TableScan: test [a:UInt32, b:Float64, c:UInt32]
         "
         )
     }
@@ -1227,7 +1227,7 @@ mod tests {
 
     #[test]
     fn count_star_and_distinct_without_groupby() -> Result<()> {
-        let table_scan = test_table_scan_utf8_b()?;
+        let table_scan = test_table_scan_f64_b()?;
 
         let plan = LogicalPlanBuilder::from(table_scan)
             .aggregate(
@@ -1244,15 +1244,15 @@ mod tests {
             @r"
         Projection: CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(Int64(1)), count(alias1) AS count(DISTINCT test.b) [count(Int64(1)):Int64, count(DISTINCT test.b):Int64]
           Aggregate: groupBy=[[]], aggr=[[sum(alias2), count(alias1)]] [sum(alias2):Int64;N, count(alias1):Int64]
-            Aggregate: groupBy=[[test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2]] [alias1:Utf8, alias2:Int64]
-              TableScan: test [a:UInt32, b:Utf8, c:UInt32]
+            Aggregate: groupBy=[[test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2]] [alias1:Float64, alias2:Int64]
+              TableScan: test [a:UInt32, b:Float64, c:UInt32]
         "
         )
     }
 
     #[test]
     fn count_star_min_max_sum_and_distinct_with_groupby() -> Result<()> {
-        let table_scan = test_table_scan_utf8_b()?;
+        let table_scan = test_table_scan_f64_b()?;
 
         let plan = LogicalPlanBuilder::from(table_scan)
             .aggregate(
@@ -1274,8 +1274,8 @@ mod tests {
             @r"
         Projection: test.a, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(Int64(1)), count(alias1) AS count(DISTINCT test.b), min(alias3) AS min(test.c), max(alias4) AS max(test.c), sum(alias5) AS sum(test.c) [a:UInt32, count(Int64(1)):Int64, count(DISTINCT test.b):Int64, min(test.c):UInt32;N, max(test.c):UInt32;N, sum(test.c):UInt64;N]
           Aggregate: groupBy=[[test.a]], aggr=[[sum(alias2), count(alias1), min(alias3), max(alias4), sum(alias5)]] [a:UInt32, sum(alias2):Int64;N, count(alias1):Int64, min(alias3):UInt32;N, max(alias4):UInt32;N, sum(alias5):UInt64;N]
-            Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2, min(test.c) AS alias3, max(test.c) AS alias4, sum(test.c) AS alias5]] [a:UInt32, alias1:Utf8, alias2:Int64, alias3:UInt32;N, alias4:UInt32;N, alias5:UInt64;N]
-              TableScan: test [a:UInt32, b:Utf8, c:UInt32]
+            Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2, min(test.c) AS alias3, max(test.c) AS alias4, sum(test.c) AS alias5]] [a:UInt32, alias1:Float64, alias2:Int64, alias3:UInt32;N, alias4:UInt32;N, alias5:UInt64;N]
+              TableScan: test [a:UInt32, b:Float64, c:UInt32]
         "
         )
     }

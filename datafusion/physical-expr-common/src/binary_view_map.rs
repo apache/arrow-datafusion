@@ -243,9 +243,12 @@ where
         MP: FnMut(Option<&[u8]>) -> V,
         OP: FnMut(V),
     {
-        self.probe::<true, _, _>(values, make_payload_fn, |payload| {
-            observe_payload_fn(payload.expect("insert stores every value"))
-        })
+        self.probe::<true, _, _>(
+            values,
+            make_payload_fn,
+            #[inline(always)]
+            |payload| observe_payload_fn(payload.expect("insert stores every value")),
+        )
     }
 
     /// Looks up each value from `values` without modifying the map.

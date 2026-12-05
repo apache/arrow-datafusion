@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-# With the opt-in enabled and one target partition, grouped integer DISTINCT
+# With the opt-in enabled and one target partition, grouped integer and string DISTINCT
 # counts keep their specialized accumulator. Multiple target partitions retain
 # distributed deduplication.
-# String and floating-point DISTINCT arguments still use the two-phase rewrite.
+# Floating-point DISTINCT arguments still use the two-phase rewrite.
 
 statement ok
 SET datafusion.execution.target_partitions = 1;
@@ -42,6 +42,15 @@ SELECT g, count(DISTINCT x) FROM numeric_counts GROUP BY g;
 2 0
 3 1
 
+# A plain count alongside the specialized string count keeps the native plan by default.
+query TT
+EXPLAIN SELECT g, count(*), count(DISTINCT s) FROM numeric_counts GROUP BY g;
+----
+logical_plan
+01)Projection: numeric_counts.g, count(Int64(1)) AS count(*), count(DISTINCT numeric_counts.s)
+02)--Aggregate: groupBy=[[numeric_counts.g]], aggr=[[count(Int64(1)), count(DISTINCT numeric_counts.s)]]
+03)----TableScan: numeric_counts projection=[g, s]
+
 statement ok
 SET datafusion.optimizer.single_distinct_prefer_native = true;
 
@@ -56,10 +65,8 @@ query TT
 EXPLAIN SELECT g, count(DISTINCT s) FROM numeric_counts GROUP BY g;
 ----
 logical_plan
-01)Projection: numeric_counts.g, count(alias1) AS count(DISTINCT numeric_counts.s)
-02)--Aggregate: groupBy=[[numeric_counts.g]], aggr=[[count(alias1)]]
-03)----Aggregate: groupBy=[[numeric_counts.g, numeric_counts.s AS alias1]], aggr=[[]]
-04)------TableScan: numeric_counts projection=[g, s]
+01)Aggregate: groupBy=[[numeric_counts.g]], aggr=[[count(DISTINCT numeric_counts.s)]]
+02)--TableScan: numeric_counts projection=[g, s]
 
 query TT
 EXPLAIN SELECT g, count(DISTINCT f) FROM numeric_counts GROUP BY g;
