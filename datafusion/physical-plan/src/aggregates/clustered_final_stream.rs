@@ -22,8 +22,8 @@ use super::spill::AggregateSpill;
 use super::{AggregateExec, incoming_state_batch_reservation_bytes};
 use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
-use crate::metrics::{BaselineMetrics, SpillMetrics};
-use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
+use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
+use crate::stream::RecordBatchStreamAdapter;
 
 /// Final aggregate stream for [`GroupClusteringMode::Partial`] and
 /// [`GroupClusteringMode::Full`].
@@ -272,7 +272,6 @@ impl ClusteredFinalAggregateStream {
             stage,
         } = self;
         let schema = Arc::clone(&context.schema);
-        let metrics = context.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
             let mut stage = Some(stage);
             while let Some(current_stage) = stage {
@@ -286,8 +285,12 @@ impl ClusteredFinalAggregateStream {
                             .await?
                     }
                     ExecutionStage::MergingSpills(mut stream) => {
+                        // Replayed batches own their buffers, so each one is
+                        // recorded as it is emitted.
                         while let Some(batch) = stream.next().await.transpose()? {
-                            emitter.emit(batch).await;
+                            emitter
+                                .emit(batch.record_output(&context.baseline_metrics))
+                                .await;
                         }
                         None
                     }
@@ -295,8 +298,7 @@ impl ClusteredFinalAggregateStream {
             }
             Ok(())
         });
-        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, metrics, None))
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
 
@@ -446,6 +448,9 @@ impl Outputting {
         let Self { mut batch, resume } = self;
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
         let mut timer = elapsed_compute.timer();
+        // The slices below share this batch's buffers: record rows and bytes
+        // once here, and count each emitted slice in `output_batches`.
+        context.baseline_metrics.record_output_bytes(&batch);
         let (table_memory, next_stage) = match resume {
             Some(aggregating) => (
                 aggregating.reservation_size(),
@@ -460,6 +465,7 @@ impl Outputting {
                 // If we cannot hold the batch while slicing, hand it off whole.
                 reservation.try_resize(table_memory)?;
                 timer.done();
+                context.baseline_metrics.output_batches().add(1);
                 emitter.emit(batch).await;
                 return Ok(next_stage);
             }
@@ -471,6 +477,7 @@ impl Outputting {
             batch =
                 batch.slice(context.batch_size, batch.num_rows() - context.batch_size);
             timer.done();
+            context.baseline_metrics.output_batches().add(1);
             emitter.emit(output).await;
             timer = elapsed_compute.timer();
         }
@@ -478,6 +485,7 @@ impl Outputting {
         // The final slice transfers ownership of the buffers to the consumer.
         reservation.try_shrink(batch_memory)?;
         timer.done();
+        context.baseline_metrics.output_batches().add(1);
         emitter.emit(batch).await;
         Ok(next_stage)
     }

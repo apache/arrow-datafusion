@@ -424,6 +424,10 @@ impl PartialHashAggregateStream {
     ) -> Result<()> {
         let remaining_groups_memory = remaining_groups.get_array_memory_size();
 
+        // The slices below share this batch's buffers: record rows and bytes
+        // once here, and count each emitted slice in `output_batches`.
+        self.baseline_metrics.record_output_bytes(&remaining_groups);
+
         match self
             .reservation
             .try_resize(hash_table_mem_size + remaining_groups_memory)
@@ -432,9 +436,8 @@ impl PartialHashAggregateStream {
             Err(DataFusionError::ResourcesExhausted(_)) => {
                 self.reservation.try_resize(hash_table_mem_size)?;
                 self.reduction_factor.add_part(remaining_groups.num_rows());
-                emitter
-                    .emit(remaining_groups.record_output(&self.baseline_metrics))
-                    .await;
+                self.baseline_metrics.output_batches().add(1);
+                emitter.emit(remaining_groups).await;
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -447,16 +450,14 @@ impl PartialHashAggregateStream {
                 remaining_groups.num_rows() - self.batch_size,
             );
             self.reduction_factor.add_part(output.num_rows());
-            emitter
-                .emit(output.record_output(&self.baseline_metrics))
-                .await;
+            self.baseline_metrics.output_batches().add(1);
+            emitter.emit(output).await;
         }
 
         self.reduction_factor.add_part(remaining_groups.num_rows());
         self.reservation.try_shrink(remaining_groups_memory)?;
-        emitter
-            .emit(remaining_groups.record_output(&self.baseline_metrics))
-            .await;
+        self.baseline_metrics.output_batches().add(1);
+        emitter.emit(remaining_groups).await;
         Ok(())
     }
 
@@ -472,7 +473,10 @@ impl PartialHashAggregateStream {
         let mut timer = elapsed_compute.timer();
 
         loop {
-            let Some(batch) = hash_table.next_output_batch()? else {
+            // The table records output metrics itself: rows and bytes once
+            // per materialization, batch count once per slice.
+            let Some(batch) = hash_table.next_output_batch(&self.baseline_metrics)?
+            else {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
@@ -489,9 +493,7 @@ impl PartialHashAggregateStream {
             self.reduction_factor.add_part(batch.num_rows());
 
             timer.done();
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            emitter.emit(batch).await;
             timer = elapsed_compute.timer();
         }
     }
@@ -834,7 +836,10 @@ impl FinalHashAggregateStream {
         hash_table.start_output()?;
 
         loop {
-            let Some(batch) = hash_table.next_output_batch()? else {
+            // The table records output metrics itself: rows and bytes once
+            // per materialization, batch count once per slice.
+            let Some(batch) = hash_table.next_output_batch(&self.baseline_metrics)?
+            else {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
@@ -853,8 +858,11 @@ impl FinalHashAggregateStream {
                     let spill_context = spill_context.ok_or_else(|| e.context(
                         "Final hash aggregate cannot spill its output because temporary files are not enabled in the DiskManager",
                     ))?;
-                    let remaining =
-                        std::iter::from_fn(|| hash_table.next_output_batch().transpose());
+                    let remaining = std::iter::from_fn(|| {
+                        hash_table
+                            .next_output_batch(&self.baseline_metrics)
+                            .transpose()
+                    });
                     let mut output = spill_context.spill_output(
                         Arc::clone(&self.schema),
                         std::iter::once(Ok(batch)).chain(remaining),
@@ -863,10 +871,10 @@ impl FinalHashAggregateStream {
                     self.reservation.try_resize(0)?;
                     timer.done();
 
+                    // The spilled batches were already recorded as output
+                    // when the table materialized them.
                     while let Some(batch) = output.next().await.transpose()? {
-                        emitter
-                            .emit(batch.record_output(&self.baseline_metrics))
-                            .await;
+                        emitter.emit(batch).await;
                     }
                     return Ok(());
                 }
@@ -874,9 +882,7 @@ impl FinalHashAggregateStream {
             }
 
             timer.done();
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            emitter.emit(batch).await;
             timer = elapsed_compute.timer();
         }
     }

@@ -24,8 +24,8 @@ use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
-use crate::metrics::{BaselineMetrics, SpillMetrics};
-use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
+use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
+use crate::stream::RecordBatchStreamAdapter;
 
 /// Hash aggregation can run the full logical aggregation in one operator. This
 /// stream implements the single stage for grouped hash aggregation.
@@ -267,7 +267,6 @@ impl SingleHashAggregateStream {
             stage,
         } = self;
         let schema = Arc::clone(&context.schema);
-        let metrics = context.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
             let mut stage = Some(stage);
             while let Some(current_stage) = stage {
@@ -281,8 +280,12 @@ impl SingleHashAggregateStream {
                             .await?
                     }
                     ExecutionStage::MergingSpills(mut stream) => {
+                        // Replayed batches own their buffers, so each one is
+                        // recorded as it is emitted.
                         while let Some(batch) = stream.next().await.transpose()? {
-                            emitter.emit(batch).await;
+                            emitter
+                                .emit(batch.record_output(&context.baseline_metrics))
+                                .await;
                         }
                         None
                     }
@@ -290,8 +293,7 @@ impl SingleHashAggregateStream {
             }
             Ok(())
         });
-        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, metrics, None))
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
 
@@ -389,7 +391,7 @@ impl Aggregating {
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
             reservation.try_resize(0)?;
-            // The outer ObservedStream counts output; replay only shares compute time.
+            // The replay stage records the output; replay only shares compute time.
             let stream = spill_context.into_replay_stream(
                 &context.baseline_metrics.intermediate(),
                 metrics,
@@ -421,7 +423,8 @@ impl Outputting {
 
         loop {
             let timer = elapsed_compute.timer();
-            let Some(batch) = hash_table.next_output_batch()? else {
+            let Some(batch) = hash_table.next_output_batch(&context.baseline_metrics)?
+            else {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
