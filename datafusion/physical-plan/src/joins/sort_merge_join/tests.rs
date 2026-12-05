@@ -8716,6 +8716,10 @@ async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
 
 /// Errors from coalescing filtered join output must be returned to the query
 /// instead of panicking the execution stream.
+/// Each right input batch contributes 100 distinct labels after filtering. At
+/// a batch size of 200, those 100-row staged outputs are not passed through,
+/// so two are coalesced into 200 dictionary values, beyond the 128 non-negative
+/// indices available from an Int8 dictionary key.
 #[tokio::test]
 async fn filtered_join_returns_output_coalescer_error() -> Result<()> {
     use arrow::datatypes::Int8Type;
@@ -8766,34 +8770,21 @@ async fn filtered_join_returns_output_coalescer_error() -> Result<()> {
         right_batch(100, "b")?,
         right_batch(200, "c")?,
     ];
-    let left_exec =
-        TestMemoryExec::try_new_exec(&[vec![left]], Arc::clone(&left_schema), None)?;
-    let right_exec =
-        TestMemoryExec::try_new_exec(&[right], Arc::clone(&right_schema), None)?;
-    let on: JoinOn = vec![(
+    let left_exec = build_table_from_batches(vec![left]);
+    let right_exec = build_table_from_batches(right);
+    let on = vec![(
         Arc::new(Column::new_with_schema("lk", &left_schema)?) as _,
         Arc::new(Column::new_with_schema("rk", &right_schema)?) as _,
     )];
-    let filter = JoinFilter::new(
+    let filter = early_filter(
         Arc::new(BinaryExpr::new(
             Arc::new(Column::new("lx", 0)),
             Operator::LtEq,
             Arc::new(Column::new("rx", 1)),
         )),
-        vec![
-            ColumnIndex {
-                index: 1,
-                side: JoinSide::Left,
-            },
-            ColumnIndex {
-                index: 1,
-                side: JoinSide::Right,
-            },
-        ],
-        Arc::new(Schema::new(vec![
-            Field::new("lx", DataType::Int32, false),
-            Field::new("rx", DataType::Int32, false),
-        ])),
+        &["lx", "rx"],
+        &left_schema,
+        &right_schema,
     );
     let join = SortMergeJoinExec::try_new(
         left_exec,

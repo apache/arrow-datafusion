@@ -1167,14 +1167,9 @@ impl MaterializingSortMergeJoinStream {
             .debug_assert_metadata_aligned();
 
         if self.deferred_filtering {
-            // Filtered joins must concat and filter ALL remaining data at
-            // once. The result is staged in `output` rather than emitted
-            // directly: `output` may still hold rows from earlier flushes,
-            // and those precede these on the streamed side.
-            if !self.joined_record_batches.joined_batches.is_empty() {
-                let record_batch = self.filter_joined_batch()?;
-                self.output.push_batch(record_batch)?;
-            }
+            // Keep the final deferred-filter flush on the same staging path as
+            // earlier flushes so all filtered output uses one coalescer push site.
+            self.stage_filtered_output()?;
         } else if !self.joined_record_batches.joined_batches.is_empty() {
             // For non-filtered joins, finish buffered data first, then emit
             // every completed batch.
