@@ -116,7 +116,8 @@ mod file_scan_config_serde {
         ProjectionExpr as FileProjectionExpr, ProjectionExprs as FileProjectionExprs,
     };
     use datafusion_physical_expr::{
-        LexOrdering, Partitioning, PhysicalSortExpr, RangePartitioning, SplitPoint,
+        GroupedPartitioning, LexOrdering, Partitioning, PhysicalSortExpr,
+        RangePartitioning, SplitPoint,
     };
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use object_store::ObjectStore;
@@ -358,6 +359,17 @@ mod file_scan_config_serde {
     #[test]
     fn new_file_scan_config_serde_roundtrips_all_partitioning_variants() -> Result<()> {
         let serde = FileScanSerdeHarness::new();
+        let grouped = Partitioning::Grouped(GroupedPartitioning::try_new(
+            vec![
+                Arc::new(Column::new("value", 0)),
+                Arc::new(Column::new("label", 1)),
+            ],
+            "test:bucket:v1".into(),
+            vec![vec![1], vec![0]],
+        )?);
+        let grouped_scan = test_config_with_projection(Some(grouped.clone()), None);
+        let decoded = serde.decode(&serde.encode(&grouped_scan)?)?;
+        assert_eq!(decoded.output_partitioning, Some(grouped));
 
         for config in [
             test_config(None),

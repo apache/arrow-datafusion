@@ -77,6 +77,10 @@ impl From<&Partitioning> for FFI_Partitioning {
                     partition_count: range.partition_count(),
                 })
             }
+            // The FFI ABI cannot represent source groups.
+            Partitioning::Grouped(grouped) => {
+                Self::UnknownPartitioning(grouped.partition_count())
+            }
             Partitioning::UnknownPartitioning(size) => Self::UnknownPartitioning(*size),
         }
     }

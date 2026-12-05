@@ -1901,7 +1901,12 @@ pub fn ensure_distribution_with_stats(
                             partitioning_satisfied,
                             child_partitions,
                             target_partitions,
-                        );
+                        )
+                        && (!partitioning_satisfied
+                            || !matches!(
+                                child.plan.output_partitioning(),
+                                Partitioning::Grouped(_)
+                            ));
 
                     // See https://github.com/apache/datafusion/issues/18341#issuecomment-3503238325 for background
                     // Enforce unmet requirements, or increase parallelism when beneficial.
@@ -1957,7 +1962,14 @@ pub fn ensure_distribution_with_stats(
                     }
                 }
                 Distribution::UnspecifiedDistribution => {
-                    if policy.add_roundrobin {
+                    // Keep source groups reusable by downstream joins at the cost
+                    // of optional round-robin parallelism for this operator.
+                    if policy.add_roundrobin
+                        && !matches!(
+                            child.plan.output_partitioning(),
+                            Partitioning::Grouped(_)
+                        )
+                    {
                         // Add round-robin repartitioning on top of the operator
                         // to increase parallelism.
                         child = add_roundrobin_on_top(child, target_partitions)?;

@@ -2534,6 +2534,122 @@ async fn range_singleton_scaling_preserves_aggregate_groups() -> Result<()> {
 }
 
 #[tokio::test]
+async fn grouped_file_scan_hash_join_aligns_inputs() -> Result<()> {
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_physical_expr::GroupedPartitioning;
+    use datafusion_physical_plan::collect_partitioned;
+    use std::fs::File;
+
+    let dir = tempfile::tempdir()?;
+    let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+    let key = col("key", &schema)?;
+    let batch = |keys: Vec<i64>| {
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(keys))])
+    };
+    let write_groups = |prefix: &str, partitions: Vec<Vec<RecordBatch>>| {
+        partitions
+            .into_iter()
+            .enumerate()
+            .map(|(i, batches)| {
+                let path = dir.path().join(format!("{prefix}-{i}.parquet"));
+                let mut writer = ArrowWriter::try_new(
+                    File::create(&path)?,
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                for batch in &batches {
+                    writer.write(batch)?;
+                }
+                writer.close()?;
+                Ok(FileGroup::new(vec![PartitionedFile::from_path(
+                    path.to_str().unwrap().to_owned(),
+                )?]))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let files = write_groups(
+        "modulo",
+        vec![
+            vec![batch((0..16).step_by(2).collect())?],
+            vec![batch((1..16).step_by(2).collect())?],
+        ],
+    )?;
+    let scan = |files, partitioning| {
+        DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(files)
+            .with_output_partitioning(partitioning)
+            .build(),
+        ) as Arc<dyn ExecutionPlan>
+    };
+    let grouped = |ids: [u8; 2]| {
+        GroupedPartitioning::try_new(
+            vec![Arc::clone(&key)],
+            "test:int64:modulo:2".into(),
+            ids.into_iter().map(|id| vec![id]).collect(),
+        )
+        .map(Partitioning::Grouped)
+    };
+    let native = Partitioning::Hash(vec![Arc::clone(&key)], 2);
+    let ctx = SessionContext::new();
+    // Materialize the native layout using the same router a hash exchange uses.
+    let native_files = write_groups(
+        "native",
+        collect_partitioned(
+            Arc::new(RepartitionExec::try_new(
+                scan(files.clone(), None),
+                native.clone(),
+            )?),
+            ctx.task_ctx(),
+        )
+        .await?,
+    )?;
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 8;
+    let join_on = vec![(Arc::clone(&key), Arc::clone(&key))];
+    let optimize = |left, right| {
+        let join = hash_join_exec(left, right, &join_on, &JoinType::Inner);
+        EnsureRequirements::new().optimize(join, &config)
+    };
+    let baseline = optimize(scan(files.clone(), None), scan(files.clone(), None))?;
+    let baseline = collect(baseline, ctx.task_ctx()).await?;
+    assert_eq!(
+        baseline.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        16
+    );
+    let expected = batches_to_sort_string(&baseline);
+
+    let reordered = files.iter().rev().cloned().collect();
+    for (name, right, expected_shuffle) in [
+        (
+            "matching",
+            scan(files.clone(), Some(grouped([0, 1])?)),
+            false,
+        ),
+        ("reordered", scan(reordered, Some(grouped([1, 0])?)), true),
+        ("native hash", scan(native_files, Some(native)), true),
+    ] {
+        let plan = optimize(scan(files.clone(), Some(grouped([0, 1])?)), right)?;
+        assert_eq!(
+            plan.exists(|node| Ok(node.is::<RepartitionExec>()))?,
+            expected_shuffle,
+            "{name}: {}",
+            displayable(plan.as_ref()).indent(false)
+        );
+        assert_eq!(
+            batches_to_sort_string(&collect(plan, ctx.task_ctx()).await?),
+            expected,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn range_hash_join_scaling_preserves_rows() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
     let batch = |values: Vec<Option<i64>>| {
