@@ -2042,7 +2042,14 @@ impl ExecutionPlanEncode for ConverterPlanEncoder<'_> {
     }
 
     fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>> {
-        Ok(to_proto::encode_window_udf(udwf, self.codec)?.0)
+        match to_proto::encode_window_udf(udwf, self.codec)? {
+            (_, Some(type_name)) => not_impl_err!(
+                "Window function '{}' (type '{type_name}') encodes its own state, \
+                 which this plan node cannot carry. Use `encode_udwf_definition`",
+                udwf.name()
+            ),
+            (buf, None) => Ok(buf),
+        }
     }
 }
 
@@ -2140,6 +2147,23 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
                 .task_ctx()
                 .udwf(name)
                 .or_else(|_| self.ctx.codec().try_decode_udwf(name, &[])),
+        }
+    }
+
+    fn decode_udwf_definition(
+        &self,
+        name: &str,
+        payload: Option<&[u8]>,
+        type_name: Option<&str>,
+    ) -> Result<Arc<WindowUDF>> {
+        match type_name {
+            Some(type_name) => from_proto::decode_self_encoded_udwf(
+                self.ctx.task_ctx(),
+                name,
+                type_name,
+                payload.unwrap_or_default(),
+            ),
+            None => self.decode_udwf(name, payload),
         }
     }
 }

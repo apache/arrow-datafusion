@@ -43,6 +43,7 @@ mod tpch;
 mod udaf_registry;
 mod udf_registry;
 mod udfs;
+mod udwf_registry;
 mod windows;
 
 /// Perform a serde roundtrip and assert that the string representation of the before and after plans
