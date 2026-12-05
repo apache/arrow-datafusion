@@ -6,13 +6,16 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array,
+    Int16Array, Int32Array, Int64Array, ListArray, StringViewArray, UInt8Array,
+    UInt16Array, UInt32Array,
 };
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use datafusion_expr::function::AccumulatorArgs;
-use datafusion_expr::{Accumulator, AggregateUDFImpl, EmitTo};
+use datafusion_expr::{Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator};
 use datafusion_functions_aggregate::count::Count;
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::expressions::col;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -504,9 +507,72 @@ fn count_distinct_groups_benchmark(c: &mut Criterion) {
     }
 }
 
+fn count_distinct_string_merge(c: &mut Criterion) {
+    const VALUES: usize = 1 << 20;
+    let child: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+        (0..VALUES).map(|i| i.to_string()),
+    ));
+    let (_, args) = prepare_args(DataType::Utf8View);
+    let new_accumulator = || -> Box<dyn GroupsAccumulator> {
+        let count = Count::new();
+        if count.groups_accumulator_supported(args.clone()) {
+            count.create_groups_accumulator(args.clone()).unwrap()
+        } else {
+            let args = args.clone();
+            Box::new(GroupsAccumulatorAdapter::new(move || {
+                count.accumulator(args.clone())
+            }))
+        }
+    };
+
+    for (shape, width) in [("singleton_lists", 1), ("one_large_list", VALUES)] {
+        let rows = VALUES / width;
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8View, true)),
+            OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(width, rows)),
+            Arc::clone(&child),
+            None,
+        );
+        let batches: Vec<ArrayRef> = (0..rows)
+            .step_by(BATCH_SIZE)
+            .map(|start| Arc::new(lists.slice(start, BATCH_SIZE.min(rows - start))) as _)
+            .collect();
+        let groups = vec![0; BATCH_SIZE.min(rows)];
+        let merge = |acc: &mut dyn GroupsAccumulator| {
+            for batch in &batches {
+                acc.merge_batch(std::slice::from_ref(batch), &groups[..batch.len()], 1)
+                    .unwrap();
+            }
+        };
+        let mut check = new_accumulator();
+        merge(check.as_mut());
+        let result = check.evaluate(EmitTo::All).unwrap();
+        assert_eq!(
+            result
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            VALUES as i64
+        );
+
+        c.bench_function(
+            &format!("count_distinct_groups/merge_utf8view/{shape}"),
+            |b| {
+                b.iter_batched_ref(
+                    new_accumulator,
+                    |acc| merge(acc.as_mut()),
+                    BatchSize::PerIteration,
+                );
+            },
+        );
+    }
+}
+
 criterion_group!(
     benches,
     count_distinct_benchmark,
-    count_distinct_groups_benchmark
+    count_distinct_groups_benchmark,
+    count_distinct_string_merge
 );
 criterion_main!(benches);

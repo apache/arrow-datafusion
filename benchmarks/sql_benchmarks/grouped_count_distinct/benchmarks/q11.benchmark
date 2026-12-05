@@ -1,0 +1,23 @@
+name Q11
+group grouped_count_distinct
+
+load sql_benchmarks/grouped_count_distinct/init/load_bytes.sql
+
+assert I
+WITH counts AS (
+  SELECT g, count(DISTINCT shared_x) FILTER (WHERE copy_id IN (0, 2)) AS actual,
+         count(*) FILTER (WHERE copy_id = 0) AS expected
+  FROM grouped_distinct GROUP BY g
+)
+SELECT NOT EXISTS (SELECT 1 FROM counts WHERE actual <> expected);
+----
+true
+
+expect_plan count(DISTINCT
+
+run
+-- Each selected 128-byte value is shared across up to 65,536 groups.
+SELECT g, count(DISTINCT shared_x) FILTER (WHERE copy_id IN (0, 2))
+FROM grouped_distinct GROUP BY g;
+
+cleanup sql_benchmarks/grouped_count_distinct/init/cleanup.sql

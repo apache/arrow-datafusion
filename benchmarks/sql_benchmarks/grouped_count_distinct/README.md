@@ -25,6 +25,21 @@ rows it has one million groups, each with four copies of the same value. Each
 native input row probes both the group table and the per-group distinct set;
 the rewrite's outer aggregate only sees the deduplicated pairs.
 
-Every query checks its result against an explicit distinct-pairs-then-count
-query before timing. Keep the memory pool and limit the same on both sides.
+Q11 and Q12 count filtered, 128-byte Utf8View values. Both have 65,536 groups
+and one million distinct (group, selected value) pairs at four million input
+rows. Q11 shares 16 selected values across the groups. In Q12 each selected
+value belongs to one group. The filter keeps these queries on the grouped
+accumulator path with either optimizer setting. Each benchmark checks the
+count against the number of first copies per group.
+
+For real-data comparisons use `clickbench_extended --query 2` (four distinct
+columns) and `--query 14` (a distinct count beside a row count).
+
+To isolate final-state merging, run
+`cargo bench -p datafusion-functions-aggregate --bench count_distinct -- merge_utf8view`.
+It merges the same 1,048,576 distinct values into one group from either one
+large list or batches of singleton lists.
+
+Q01-Q10 check results against an explicit distinct-pairs-then-count query
+before timing. Keep the memory pool and limit the same on both sides.
 The combined correctness query needs more memory than the measured aggregate.
