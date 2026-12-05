@@ -909,8 +909,12 @@ fn build_join(
     let keys_are_bare = count_bug_compensation.is_none()
         || subquery_operands_are_bare_columns(&pull_up.join_filters, &subquery_cols);
     // Fall back to the uncompensated rewrite whenever compensation can't safely apply, so a HAVING never gets silently dropped.
+    let unnest_multiplies_with_filter = pull_up.unnest_may_multiply_rows
+        && (pull_up.pull_up_having_expr.is_some()
+            || !pull_up.having_like_join_filters.is_empty());
     let compensable = pull_up.can_pull_up
         && !reads_agg_output
+        && !unnest_multiplies_with_filter
         && keys_are_bare
         && (count_bug_compensation.is_some() || pull_up.pull_up_having_expr.is_none());
     if exists_sub_query && !compensable {
@@ -930,7 +934,7 @@ fn build_join(
             _ => false,
         };
         let count_bug_is_harmless = match rewrite(true) {
-            Ok((plan, pull_up)) => pull_up
+            Ok((plan, pull_up)) if pull_up.can_pull_up => pull_up
                 .collected_count_expr_map
                 .get(&plan)
                 .filter(|m| !m.is_empty())
@@ -938,12 +942,15 @@ fn build_join(
                     null_reads_as_false
                         && empty_input_values
                             .get(subquery.schema().field(0).name())
-                            .is_some_and(|value| {
+                            .is_some_and(|mut value| {
+                                while let Expr::Alias(alias) = value {
+                                    value = &alias.expr;
+                                }
                                 matches!(value, Expr::Literal(v, _) if v.is_null())
                             })
                 }),
-            // Count-bug handling errors on some shapes it cannot compensate.
-            Err(_) => false,
+            // Count-bug handling errors or cannot pull up on some shapes.
+            Ok(_) | Err(_) => false,
         };
         if !count_bug_is_harmless {
             return Ok(None);
@@ -971,6 +978,7 @@ fn build_join(
             alias,
             &expr_map,
             pull_up.pull_up_having_expr,
+            pull_up.unnest_may_multiply_rows,
         )
         .map(|plan| {
             Some(BuiltJoin {
@@ -1289,6 +1297,7 @@ fn build_join(
 
 /// Builds the join for a correlated `EXISTS` subquery whose groupless
 /// aggregate requires count-bug compensation.
+#[expect(clippy::too_many_arguments)]
 fn build_join_with_count_bug(
     left: &LogicalPlan,
     sub_query_alias: LogicalPlan,
@@ -1297,7 +1306,43 @@ fn build_join_with_count_bug(
     alias: &str,
     expr_map: &crate::decorrelate::ExprResultMap,
     pull_up_having_expr: Option<Expr>,
+    unnest_may_multiply_rows: bool,
 ) -> Result<LogicalPlan> {
+    let left_projection: Vec<Expr> = left
+        .schema()
+        .columns()
+        .into_iter()
+        .map(Expr::from)
+        .collect();
+
+    // When `Unnest` may emit multiple rows per matched group and there is no
+    // HAVING or outer filter above the aggregate, every outer row is guaranteed
+    // to produce at least one row. Skip the LEFT JOIN so matched outer rows are
+    // not duplicated.
+    if unnest_may_multiply_rows && pull_up_having_expr.is_none() {
+        let new_plan = match join_type {
+            JoinType::LeftMark | JoinType::RightMark => {
+                let mut proj_exprs = left_projection;
+                proj_exprs.push(lit(true).alias_qualified(Some(alias), "mark"));
+                LogicalPlanBuilder::from(left.clone())
+                    .project(proj_exprs)?
+                    .build()?
+            }
+            JoinType::LeftAnti => LogicalPlanBuilder::from(left.clone())
+                .filter(lit(false))?
+                .project(left_projection)?
+                .build()?,
+            JoinType::LeftSemi => LogicalPlanBuilder::from(left.clone())
+                .filter(lit(true))?
+                .project(left_projection)?
+                .build()?,
+            _ => {
+                return internal_err!("unsupported join type {join_type:?}");
+            }
+        };
+        return Ok(new_plan);
+    }
+
     let pull_up_having_expr = pull_up_having_expr
         .map(|f| {
             f.transform_up(|e| match e {
@@ -1314,13 +1359,6 @@ fn build_join_with_count_bug(
     let joined = LogicalPlanBuilder::from(left.clone())
         .join_on(sub_query_alias, JoinType::Left, join_filter_opt)?
         .build()?;
-
-    let left_projection: Vec<Expr> = left
-        .schema()
-        .columns()
-        .into_iter()
-        .map(Expr::from)
-        .collect();
 
     let mut expr_rewrite = TypeCoercionRewriter::new(joined.schema());
 

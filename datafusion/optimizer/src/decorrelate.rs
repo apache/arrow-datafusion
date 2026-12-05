@@ -11,6 +11,8 @@ use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
 
+use arrow::array::Array;
+use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
@@ -23,7 +25,7 @@ use datafusion_common::{
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
 use datafusion_expr::logical_plan::builder::unique_field_aliases;
-use datafusion_expr::logical_plan::{Join, JoinType};
+use datafusion_expr::logical_plan::{Join, JoinType, Unnest};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
 use datafusion_expr::{
@@ -87,6 +89,10 @@ pub struct PullUpCorrelatedExpr {
     /// aggregate that had none. Unlike [`Self::pulled_up_scalar_agg`], an
     /// uncorrelated aggregate visited after a correlated filter leaves it unset.
     regrouped_scalar_agg: bool,
+    /// Whether an `Unnest` above a regrouped scalar aggregate may emit more
+    /// than one row per input group, which would duplicate outer rows in a
+    /// `LEFT JOIN` used for count-bug compensation.
+    pub(crate) unnest_may_multiply_rows: bool,
     /// Every correlated conjunct that a `Filter` of the subquery applies,
     /// before `remove_duplicated_filter` drops the ones that the `IN`
     /// predicate already covers. The outer references are kept, so that a
@@ -155,6 +161,7 @@ impl PullUpCorrelatedExpr {
             having_like_join_filters: Vec::new(),
             pulled_up_scalar_agg: false,
             regrouped_scalar_agg: false,
+            unnest_may_multiply_rows: false,
             correlated_filters: Vec::new(),
             column_refs_above: Vec::new(),
             depends_only_on_input_having_rows_above: Vec::new(),
@@ -837,7 +844,7 @@ impl PullUpCorrelatedExpr {
             }
             // `f_down` checked that the pulled up filters do not read an
             // unnested column.
-            LogicalPlan::Unnest(_) => self.pass_through_pulled_up_cols(plan),
+            LogicalPlan::Unnest(_) => self.pull_up_unnest(plan),
             LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
                 // A regrouped aggregate below gives no row for an outer row
                 // without a match, where the aggregate gave one. `IN` and the
@@ -880,6 +887,61 @@ impl PullUpCorrelatedExpr {
             self.can_pull_up = false;
         }
         Ok(Transformed::yes(plan.recompute_schema()?))
+    }
+
+    fn pull_up_unnest(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        if !self.regrouped_scalar_agg {
+            return self.pass_through_pulled_up_cols(plan);
+        }
+        if !self.need_handle_count_bug {
+            // `EXISTS` retries without count-bug handling when compensation
+            // fails; do not let that retry drop unmatched outer rows. `IN`
+            // runs a second pass with count-bug handling on to validate.
+            if self.exists_sub_query {
+                self.can_pull_up = false;
+            }
+            return self.pass_through_pulled_up_cols(plan);
+        }
+        let LogicalPlan::Unnest(unnest) = &plan else {
+            return self.pass_through_pulled_up_cols(plan);
+        };
+        let Some(input_map) = self.collected_count_expr_map.get(&*unnest.input).cloned()
+        else {
+            return self.pass_through_pulled_up_cols(plan);
+        };
+        // Scalar subqueries and LATERAL joins depend on exact row multiplicity,
+        // so only predicate subqueries propagate uniform unnest outputs.
+        if !self.exists_sub_query && self.in_predicate_opt.is_none() {
+            return self.pass_through_pulled_up_cols(plan);
+        }
+
+        let outcome = evaluate_unnest_on_empty_batch(unnest, &input_map)?;
+        let new_plan = plan.recompute_schema()?;
+        match outcome {
+            UnnestEmptyBatchResult::Empty => Ok(Transformed::yes(new_plan)),
+            UnnestEmptyBatchResult::UniformRows {
+                expr_map,
+                never_drops_matched_rows,
+                single_row_per_input,
+            } => {
+                // `build_join_with_count_bug` uses `UN_MATCHED_ROW_INDICATOR IS NULL`
+                // on a `LEFT JOIN`, which cannot distinguish an unmatched outer row
+                // from a matched group that `Unnest` turned into 0 rows.
+                if self.exists_sub_query && !never_drops_matched_rows {
+                    self.can_pull_up = false;
+                }
+                if !single_row_per_input {
+                    self.unnest_may_multiply_rows = true;
+                }
+                self.collected_count_expr_map
+                    .insert(new_plan.clone(), expr_map);
+                Ok(Transformed::yes(new_plan))
+            }
+            UnnestEmptyBatchResult::Unknown => {
+                self.can_pull_up = false;
+                Ok(Transformed::yes(new_plan))
+            }
+        }
     }
 
     /// Whether the pull up can add its columns to a grouping set `Aggregate`,
@@ -1519,6 +1581,177 @@ fn filter_exprs_evaluation_result_on_empty_batch(
         None
     };
     Ok(pull_up_expr)
+}
+
+enum UnnestEmptyBatchResult {
+    /// On empty input to the aggregate, `Unnest` produces 0 rows.
+    Empty,
+    /// On empty input to the aggregate, `Unnest` produces one or more identical
+    /// rows whose output column values are stored in `expr_map`.
+    UniformRows {
+        expr_map: ExprResultMap,
+        never_drops_matched_rows: bool,
+        single_row_per_input: bool,
+    },
+    /// Cannot statically determine uniform empty-input output.
+    Unknown,
+}
+
+fn strip_aliases(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
+fn evaluate_unnest_on_empty_batch(
+    unnest: &Unnest,
+    input_map: &ExprResultMap,
+) -> Result<UnnestEmptyBatchResult> {
+    if !unnest.struct_type_columns.is_empty() || unnest.list_type_columns.len() != 1 {
+        return Ok(UnnestEmptyBatchResult::Unknown);
+    }
+    let (input_idx, col_unnest) = &unnest.list_type_columns[0];
+    if col_unnest.depth != 1 {
+        return Ok(UnnestEmptyBatchResult::Unknown);
+    }
+
+    let input_col_name = unnest.input.schema().field(*input_idx).name();
+    let Some(Expr::Literal(scalar, _)) = input_map.get(input_col_name).map(strip_aliases)
+    else {
+        return Ok(UnnestEmptyBatchResult::Unknown);
+    };
+
+    let output_field = unnest
+        .schema
+        .field_with_unqualified_name(&col_unnest.output_column.name)?;
+    let typed_null =
+        || ScalarValue::try_from(output_field.data_type()).unwrap_or(ScalarValue::Null);
+
+    let outcome = match scalar {
+        ScalarValue::Null => {
+            if unnest.options.preserve_nulls() {
+                ListElementOutcome::Uniform(typed_null())
+            } else {
+                ListElementOutcome::Empty
+            }
+        }
+        ScalarValue::List(arr) => {
+            list_element_outcome(arr.is_null(0), || arr.value(0), unnest, &typed_null)?
+        }
+        ScalarValue::LargeList(arr) => {
+            list_element_outcome(arr.is_null(0), || arr.value(0), unnest, &typed_null)?
+        }
+        ScalarValue::FixedSizeList(arr) => {
+            list_element_outcome(arr.is_null(0), || arr.value(0), unnest, &typed_null)?
+        }
+        _ => return Ok(UnnestEmptyBatchResult::Unknown),
+    };
+
+    let elem = match outcome {
+        ListElementOutcome::Empty => return Ok(UnnestEmptyBatchResult::Empty),
+        ListElementOutcome::Uniform(elem) => elem,
+        ListElementOutcome::Mixed => return Ok(UnnestEmptyBatchResult::Unknown),
+    };
+
+    let mut expr_map = HashMap::new();
+    for field in unnest.schema.fields() {
+        let name = field.name();
+        if name == &col_unnest.output_column.name {
+            expr_map.insert(name.clone(), Expr::Literal(elem.clone(), None));
+        } else if let Some(val) = input_map.get(name) {
+            expr_map.insert(name.clone(), val.clone());
+        }
+    }
+
+    let (never_drops_matched_rows, single_row_per_input) =
+        unnest_row_cardinality_bounds(unnest, *input_idx);
+
+    Ok(UnnestEmptyBatchResult::UniformRows {
+        expr_map,
+        never_drops_matched_rows,
+        single_row_per_input,
+    })
+}
+
+enum ListElementOutcome {
+    Empty,
+    Uniform(ScalarValue),
+    Mixed,
+}
+
+fn list_element_outcome(
+    is_null: bool,
+    values: impl FnOnce() -> arrow::array::ArrayRef,
+    unnest: &Unnest,
+    typed_null: &impl Fn() -> ScalarValue,
+) -> Result<ListElementOutcome> {
+    if is_null {
+        return Ok(if unnest.options.preserve_nulls() {
+            ListElementOutcome::Uniform(typed_null())
+        } else {
+            ListElementOutcome::Empty
+        });
+    }
+    let values = values();
+    if values.is_empty() {
+        return Ok(if unnest.options.expand_empty_as_null() {
+            ListElementOutcome::Uniform(typed_null())
+        } else {
+            ListElementOutcome::Empty
+        });
+    }
+    let first = ScalarValue::try_from_array(&values, 0)?;
+    for i in 1..values.len() {
+        if ScalarValue::try_from_array(&values, i)? != first {
+            return Ok(ListElementOutcome::Mixed);
+        }
+    }
+    Ok(ListElementOutcome::Uniform(first))
+}
+
+/// Returns `(never_drops_matched_rows, single_row_per_input)` for a single
+/// depth-1 list column unnest.
+fn unnest_row_cardinality_bounds(unnest: &Unnest, input_idx: usize) -> (bool, bool) {
+    let options_never_drop =
+        unnest.options.preserve_nulls() && unnest.options.expand_empty_as_null();
+    let input_field = unnest.input.schema().field(input_idx);
+    if let DataType::FixedSizeList(_, size) = input_field.data_type() {
+        let never_drops = options_never_drop
+            || (*size > 0
+                && (!input_field.is_nullable() || unnest.options.preserve_nulls()));
+        let single_row = *size <= 1;
+        return (never_drops, single_row);
+    }
+
+    if let LogicalPlan::Projection(proj) = unnest.input.as_ref()
+        && let Some(expr) = proj.expr.get(input_idx)
+    {
+        match strip_aliases(expr) {
+            Expr::ScalarFunction(func) if func.func.name() == "make_array" => {
+                let len = func.args.len();
+                return (options_never_drop || len >= 1, len <= 1);
+            }
+            Expr::Literal(scalar, _) => {
+                let len = match scalar {
+                    ScalarValue::List(arr) if !arr.is_null(0) => Some(arr.value(0).len()),
+                    ScalarValue::LargeList(arr) if !arr.is_null(0) => {
+                        Some(arr.value(0).len())
+                    }
+                    ScalarValue::FixedSizeList(arr) if !arr.is_null(0) => {
+                        Some(arr.value(0).len())
+                    }
+                    _ => None,
+                };
+                if let Some(len) = len {
+                    return (options_never_drop || len >= 1, len <= 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (options_never_drop, false)
 }
 
 #[cfg(test)]

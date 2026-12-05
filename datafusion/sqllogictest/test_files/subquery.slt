@@ -5300,6 +5300,102 @@ SELECT (
   SELECT count(*) FROM (SELECT a AS x FROM t27691_i) e, t27691_u u WHERE e.x < o.a
 ) FROM t27691 o;
 
+# EXISTS over unnest of a correlated count(*) without GROUP BY must keep outer
+# rows with no match (count(*) = 0 still produces unnested rows).
+# See https://github.com/apache/datafusion/issues/27829
+query I
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+----
+1
+2
+4
+
+query I
+SELECT o.a FROM t27691 o WHERE NOT EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+----
+
+query IB
+SELECT o.a, EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) FROM t27691 o ORDER BY o.a;
+----
+1 true
+2 true
+4 true
+
+# Single-element unnest with a filter that the empty-input row satisfies.
+query I
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (
+    SELECT unnest(make_array(c)) v
+    FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+  ) y WHERE v = 0
+) ORDER BY o.a;
+----
+4
+
+# Multi-element unnest with a filter above stays correlated rather than
+# duplicating outer rows in a LEFT JOIN. Expected: 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (
+    SELECT unnest(make_array(c, c)) v
+    FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+  ) y WHERE v = 0
+) ORDER BY o.a;
+
+# Multi-element unnest with distinct elements stays correlated. Expected: 1, 2, 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT unnest(make_array(c, c + 1))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
+# Unnest that can drop a matched group (empty array when c > 0) stays
+# correlated so matched rows are not mistaken for unmatched rows. Expected: 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT unnest(CASE WHEN c = 0 THEN make_array(1) ELSE make_array() END)
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
+# Unnest of an always-empty array produces 0 rows for every outer row.
+query I
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT unnest(make_array())
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+----
+
+# Outer-only filter above the unnest stays correlated. Expected: 2, 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+  WHERE o.a > 1
+) ORDER BY o.a;
+
+# NOT IN over unnest of max(a) (NULL on empty input) and IN over unnest of
+# count(*) (0 on empty input) stay correlated instead of returning wrong rows.
+# Expected: no rows.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
+SELECT o.a FROM t27691 o WHERE o.a NOT IN (
+  SELECT unnest(make_array(m)) FROM (SELECT max(a) m FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
+# Expected: 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
+SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
+  SELECT unnest(make_array(c)) FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
 statement ok
 DROP TABLE t27691;
 
