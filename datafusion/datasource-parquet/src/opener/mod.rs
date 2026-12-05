@@ -37,7 +37,6 @@ use datafusion_physical_expr_adapter::{
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::mem;
 use std::sync::Arc;
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
@@ -68,7 +67,6 @@ use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion_execution::parquet_encryption::EncryptionFactory;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use log::debug;
-use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, MaskRunIter,
@@ -439,9 +437,7 @@ struct PreparedParquetOpen {
     file_metrics: ParquetFileMetrics,
     baseline_metrics: BaselineMetrics,
     file_pruner: Option<FilePruner>,
-    metadata_size_hint: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
-    parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
     schema_provider: Option<Arc<dyn crate::ParquetFileSchemaProvider>>,
     async_file_reader: Box<dyn AsyncFileReader>,
     batch_size: usize,
@@ -971,9 +967,7 @@ impl ParquetMorselizer {
             file_metrics,
             baseline_metrics,
             file_pruner,
-            metadata_size_hint,
             metrics: self.metrics.clone(),
-            parquet_file_reader_factory: Arc::clone(&self.parquet_file_reader_factory),
             schema_provider: self.schema_provider.clone(),
             async_file_reader,
             batch_size: self.batch_size,
@@ -1505,39 +1499,25 @@ impl RowGroupsPrunedParquetOpen {
                 .row_group_indexes()
                 .any(|idx| !self.row_groups.access_plan().is_fully_matched(idx))
         {
-            // Use the existing reader for bloom filter I/O;
-            // replace with a fresh reader for decoding below.
-            let reader_metadata = self.prepared.loaded.reader_metadata.clone();
-            let replacement_reader = {
-                let prepared = &self.prepared.loaded.prepared;
-                prepared.parquet_file_reader_factory.create_reader(
-                    prepared.partition_index,
-                    prepared.partitioned_file.clone(),
-                    prepared.metadata_size_hint,
-                    &prepared.metrics,
-                )?
-            };
+            let metadata = self.prepared.loaded.reader_metadata.metadata();
+            let parquet_schema = metadata.file_metadata().schema_descr();
 
             let prepared = &mut self.prepared.loaded.prepared;
-            let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
-                mem::replace(&mut prepared.async_file_reader, replacement_reader),
-                reader_metadata,
-            );
 
             let parquet_columns = predicate
                 .literal_columns()
                 .into_iter()
                 .filter_map(|column_name| {
                     let (column_idx, _) = parquet_column(
-                        builder.parquet_schema(),
+                        parquet_schema,
                         &prepared.physical_file_schema,
                         &column_name,
                     )?;
                     Some((
                         column_name,
                         column_idx,
-                        builder.parquet_schema().column(column_idx).physical_type(),
-                        builder.parquet_schema().column(column_idx).type_length(),
+                        parquet_schema.column(column_idx).physical_type(),
+                        parquet_schema.column(column_idx).type_length(),
                     ))
                 })
                 .collect::<Vec<_>>();
@@ -1557,9 +1537,11 @@ impl RowGroupsPrunedParquetOpen {
                 for (column_name, column_idx, physical_type, type_length) in
                     &parquet_columns
                 {
-                    let bf: Sbbf = match builder
-                        .get_row_group_column_bloom_filter(idx, *column_idx)
-                        .await
+                    let bf = match Sbbf::read_from_column_chunk_async(
+                        metadata.row_group(idx).column(*column_idx),
+                        prepared.async_file_reader.as_mut(),
+                    )
+                    .await
                     {
                         Ok(Some(bf)) => bf,
                         Ok(None) => continue,
@@ -3538,9 +3520,8 @@ mod test {
     ///
     /// Opening one file still registers this name more than once:
     /// `prepare_open_file` creates `ParquetFileMetrics`, and each
-    /// `ParquetFileReaderFactory::create_reader` call (initial reader plus
-    /// Bloom replacement reader) creates another independent set. Sum the
-    /// counters the same way `MetricsSet::sum_by_name` aggregates pruning
+    /// `ParquetFileReaderFactory::create_reader` call creates another independent
+    /// set. Sum the counters the same way `MetricsSet::sum_by_name` aggregates pruning
     /// metrics. Only the opener's set is incremented by Bloom pruning; the
     /// reader copies stay at zero.
     fn bloom_filter_pruning_metrics(metrics: &ExecutionPlanMetricsSet) -> (usize, usize) {
