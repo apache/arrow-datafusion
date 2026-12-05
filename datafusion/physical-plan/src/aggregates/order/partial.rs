@@ -10,7 +10,7 @@ use arrow::array::ArrayRef;
 use arrow::compute::SortOptions;
 use arrow_ord::partition::partition;
 use datafusion_common::utils::{compare_rows, get_row_at_idx};
-use datafusion_common::{Result, ScalarValue};
+use datafusion_common::{Result, ScalarValue, float_semantics};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
 
@@ -121,9 +121,10 @@ impl GroupClusteringPartial {
     /// contiguous on `(B, C)`, this returns the arrays for `B` and `C`.
     fn compute_group_keys(&mut self, group_values: &[ArrayRef]) -> Vec<ArrayRef> {
         // Take only the columns that define contiguous runs.
+        // Groups treat `-0.0` as `0.0`, so runs must too.
         self.grouping_indices
             .iter()
-            .map(|&idx| Arc::clone(&group_values[idx]))
+            .map(|&idx| float_semantics::normalize(Arc::clone(&group_values[idx])))
             .collect()
     }
 
