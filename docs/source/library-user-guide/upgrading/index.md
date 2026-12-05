@@ -318,6 +318,23 @@ After the scans get new types, the closure must recompute the schemas of the
 continuation from its leaves, because the plans above a scan keep their old
 schemas until it does.
 
+### `MaterializedCteScanExec::with_body_statistics` takes partition statistics
+
+`MaterializedCteScanExec::with_body_statistics` has a second argument: the
+statistics of each partition of the CTE body. The scan uses them to report the
+statistics of one of its partitions.
+
+Pass an empty `Vec` when the statistics of the partitions are not known. A scan
+with more than one partition then reports unknown statistics for each
+partition. The statistics of the whole scan do not change:
+
+```rust,ignore
+// Before
+let scan = scan.with_body_statistics(statistics);
+// After
+let scan = scan.with_body_statistics(statistics, vec![]);
+```
+
 ### Null-aware sort-merge joins add a protobuf field
 
 `SortMergeJoinExec` now supports null-aware (`NOT IN`) semantics for
