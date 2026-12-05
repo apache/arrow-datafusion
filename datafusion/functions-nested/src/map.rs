@@ -12,8 +12,8 @@ use arrow::array::{
 };
 use arrow::buffer::Buffer;
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type, Int32Type, Int64Type,
-    SchemaBuilder, ToByteSlice, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    DataType, Date32Type, Date64Type, Field, FieldRef, Int8Type, Int16Type, Int32Type,
+    Int64Type, ToByteSlice, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 
 use datafusion_common::utils::{fixed_size_list_to_arrays, list_to_arrays};
@@ -65,7 +65,11 @@ fn into_array_and_type(
     Ok((array, data_type))
 }
 
-fn make_map_batch(args: Vec<ColumnarValue>, number_rows: usize) -> Result<ColumnarValue> {
+fn make_map_batch_with_entries(
+    args: Vec<ColumnarValue>,
+    number_rows: usize,
+    entries: &FieldRef,
+) -> Result<ColumnarValue> {
     let can_evaluate_to_const = can_evaluate_to_const(&args);
     let [keys_arg, values_arg] = take_function_args("make_map", args)?;
     let expand_scalar = !can_evaluate_to_const;
@@ -76,7 +80,13 @@ fn make_map_batch(args: Vec<ColumnarValue>, number_rows: usize) -> Result<Column
 
     validate_map_keys_for_data_type(&keys, &keys_data_type, can_evaluate_to_const)?;
 
-    make_map_batch_internal(&keys, &values, can_evaluate_to_const, &keys_data_type)
+    make_map_batch_internal(
+        &keys,
+        &values,
+        can_evaluate_to_const,
+        &keys_data_type,
+        entries,
+    )
 }
 
 fn validate_unique_primitive_keys<T: ArrowPrimitiveType>(array: &dyn Array) -> Result<()>
@@ -249,6 +259,7 @@ fn make_map_batch_internal(
     values: &ArrayRef,
     can_evaluate_to_const: bool,
     data_type: &DataType,
+    entries: &FieldRef,
 ) -> Result<ColumnarValue> {
     if keys.len() != values.len() {
         return exec_err!("map requires key and value lists to have the same length");
@@ -259,11 +270,13 @@ fn make_map_batch_internal(
     // 2. NULL maps present (keys.null_count() > 0) - fast path doesn't handle NULL list elements
     if !can_evaluate_to_const || keys.null_count() > 0 {
         return match data_type {
-            DataType::LargeList(..) => make_map_array_internal::<i64>(keys, values),
-            DataType::List(..) => make_map_array_internal::<i32>(keys, values),
+            DataType::LargeList(..) => {
+                make_map_array_internal::<i64>(keys, values, entries)
+            }
+            DataType::List(..) => make_map_array_internal::<i32>(keys, values, entries),
             DataType::FixedSizeList(..) => {
                 // FixedSizeList doesn't use OffsetSizeTrait, so handle it separately
-                make_map_array_from_fixed_size_list(keys, values)
+                make_map_array_from_fixed_size_list(keys, values, entries)
             }
             _ => exec_err!(
                 "Expected List, LargeList, or FixedSizeList, got {:?}",
@@ -272,8 +285,11 @@ fn make_map_batch_internal(
         };
     }
 
-    let key_field = Arc::new(Field::new("key", keys.data_type().clone(), false));
-    let value_field = Arc::new(Field::new("value", values.data_type().clone(), true));
+    let DataType::Struct(fields) = entries.data_type() else {
+        return datafusion_common::internal_err!("map entries must be a Struct");
+    };
+    let key_field = Arc::clone(&fields[0]);
+    let value_field = Arc::clone(&fields[1]);
     let mut entry_struct_buffer: VecDeque<(Arc<Field>, ArrayRef)> = VecDeque::new();
     let mut entry_offsets_buffer = VecDeque::new();
     entry_offsets_buffer.push_back(0);
@@ -285,14 +301,7 @@ fn make_map_batch_internal(
     let entry_struct: Vec<(Arc<Field>, ArrayRef)> = entry_struct_buffer.into();
     let entry_struct = StructArray::from(entry_struct);
 
-    let map_data_type = DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            entry_struct.data_type().clone(),
-            false,
-        )),
-        false,
-    );
+    let map_data_type = DataType::Map(Arc::clone(entries), false);
 
     let entry_offsets: Vec<u32> = entry_offsets_buffer.into();
     let entry_offsets_buffer = Buffer::from(entry_offsets.to_byte_slice());
@@ -385,26 +394,17 @@ impl ScalarUDFImpl for MapFunc {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         let [keys_arg, values_arg] = take_function_args(self.name(), arg_types)?;
-        let mut builder = SchemaBuilder::new();
-        builder.push(Field::new(
-            "key",
-            get_element_type(keys_arg)?.clone(),
-            false,
-        ));
-        builder.push(Field::new(
-            "value",
-            get_element_type(values_arg)?.clone(),
-            true,
-        ));
-        let fields = builder.finish().fields;
         Ok(DataType::Map(
-            Arc::new(Field::new("entries", DataType::Struct(fields), false)),
+            map_entries_field(keys_arg, values_arg)?,
             false,
         ))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_map_batch(args.args, args.number_rows)
+        let DataType::Map(entries, _) = args.return_field.data_type() else {
+            return datafusion_common::internal_err!("map return field must be a Map");
+        };
+        make_map_batch_with_entries(args.args, args.number_rows, entries)
     }
 
     fn documentation(&self) -> Option<&Documentation> {
@@ -412,16 +412,34 @@ impl ScalarUDFImpl for MapFunc {
     }
 }
 
-fn get_element_type(data_type: &DataType) -> Result<&DataType> {
+fn get_element_field(data_type: &DataType) -> Result<&FieldRef> {
     match data_type {
-        DataType::List(element) => Ok(element.data_type()),
-        DataType::LargeList(element) => Ok(element.data_type()),
-        DataType::FixedSizeList(element, _) => Ok(element.data_type()),
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => Ok(element),
         _ => exec_err!(
             "Expected list, large_list or fixed_size_list, got {:?}",
             data_type
         ),
     }
+}
+
+fn map_entries_field(keys: &DataType, values: &DataType) -> Result<FieldRef> {
+    let key = get_element_field(keys)?
+        .as_ref()
+        .clone()
+        .with_name("key")
+        .with_nullable(false);
+    let value = get_element_field(values)?
+        .as_ref()
+        .clone()
+        .with_name("value")
+        .with_nullable(true);
+    Ok(Arc::new(Field::new(
+        "entries",
+        DataType::Struct(vec![Arc::new(key), Arc::new(value)].into()),
+        false,
+    )))
 }
 
 /// Helper function to create MapArray from array of values to support arrays for Map scalar function
@@ -482,6 +500,7 @@ fn get_element_type(data_type: &DataType) -> Result<&DataType> {
 fn make_map_array_internal<O: OffsetSizeTrait>(
     keys: &ArrayRef,
     values: &ArrayRef,
+    entries: &FieldRef,
 ) -> Result<ColumnarValue> {
     // Save original data types and array length before list_to_arrays transforms them
     let keys_data_type = keys.data_type().clone();
@@ -502,6 +521,7 @@ fn make_map_array_internal<O: OffsetSizeTrait>(
         &values_data_type,
         original_len,
         nulls_bitmap,
+        entries,
     )
 }
 
@@ -510,6 +530,7 @@ fn make_map_array_internal<O: OffsetSizeTrait>(
 fn make_map_array_from_fixed_size_list(
     keys: &ArrayRef,
     values: &ArrayRef,
+    entries: &FieldRef,
 ) -> Result<ColumnarValue> {
     // Save original data types and array length
     let keys_data_type = keys.data_type().clone();
@@ -530,6 +551,7 @@ fn make_map_array_from_fixed_size_list(
         &values_data_type,
         original_len,
         nulls_bitmap,
+        entries,
     )
 }
 fn list_to_arrays_skipping_null_rows<O: OffsetSizeTrait>(
@@ -576,6 +598,7 @@ fn build_map_array(
     values_data_type: &DataType,
     original_len: usize,
     nulls_bitmap: Option<arrow::buffer::NullBuffer>,
+    entries: &FieldRef,
 ) -> Result<ColumnarValue> {
     if keys.len() != values.len() {
         return exec_err!("map requires key and value lists to have the same length");
@@ -623,8 +646,8 @@ fn build_map_array(
     let (flattened_keys, flattened_values) = if key_array_vec.is_empty() {
         // All maps are NULL - create empty arrays
         // We need to infer the data type from the original keys/values arrays
-        let key_type = get_element_type(keys_data_type)?;
-        let value_type = get_element_type(values_data_type)?;
+        let key_type = get_element_field(keys_data_type)?.data_type();
+        let value_type = get_element_field(values_data_type)?.data_type();
 
         (
             arrow::array::new_empty_array(key_type),
@@ -639,32 +662,17 @@ fn build_map_array(
         (flattened_keys, flattened_values)
     };
 
-    let fields = vec![
-        Arc::new(Field::new("key", flattened_keys.data_type().clone(), false)),
-        Arc::new(Field::new(
-            "value",
-            flattened_values.data_type().clone(),
-            true,
-        )),
-    ];
-
-    let struct_data = ArrayData::builder(DataType::Struct(fields.into()))
+    let struct_data = ArrayData::builder(entries.data_type().clone())
         .len(flattened_keys.len())
         .add_child_data(flattened_keys.to_data())
         .add_child_data(flattened_values.to_data())
         .build()?;
 
-    let mut map_data_builder = ArrayData::builder(DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            struct_data.data_type().clone(),
-            false,
-        )),
-        false,
-    ))
-    .len(original_len) // Use the original number of rows, not the filtered count
-    .add_child_data(struct_data)
-    .add_buffer(Buffer::from_slice_ref(offset_buffer.as_slice()));
+    let mut map_data_builder =
+        ArrayData::builder(DataType::Map(Arc::clone(entries), false))
+            .len(original_len) // Use the original number of rows, not the filtered count
+            .add_child_data(struct_data)
+            .add_buffer(Buffer::from_slice_ref(offset_buffer.as_slice()));
 
     // Add the nulls bitmap if present (to preserve NULL map values)
     if let Some(nulls) = nulls_bitmap {
@@ -678,6 +686,159 @@ fn build_map_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn make_map_batch(
+        args: Vec<ColumnarValue>,
+        number_rows: usize,
+    ) -> Result<ColumnarValue> {
+        let [keys, values] = take_function_args("make_map", args.as_slice())?;
+        let entries = map_entries_field(&keys.data_type(), &values.data_type())?;
+        make_map_batch_with_entries(args, number_rows, &entries)
+    }
+
+    fn metadata_list_inputs() -> Vec<(ArrayRef, ArrayRef)> {
+        use arrow::array::{FixedSizeListArray, LargeListArray, ListArray, StringArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        use std::collections::HashMap;
+
+        let field = Arc::new(Field::new("input", DataType::Utf8, true).with_metadata(
+            HashMap::from([
+                ("ARROW:extension:name".into(), "arrow.json".into()),
+                ("ARROW:extension:metadata".into(), String::new()),
+                ("source".into(), "map input".into()),
+            ]),
+        ));
+        let keys: ArrayRef = Arc::new(StringArray::from(vec!["1", "2"]));
+        let values: ArrayRef = Arc::new(StringArray::from(vec![Some("3"), None]));
+        let nulls = Some(NullBuffer::from(vec![true, false, true]));
+        let mut inputs = Vec::new();
+        for large in [false, true] {
+            let lists = [&keys, &values].map(|values| -> ArrayRef {
+                if large {
+                    Arc::new(LargeListArray::new(
+                        Arc::clone(&field),
+                        OffsetBuffer::new(vec![0i64, 2, 2, 2].into()),
+                        Arc::clone(values),
+                        nulls.clone(),
+                    ))
+                } else {
+                    Arc::new(ListArray::new(
+                        Arc::clone(&field),
+                        OffsetBuffer::new(vec![0i32, 2, 2, 2].into()),
+                        Arc::clone(values),
+                        nulls.clone(),
+                    ))
+                }
+            });
+            let [keys, values] = lists;
+            inputs.push((keys, values));
+        }
+        let fixed = [&keys, &values].map(|values| -> ArrayRef {
+            let values = arrow::compute::concat(&[values.as_ref(); 3]).unwrap();
+            Arc::new(FixedSizeListArray::new(
+                Arc::clone(&field),
+                2,
+                values,
+                nulls.clone(),
+            ))
+        });
+        let [keys, values] = fixed;
+        inputs.push((keys, values));
+        inputs
+    }
+
+    #[test]
+    fn map_preserves_element_metadata() -> Result<()> {
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::ReturnFieldArgs;
+
+        for (keys, values) in metadata_list_inputs() {
+            let arg_fields = vec![
+                Arc::new(Field::new("keys", keys.data_type().clone(), true)),
+                Arc::new(Field::new("values", values.data_type().clone(), true)),
+            ];
+            let udf = map_udf();
+            let return_field = udf.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &[None, None],
+            })?;
+            let DataType::Map(entries, sorted) = return_field.data_type() else {
+                panic!("expected Map");
+            };
+            assert!(!sorted);
+            assert_eq!(entries.name(), "entries");
+            assert!(!entries.is_nullable());
+            let DataType::Struct(fields) = entries.data_type() else {
+                panic!("expected Struct");
+            };
+            for (index, name) in ["key", "value"].iter().enumerate() {
+                assert_eq!(fields[index].name(), name);
+                assert_eq!(fields[index].is_nullable(), index == 1);
+                let (DataType::List(input)
+                | DataType::LargeList(input)
+                | DataType::FixedSizeList(input, _)) = keys.data_type()
+                else {
+                    panic!("expected list input");
+                };
+                assert_eq!(fields[index].metadata(), input.metadata());
+            }
+            assert!(return_field.metadata().is_empty());
+
+            for scalar in [false, true] {
+                let args = if scalar {
+                    vec![
+                        ColumnarValue::Scalar(ScalarValue::try_from_array(&keys, 0)?),
+                        ColumnarValue::Scalar(ScalarValue::try_from_array(&values, 0)?),
+                    ]
+                } else {
+                    vec![
+                        ColumnarValue::Array(Arc::clone(&keys)),
+                        ColumnarValue::Array(Arc::clone(&values)),
+                    ]
+                };
+                let result = udf.invoke_with_args(ScalarFunctionArgs {
+                    args,
+                    arg_fields: arg_fields.clone(),
+                    number_rows: if scalar { 1 } else { 3 },
+                    return_field: Arc::clone(&return_field),
+                    config_options: Arc::new(ConfigOptions::default()),
+                })?;
+                assert_eq!(result.data_type(), *return_field.data_type());
+                assert_eq!(matches!(result, ColumnarValue::Scalar(_)), scalar);
+                let result = result.into_array(if scalar { 1 } else { 3 })?;
+                let map = result.as_map();
+                assert_eq!(map.value(0).len(), 2);
+                assert_eq!(map.keys().as_string::<i32>().value(0), "1");
+                assert_eq!(map.values().as_string::<i32>().value(0), "3");
+                assert!(map.values().is_null(1));
+                if !scalar {
+                    assert!(map.is_null(1));
+                    assert!(!map.is_null(2));
+                    if !matches!(keys.data_type(), DataType::FixedSizeList(..)) {
+                        assert!(map.value(2).is_empty());
+                    }
+                }
+            }
+            for (offset, len) in [(1, 1), (0, 0)] {
+                let result = udf
+                    .invoke_with_args(ScalarFunctionArgs {
+                        args: vec![
+                            ColumnarValue::Array(keys.slice(offset, len)),
+                            ColumnarValue::Array(values.slice(offset, len)),
+                        ],
+                        arg_fields: arg_fields.clone(),
+                        number_rows: len,
+                        return_field: Arc::clone(&return_field),
+                        config_options: Arc::new(ConfigOptions::default()),
+                    })?
+                    .into_array(len)?;
+                assert_eq!(result.data_type(), return_field.data_type());
+                assert_eq!(result.len(), len);
+                assert_eq!(result.null_count(), len);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_make_map_with_null_maps() {
         // Test that NULL map values (entire map is NULL) are correctly handled

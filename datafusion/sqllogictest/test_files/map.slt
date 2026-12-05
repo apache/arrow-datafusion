@@ -1317,3 +1317,42 @@ SELECT element_at(1, 1);
 
 query error Error during planning: Expected a Map type, got Int64
 SELECT map_extract(1, 1);
+
+# Map entries retain element metadata from list inputs (including extension types).
+statement ok
+CREATE TABLE map_metadata_input AS
+SELECT array_agg(CAST(k AS UUID) ORDER BY k) AS keys,
+       array_agg(CAST(v AS JSON) ORDER BY k) AS vals
+FROM (VALUES (X'00010203040506070809000102030506', '1'),
+             (X'00010203040506070809000102030507', NULL)) AS t(k, v);
+
+query ?T?
+SELECT m, arrow_field(m)['data_type'], arrow_metadata(m)
+FROM (SELECT map(keys, vals) AS m FROM map_metadata_input);
+----
+{00010203040506070809000102030506: 1, 00010203040506070809000102030507: NULL} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted) {}
+
+# Materialization checks the runtime fields as well as inferred fields.
+statement ok
+CREATE TABLE map_metadata_output AS
+SELECT map(keys, vals) AS m FROM map_metadata_input;
+
+query ?T
+SELECT m, arrow_field(m)['data_type']
+FROM map_metadata_output;
+----
+{00010203040506070809000102030506: 1, 00010203040506070809000102030507: NULL} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+# Empty maps retain the types and metadata of their input lists.
+query ?T
+SELECT m, arrow_field(m)['data_type']
+FROM (SELECT map(array_slice(keys, 1, 0), array_slice(vals, 1, 0)) AS m
+      FROM map_metadata_input);
+----
+{} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+statement ok
+DROP TABLE map_metadata_input;
+
+statement ok
+DROP TABLE map_metadata_output;
