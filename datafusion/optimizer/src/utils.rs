@@ -144,17 +144,13 @@ fn visit_referenced_indices(
     Ok(())
 }
 
-/// Returns true if every `Expr::Column` in `expr` and every column referenced
-/// via `Subquery::outer_ref_columns` of an embedded subquery (`Exists`,
-/// `InSubquery`, `SetComparison`, `ScalarSubquery`) is present in `schema_cols`.
+/// Returns true if every column referenced by `expr` in the current scope is in
+/// `schema_cols`, including `Subquery::outer_ref_columns` on embedded subqueries
+/// (matching [`for_each_referenced_index`]).
 ///
-/// Direct top-level `Expr::OuterReferenceColumn` nodes are intentionally
-/// ignored because they are bound by an enclosing query outside the current
-/// node's scope (for example, a join inside a correlated subquery), whereas
-/// `outer_ref_columns` on an embedded subquery correlate to the current scope
-/// (any grandparent reference there is conservatively rejected). Relies on
-/// `Subquery::outer_ref_columns` as populated on the subquery node, matching
-/// [`for_each_referenced_index`].
+/// Top-level `Expr::OuterReferenceColumn` nodes are ignored because they bind to
+/// an enclosing query, whereas `outer_ref_columns` on an embedded subquery bind
+/// to the current scope (grandparent references there are conservatively rejected).
 pub(crate) fn has_all_column_refs(
     expr: &Expr,
     schema_cols: &HashSet<ColumnReference>,

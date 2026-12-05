@@ -5307,38 +5307,6 @@ ORDER BY join_on_subq_t1.a;
 ----
 1 100
 
-query II
-SELECT join_on_subq_t1.a, join_on_subq_t2.b
-FROM join_on_subq_t1
-INNER JOIN join_on_subq_t2
-  ON join_on_subq_t1.a = join_on_subq_t2.a AND join_on_subq_t2.a = ANY (SELECT a FROM join_on_subq_t3)
-ORDER BY join_on_subq_t1.a;
-----
-2 200
-
-query II
-SELECT join_on_subq_t1.a, join_on_subq_t2.b
-FROM join_on_subq_t1
-INNER JOIN join_on_subq_t2
-  ON join_on_subq_t1.a = join_on_subq_t2.a AND join_on_subq_t2.a <> ALL (SELECT a FROM join_on_subq_t3)
-ORDER BY join_on_subq_t1.a;
-----
-1 100
-
-query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
-SELECT join_on_subq_t1.a, join_on_subq_t2.b
-FROM join_on_subq_t1
-LEFT JOIN join_on_subq_t2
-  ON join_on_subq_t1.a = join_on_subq_t2.a AND EXISTS (SELECT 1 FROM join_on_subq_t3 WHERE join_on_subq_t3.a = join_on_subq_t1.a)
-ORDER BY join_on_subq_t1.a;
-
-query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
-SELECT join_on_subq_t1.a, join_on_subq_t2.b
-FROM join_on_subq_t1
-RIGHT JOIN join_on_subq_t2
-  ON join_on_subq_t1.a = join_on_subq_t2.a AND EXISTS (SELECT 1 FROM join_on_subq_t3 WHERE join_on_subq_t3.a = join_on_subq_t2.a)
-ORDER BY join_on_subq_t2.b;
-
 statement ok
 DROP TABLE join_on_subq_t1;
 

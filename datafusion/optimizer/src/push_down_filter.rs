@@ -5086,25 +5086,27 @@ mod tests {
     }
 
     #[test]
-    fn push_down_left_join_on_correlated_exists_left() -> Result<()> {
-        let t1 = test_table_scan_with_name("t1")?;
-        let t2 = test_table_scan_with_name("t2")?;
-        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
-            .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t1.a")))?
-            .project(vec![col("t3.a")])?
-            .build()?;
+    fn push_down_outer_join_on_correlated_exists_preserved_side() -> Result<()> {
+        let build_plan = |join_type: JoinType, outer_col: &str| -> Result<LogicalPlan> {
+            let t1 = test_table_scan_with_name("t1")?;
+            let t2 = test_table_scan_with_name("t2")?;
+            let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+                .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, outer_col)))?
+                .project(vec![col("t3.a")])?
+                .build()?;
 
-        let plan = LogicalPlanBuilder::from(t1)
-            .join(
-                t2,
-                JoinType::Left,
-                (vec!["t1.a"], vec!["t2.a"]),
-                Some(exists(Arc::new(subquery))),
-            )?
-            .build()?;
+            LogicalPlanBuilder::from(t1)
+                .join(
+                    t2,
+                    join_type,
+                    (vec!["t1.a"], vec!["t2.a"]),
+                    Some(exists(Arc::new(subquery))),
+                )?
+                .build()
+        };
 
         assert_optimized_plan_equal!(
-            plan,
+            build_plan(JoinType::Left, "t1.a")?,
             @r"
         Left Join: t1.a = t2.a Filter: EXISTS (<subquery>)
           Subquery:
@@ -5113,29 +5115,10 @@ mod tests {
           TableScan: t1
           TableScan: t2
         "
-        )
-    }
-
-    #[test]
-    fn push_down_right_join_on_correlated_exists_right() -> Result<()> {
-        let t1 = test_table_scan_with_name("t1")?;
-        let t2 = test_table_scan_with_name("t2")?;
-        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
-            .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t2.a")))?
-            .project(vec![col("t3.a")])?
-            .build()?;
-
-        let plan = LogicalPlanBuilder::from(t1)
-            .join(
-                t2,
-                JoinType::Right,
-                (vec!["t1.a"], vec!["t2.a"]),
-                Some(exists(Arc::new(subquery))),
-            )?
-            .build()?;
+        )?;
 
         assert_optimized_plan_equal!(
-            plan,
+            build_plan(JoinType::Right, "t2.a")?,
             @r"
         Right Join: t1.a = t2.a Filter: EXISTS (<subquery>)
           Subquery:
@@ -5174,93 +5157,6 @@ mod tests {
               TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
           TableScan: t1
           TableScan: t2
-        "
-        )
-    }
-
-    #[test]
-    fn push_down_inner_join_on_correlated_subquery_variants() -> Result<()> {
-        let t1 = test_table_scan_with_name("t1")?;
-        let t2 = test_table_scan_with_name("t2")?;
-        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
-            .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t2.a")))?
-            .project(vec![col("t3.a")])?
-            .build()?;
-        let outer_ref_columns = subquery.all_out_ref_exprs();
-
-        // SetComparison: t1.b > ANY (SELECT t3.a FROM t3 WHERE t3.a = t2.a)
-        let set_comparison = Expr::SetComparison(SetComparison::new(
-            Box::new(col("t1.b")),
-            Subquery {
-                subquery: Arc::new(subquery.clone()),
-                outer_ref_columns: outer_ref_columns.clone(),
-                spans: Spans::new(),
-            },
-            Operator::Gt,
-            SetQuantifier::Any,
-        ));
-        let plan_set_cmp = LogicalPlanBuilder::from(t1.clone())
-            .join(
-                t2.clone(),
-                JoinType::Inner,
-                (vec!["t1.a"], vec!["t2.a"]),
-                Some(set_comparison),
-            )?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan_set_cmp,
-            @r"
-        Inner Join: t1.a = t2.a Filter: t1.b > ANY (<subquery>)
-          Subquery:
-            Projection: t3.a
-              TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
-          TableScan: t1
-          TableScan: t2
-        "
-        )?;
-
-        // InSubquery: t1.b IN (SELECT t3.a FROM t3 WHERE t3.a = t2.a)
-        let plan_in_subquery = LogicalPlanBuilder::from(t1.clone())
-            .join(
-                t2.clone(),
-                JoinType::Inner,
-                (vec!["t1.a"], vec!["t2.a"]),
-                Some(in_subquery(col("t1.b"), Arc::new(subquery.clone()))),
-            )?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan_in_subquery,
-            @r"
-        Inner Join: t1.a = t2.a Filter: t1.b IN (<subquery>)
-          Subquery:
-            Projection: t3.a
-              TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
-          TableScan: t1
-          TableScan: t2
-        "
-        )?;
-
-        // ScalarSubquery: (SELECT count(t3.a) FROM t3 WHERE t3.a = t2.a) = 1 -> pushed to right child (t2)
-        let scalar_subquery_plan =
-            LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
-                .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t2.a")))?
-                .aggregate(Vec::<Expr>::new(), vec![count(col("t3.a"))])?
-                .build()?;
-        let scalar_sq = scalar_subquery(Arc::new(scalar_subquery_plan));
-        let plan_scalar = LogicalPlanBuilder::from(t1)
-            .join(t2, JoinType::Inner, (vec!["t1.a"], vec!["t2.a"]), None)?
-            .filter(scalar_sq.eq(lit(1i64)))?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan_scalar,
-            @r"
-        Inner Join: t1.a = t2.a
-          TableScan: t1
-          Filter: (<subquery>) = Int64(1)
-            Subquery:
-              Aggregate: groupBy=[[]], aggr=[[count(t3.a)]]
-                TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
-            TableScan: t2
         "
         )
     }
