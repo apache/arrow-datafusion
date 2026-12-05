@@ -731,8 +731,10 @@ impl LogicalPlanBuilder {
             .map(Self::new)
     }
 
-    /// Apply a projection, aliasing non-Column expressions to match the field
-    /// names from the provided schema. Existing aliases are renamed.
+    /// Apply a projection, aliasing non-Column expressions and colliding
+    /// aliases to match the field names from the provided schema. Unique
+    /// aliases are preserved so downstream clauses (`GROUP BY`, `HAVING`,
+    /// `QUALIFY`, `DISTINCT ON`, `ORDER BY`) can still resolve them.
     pub fn project_with_validation_and_schema(
         self,
         expr: impl IntoIterator<Item = impl Into<SelectExpr>>,
@@ -2250,16 +2252,65 @@ fn project_with_validation(
         );
     }
 
-    // When inside a set expression, alias non-Column expressions to match the
-    // left side's field names, avoiding duplicate name errors. Existing aliases
-    // are renamed too, since they can still collide, e.g. `count(*)` is planned
-    // as `count(1) AS "count(*)"`.
+    // When inside a set expression, disambiguate duplicate output names against
+    // the left side's schema while preserving unique user aliases so clauses
+    // like GROUP BY / HAVING / QUALIFY / DISTINCT ON can still resolve them.
     if let Some(schema) = &schema {
-        for (expr, field) in projected_expr.iter_mut().zip(schema.fields()) {
+        let output_name = |expr: &Expr| match expr {
+            Expr::Column(c) => c.name.clone(),
+            Expr::Alias(a) => a.name.clone(),
+            _ => expr.schema_name().to_string(),
+        };
+        let mut name_counts: HashMap<String, usize> =
+            HashMap::with_capacity(projected_expr.len());
+        for expr in &projected_expr {
+            *name_counts.entry(output_name(expr)).or_default() += 1;
+        }
+        let mut reserved: HashSet<String> = projected_expr
+            .iter()
+            .filter_map(|expr| match expr {
+                Expr::Column(c) => Some(c.name.clone()),
+                Expr::Alias(a) if name_counts.get(&a.name).copied().unwrap_or(0) == 1 => {
+                    Some(a.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let next_unique_name =
+            |base: &str, idx: usize, reserved: &mut HashSet<String>| {
+                let candidate = if !reserved.contains(base) {
+                    base.to_string()
+                } else {
+                    let mut name = format!("{base}_{idx}");
+                    while reserved.contains(&name) {
+                        name.push('_');
+                    }
+                    name
+                };
+                reserved.insert(candidate.clone());
+                candidate
+            };
+
+        for (i, (expr, field)) in
+            projected_expr.iter_mut().zip(schema.fields()).enumerate()
+        {
             match expr {
                 Expr::Column(_) => {}
-                Expr::Alias(alias) => alias.name.clone_from(field.name()),
-                _ => *expr = std::mem::take(expr).alias(field.name()),
+                Expr::Alias(alias) => {
+                    if name_counts.get(&alias.name).copied().unwrap_or(0) > 1 {
+                        alias.name = next_unique_name(field.name(), i, &mut reserved);
+                    }
+                }
+                _ => {
+                    let current = output_name(expr);
+                    let is_dup = name_counts.get(&current).copied().unwrap_or(0) > 1;
+                    if !reserved.contains(field.name()) || is_dup {
+                        let name = next_unique_name(field.name(), i, &mut reserved);
+                        *expr = std::mem::take(expr).alias(name);
+                    } else {
+                        reserved.insert(current);
+                    }
+                }
             }
         }
     }
