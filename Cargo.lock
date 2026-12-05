@@ -159,7 +159,7 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 [[package]]
 name = "arrow"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -181,7 +181,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -194,7 +194,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -213,7 +213,7 @@ dependencies = [
 [[package]]
 name = "arrow-avro"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -236,7 +236,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "bytes",
  "half",
@@ -247,7 +247,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -268,7 +268,7 @@ dependencies = [
 [[package]]
 name = "arrow-cmp"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -278,7 +278,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -292,7 +292,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -304,7 +304,7 @@ dependencies = [
 [[package]]
 name = "arrow-flight"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -329,7 +329,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -368,7 +368,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -381,7 +381,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "bitflags",
  "serde",
@@ -404,7 +404,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -418,7 +418,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4692,7 +4692,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "60.2.0"
-source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=7aa9312365a87a9414993d801c19c0b9bd687bfb#7aa9312365a87a9414993d801c19c0b9bd687bfb"
+source = "git+https://github.com/Rich-T-kid/arrow-rs.git?rev=42f4c26b40b463a1386bedeef42449731e203eb9#42f4c26b40b463a1386bedeef42449731e203eb9"
 dependencies = [
  "ahash",
  "arrow-array",
