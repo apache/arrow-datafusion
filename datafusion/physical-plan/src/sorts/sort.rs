@@ -3246,12 +3246,12 @@ mod tests {
                 .with_runtime(runtime),
         );
 
-        // The input has 100 partitions, each partition has a batch containing 100 rows.
+        // The input has 1 partition with 100 batches, each containing 100 rows.
         // Each row has a single Int32 column with values 0..100. The total size of the
         // input is roughly 40000 bytes.
-        let partitions = 100;
-        let input = test::scan_partitioned(partitions);
-        let schema = input.schema();
+        let batches: Vec<_> = (0..100).map(|_| make_partition(100)).collect();
+        let schema = batches[0].schema();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
 
         let sort_exec = Arc::new(SortExec::new(
             [PhysicalSortExpr {
@@ -3259,7 +3259,7 @@ mod tests {
                 options: SortOptions::default(),
             }]
             .into(),
-            Arc::new(CoalescePartitionsExec::new(input)),
+            input,
         ));
 
         let result = collect(
@@ -3392,11 +3392,12 @@ mod tests {
                 .with_runtime(runtime),
         );
 
-        // The input has 200 partitions, each partition has a batch containing 100 rows.
+        // The input has 1 partition with 200 batches, each containing 100 rows.
         // Each row has a single Utf8 column, the Utf8 string values are roughly 42 bytes.
         // The total size of the input is roughly 820 KB.
-        let input = test::scan_partitioned_utf8(200);
-        let schema = input.schema();
+        let batches: Vec<_> = (0..200).map(|_| test::make_partition_utf8(100)).collect();
+        let schema = batches[0].schema();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
 
         let sort_exec = Arc::new(SortExec::new(
             [PhysicalSortExpr {
@@ -3404,7 +3405,7 @@ mod tests {
                 options: SortOptions::default(),
             }]
             .into(),
-            Arc::new(CoalescePartitionsExec::new(input)),
+            input,
         ));
 
         let result = collect(Arc::clone(&sort_exec) as _, Arc::clone(&task_ctx)).await?;
@@ -3491,8 +3492,10 @@ mod tests {
                     .with_session_config(session_config),
             );
 
-            let csv = test::scan_partitioned(partitions);
-            let schema = csv.schema();
+            let batches: Vec<_> = (0..partitions).map(|_| make_partition(100)).collect();
+            let schema = batches[0].schema();
+            let input =
+                TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
 
             let sort_exec = Arc::new(
                 SortExec::new(
@@ -3501,7 +3504,7 @@ mod tests {
                         options: SortOptions::default(),
                     }]
                     .into(),
-                    Arc::new(CoalescePartitionsExec::new(csv)),
+                    input,
                 )
                 .with_fetch(fetch),
             );
