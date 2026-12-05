@@ -49,7 +49,7 @@ use crate::{
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::SpillCompression;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::{
@@ -889,27 +889,14 @@ impl ExternalSorter {
             .acquire_owned()
             .await
             .map_err(|e| internal_datafusion_err!("Sort concurrency closed: {e}"))?;
-        let stream = SpawnedTask::spawn(async move {
+        SpawnedTask::spawn(async move {
             // Keep the permit until this job exits, even if its caller is cancelled.
             let _permit = permit;
             sort.await
         })
         .join_unwind()
         .await
-        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
-        Ok(Self::with_lookahead(stream))
-    }
-
-    /// [`Self::sort_run`] materializes all output and releases each batch's
-    /// reservation when that batch is pulled. Reading one batch ahead returns
-    /// extra spill workspace for the merge's current batch and cursor.
-    /// Each run can hold one prefetched batch whose reservation is already released.
-    fn with_lookahead(stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
-        let schema = stream.schema();
-        // Buffer the current batch and one ahead to return borrowed spill workspace
-        // before the merge processes the current batch.
-        let batches = stream.map(std::future::ready).buffered(2);
-        Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
     }
 
     /// Concatenates `batches` into fewer, larger runs, each bounded by
@@ -1091,6 +1078,7 @@ impl ExternalSorter {
         let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
         // Set when `merge_run_batch_size` split this run
         let split = batch_size < self.batch_size;
+        let row_format = merges_in_row_format(&self.expr, &self.schema);
 
         Ok(async move {
             // Held until `batch` is sorted, when this block ends. The last run to
@@ -1119,16 +1107,36 @@ impl ExternalSorter {
                 .iter()
                 .map(get_record_batch_memory_size)
                 .sum();
+            // A merge reserves its cursor over the keys when it takes the first
+            // batch. Keep headroom for it until then, out of the sorting
+            // reservation, so the cursor does not depend on memory that other
+            // consumers can take. The first batch bounds it from below, since
+            // the estimate leaves out the cursor's fixed costs.
+            let cursor_size = match sorted_batches.first() {
+                Some(first) => {
+                    let keys = match row_format {
+                        true => estimated_row_keys_size(&expressions, &schema, first)?,
+                        false => None,
+                    };
+                    keys.unwrap_or(0).max(get_record_batch_memory_size(first))
+                }
+                None => 0,
+            };
+            let mut cursor_allowance =
+                cursor_size.min(reservation.size().saturating_sub(total_sorted_size));
             let mut workspace =
                 merge_pool.borrow(total_sorted_size.saturating_sub(reservation.size()));
             reservation
-                .try_resize(total_sorted_size - workspace.size())
+                .try_resize(total_sorted_size + cursor_allowance - workspace.size())
                 .map_err(Self::err_with_oom_context)?;
 
-            // Return borrowed workspace first so the merge's cursors can reuse
-            // it immediately. Both reservations also release on stream drop.
+            // Each batch stays reserved until its consumer takes it, which then
+            // reserves the batch itself. Return borrowed workspace first so the
+            // merge can reuse it immediately. Both reservations also release on
+            // stream drop.
             let batches = sorted_batches.into_iter().map(move |batch| {
-                let size = get_record_batch_memory_size(&batch);
+                let size = get_record_batch_memory_size(&batch)
+                    + std::mem::take(&mut cursor_allowance);
                 let borrowed = size.min(workspace.size());
                 workspace.shrink(borrowed);
                 reservation.shrink(size - borrowed);
@@ -1177,28 +1185,10 @@ impl ExternalSorter {
     /// computed key is sized from its type if that has a fixed width, and
     /// otherwise counts as larger, since sizing it would evaluate it again.
     fn encoded_keys_may_exceed(&self, run: &RecordBatch) -> Result<bool> {
-        // An 8-byte offset per row, then a null byte and the bytes of each key
-        let mut encoded = run.num_rows() * size_of::<usize>();
-        for sort_expr in self.expr.iter() {
-            let key_bytes = match sort_expr.expr.downcast_ref::<Column>() {
-                Some(column) => run
-                    .column(column.index())
-                    .to_data()
-                    .get_slice_memory_size()?,
-                None => {
-                    let width = sort_expr
-                        .expr
-                        .data_type(self.schema.as_ref())
-                        .ok()
-                        .and_then(|data_type| data_type.primitive_width());
-                    let Some(width) = width else {
-                        return Ok(true);
-                    };
-                    run.num_rows() * width
-                }
-            };
-            encoded += run.num_rows() + key_bytes;
-        }
+        let Some(encoded) = estimated_row_keys_size(&self.expr, &self.schema, run)?
+        else {
+            return Ok(true);
+        };
         Ok(encoded > run.get_sliced_size()?)
     }
 
@@ -1334,6 +1324,39 @@ fn get_reserved_bytes_for_next_record_batch(
         counter.count_batch(batch),
         sliced_size,
     ))
+}
+
+/// Estimates the row-format keys of `batch`: an 8-byte offset per row, then a
+/// null byte and the bytes of each key. Returns `None` if a computed key has no
+/// fixed width, since sizing it would evaluate it.
+fn estimated_row_keys_size(
+    expressions: &LexOrdering,
+    schema: &Schema,
+    batch: &RecordBatch,
+) -> Result<Option<usize>> {
+    let rows = batch.num_rows();
+    let mut size = rows * size_of::<usize>();
+    for sort_expr in expressions.iter() {
+        let key_bytes = match sort_expr.expr.downcast_ref::<Column>() {
+            Some(column) => batch
+                .column(column.index())
+                .to_data()
+                .get_slice_memory_size()?,
+            None => {
+                let width = sort_expr
+                    .expr
+                    .data_type(schema)
+                    .ok()
+                    .and_then(|data_type| data_type.primitive_width());
+                let Some(width) = width else {
+                    return Ok(None);
+                };
+                rows * width
+            }
+        };
+        size += rows + key_bytes;
+    }
+    Ok(Some(size))
 }
 
 /// Returns whether the sorted copy of an array of `data_type` keeps

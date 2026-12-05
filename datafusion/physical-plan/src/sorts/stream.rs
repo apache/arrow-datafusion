@@ -15,6 +15,7 @@ use arrow::row::{RowConverter, Rows, SortField};
 use arrow_ord::sort::lexsort_to_indices;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::stream::{Fuse, StreamExt};
@@ -292,7 +293,13 @@ impl<T: CursorArray> FieldCursorStream<T> {
     fn convert_batch(&mut self, batch: &RecordBatch) -> Result<ArrayValues<T::Values>> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
-        let size_in_mem = array.get_buffer_memory_size();
+        // A column key is part of `batch`, which the merge reserves for at least
+        // as long as this cursor lives, so only a computed key needs memory.
+        let size_in_mem = if self.sort.expr.downcast_ref::<Column>().is_some() {
+            0
+        } else {
+            array.get_buffer_memory_size()
+        };
         let array = array.as_any().downcast_ref::<T>().expect("field values");
         let array_reservation = self.reservation.new_empty();
         array_reservation.try_grow(size_in_mem)?;

@@ -540,8 +540,9 @@ async fn test_chunked_string_view_spill_can_use_workspace() -> Result<()> {
     check_chunked_string_view_workspace(true).await
 }
 
-/// Prepared runs retain their workspace loans until merging starts. Looking
-/// ahead during the merge returns enough workspace for its batch and cursors.
+/// Prepared runs retain their workspace loans until merging starts. The loans
+/// they return as the merge takes their batches cover the merge's batches, and
+/// the cursors take nothing more, since the key column is part of each batch.
 async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     let batch_size = 1024;
     let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
@@ -623,7 +624,7 @@ async fn test_sort_preparation_retains_workspace_until_drop() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_sort_merge_lookahead_returns_cursor_workspace() -> Result<()> {
+async fn test_sort_merge_fits_in_returned_workspace() -> Result<()> {
     check_sort_preparation_workspace(true).await
 }
 
@@ -683,6 +684,86 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         None,
     )?;
     assert_eq!(concat_batches(&batches[0].schema(), &output)?, expected);
+    drop(sorter);
+    drop(other);
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    Ok(())
+}
+
+/// Runs that output several batches keep each batch reserved until the merge
+/// reserves it, and keep room for the merge's cursors, so the merge can start
+/// after another consumer takes the rest of the pool. The two `Int64` keys
+/// merge in the row format, whose cursors hold memory of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
+    let (rows, batch_size): (i64, usize) = (4096, 1024);
+    let batches = (0..4)
+        .map(|run| {
+            RecordBatch::try_from_iter([
+                (
+                    "a",
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..rows).map(|i| (i * 7 + run) % rows),
+                    )) as ArrayRef,
+                ),
+                (
+                    "b",
+                    Arc::new(Int64Array::from_iter_values((0..rows).rev())) as ArrayRef,
+                ),
+                (
+                    "c",
+                    Arc::new(FixedSizeBinaryArray::try_from_iter(
+                        (0..rows).map(|i| [i as u8; 64]),
+                    )?) as ArrayRef,
+                ),
+            ])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ordering: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+    ]
+    .into();
+    let mut sorted_bytes = 0;
+    for batch in &batches {
+        for sorted in sort_batch_chunked(batch, &ordering, batch_size)? {
+            sorted_bytes += get_record_batch_memory_size(&sorted);
+        }
+    }
+    let capacity = 4 * sorted_bytes;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        batches[0].schema(),
+        ordering.clone(),
+        batch_size,
+        0,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    let mut stream = sorter.sort().await?;
+    let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+    other.try_grow(capacity - runtime.memory_pool.reserved())?;
+
+    let mut output = vec![stream.try_next().await?.expect("output")];
+    // The merge holds the first batch of each run, and the runs hold the rest.
+    assert!(runtime.memory_pool.reserved() - other.size() >= sorted_bytes);
+    while let Some(batch) = stream.try_next().await? {
+        output.push(batch);
+    }
+    let input = concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        concat_batches(&input.schema(), &output)?,
+        sort_batch(&input, &ordering, None)?
+    );
+    drop(stream);
     drop(sorter);
     drop(other);
     assert_eq!(runtime.memory_pool.reserved(), 0);
