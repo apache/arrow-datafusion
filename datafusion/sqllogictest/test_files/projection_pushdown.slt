@@ -2864,6 +2864,130 @@ physical_plan
 statement ok
 DROP TABLE leaf_split_mem;
 
+# A split that extracts a leaf must keep the orderings, constants and equalities
+# that an ancestor relies on. The logical rewrite would extract the leaf earlier,
+# so these queries disable it.
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query I
+COPY (SELECT value * 2 AS c, value AS a, value AS b, named_struct('v', value) AS s
+      FROM range(0, 6) ORDER BY c)
+TO 'test_files/scratch/projection_pushdown/leaf_ordered.parquet' STORED AS PARQUET;
+----
+6
+
+statement ok
+CREATE EXTERNAL TABLE leaf_ordered (c BIGINT, a BIGINT, b BIGINT, s STRUCT<v BIGINT>)
+STORED AS PARQUET LOCATION 'test_files/scratch/projection_pushdown/leaf_ordered.parquet'
+WITH ORDER (c ASC);
+
+# `c = a + b` makes the order of `c` the order of `k`, which the merge needs.
+query TT
+EXPLAIN SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b ORDER BY k LIMIT 2;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST, fetch=2
+02)--Projection: get_field(leaf_ordered.s, Utf8("v")) + Int64(1) AS l, leaf_ordered.a + leaf_ordered.b AS k
+03)----Filter: leaf_ordered.c = leaf_ordered.a + leaf_ordered.b
+04)------TableScan: leaf_ordered projection=[c, a, b, s], partial_filters=[leaf_ordered.c = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [k@1 ASC NULLS LAST], fetch=2
+02)--ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+query II
+SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b ORDER BY k LIMIT 2;
+----
+1 0
+2 2
+
+# The same for an aggregate that the order reaches through.
+query II
+SELECT k, sum(l) FROM (SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b)
+GROUP BY k ORDER BY k;
+----
+0 1
+2 2
+4 3
+6 4
+8 5
+10 6
+
+# Nothing needs the order of `k`, so the scan does not read `c`.
+query TT
+EXPLAIN SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b;
+----
+logical_plan
+01)Projection: get_field(leaf_ordered.s, Utf8("v")) + Int64(1) AS l, leaf_ordered.a + leaf_ordered.b AS k
+02)--Filter: leaf_ordered.c = leaf_ordered.a + leaf_ordered.b
+03)----TableScan: leaf_ordered projection=[c, a, b, s], partial_filters=[leaf_ordered.c = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+# A sort by another key does not need the order of `k`, so the scan does not read `c`.
+query TT
+EXPLAIN SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b ORDER BY l;
+----
+logical_plan
+01)Sort: l ASC NULLS LAST
+02)--Projection: get_field(leaf_ordered.s, Utf8("v")) + Int64(1) AS l, leaf_ordered.a + leaf_ordered.b AS k
+03)----Filter: leaf_ordered.c = leaf_ordered.a + leaf_ordered.b
+04)------TableScan: leaf_ordered projection=[c, a, b, s], partial_filters=[leaf_ordered.c = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [l@0 ASC NULLS LAST]
+02)--SortExec: expr=[l@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+# `c` makes `k` constant, so the plan sorts by `a` alone.
+query I
+COPY (SELECT column1 AS c, column2 AS a, column3 AS b, named_struct('v', column2) AS s
+      FROM VALUES (6, 5, 1), (6, 4, 2), (6, -1, 7), (6, 9, -3))
+TO 'test_files/scratch/projection_pushdown/leaf_constant.parquet' STORED AS PARQUET;
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE leaf_constant STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/leaf_constant.parquet';
+
+query TT
+EXPLAIN SELECT s['v'] + 1 AS l, a + b + 1 AS k, a FROM leaf_constant WHERE c = a + b AND c + 1 = 7 ORDER BY k, a;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST, leaf_constant.a ASC NULLS LAST
+02)--Projection: get_field(leaf_constant.s, Utf8("v")) + Int64(1) AS l, leaf_constant.a + leaf_constant.b + Int64(1) AS k, leaf_constant.a
+03)----Filter: leaf_constant.c = leaf_constant.a + leaf_constant.b AND leaf_constant.c + Int64(1) = Int64(7)
+04)------TableScan: leaf_constant projection=[c, a, b, s], partial_filters=[leaf_constant.c = leaf_constant.a + leaf_constant.b, leaf_constant.c + Int64(1) = Int64(7)]
+physical_plan
+01)SortPreservingMergeExec: [k@1 ASC NULLS LAST, a@2 ASC NULLS LAST]
+02)--SortExec: expr=[a@2 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 + 1 as k, a@1 as a]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_constant.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2 AND c@0 + 1 = 7, sort_order_for_reorder=[a@1 ASC NULLS LAST]
+
+query III
+SELECT s['v'] + 1 AS l, a + b + 1 AS k, a FROM leaf_constant WHERE c = a + b AND c + 1 = 7 ORDER BY k, a;
+----
+0 7 -1
+5 7 4
+6 7 5
+10 7 9
+
+statement ok
+DROP TABLE leaf_constant;
+
+statement ok
+DROP TABLE leaf_ordered;
+
+statement ok
+RESET datafusion.optimizer.enable_leaf_expression_pushdown;
+
 statement ok
 SET datafusion.execution.batch_size = 8192;
 
