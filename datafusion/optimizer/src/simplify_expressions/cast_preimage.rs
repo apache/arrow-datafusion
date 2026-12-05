@@ -75,7 +75,8 @@ pub(super) fn supports_cast_predicate_for_binary(
         return false;
     }
 
-    let Some((inner_expr, target_type)) = cast_input_and_type_ref(expr) else {
+    let Some((inner_expr, target_type, is_try_cast)) = cast_input_and_type_ref(expr)
+    else {
         return false;
     };
     let Expr::Literal(lit_value, _) = literal else {
@@ -84,6 +85,17 @@ pub(super) fn supports_cast_predicate_for_binary(
     let Ok(source_type) = info.get_data_type(inner_expr) else {
         return false;
     };
+
+    // A comparison rewrite can turn a TRY_CAST NULL into a Boolean for values
+    // outside the target type's range.
+    if is_try_cast
+        && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
+            &source_type,
+            target_type,
+        )
+    {
+        return false;
+    }
 
     let Ok(preimage) = cast_predicate_preimage(&source_type, target_type, op, lit_value)
     else {
@@ -98,12 +110,22 @@ pub(super) fn supports_cast_predicate_for_inlist(
     expr: &Expr,
     list: &[Expr],
 ) -> bool {
-    let Some((inner_expr, target_type)) = cast_input_and_type_ref(expr) else {
+    let Some((inner_expr, target_type, is_try_cast)) = cast_input_and_type_ref(expr)
+    else {
         return false;
     };
     let Ok(source_type) = info.get_data_type(inner_expr) else {
         return false;
     };
+
+    if is_try_cast
+        && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
+            &source_type,
+            target_type,
+        )
+    {
+        return false;
+    }
 
     // IN-list rewrites only support singleton exact cast preimages. They do
     // not use range preimages (for example timestamp precision narrowing) or
@@ -165,10 +187,13 @@ fn cast_input_and_type(cast_expr: Expr) -> Option<(Box<Expr>, DataType)> {
     }
 }
 
-fn cast_input_and_type_ref(cast_expr: &Expr) -> Option<(&Expr, &DataType)> {
+fn cast_input_and_type_ref(cast_expr: &Expr) -> Option<(&Expr, &DataType, bool)> {
     match cast_expr {
-        Expr::TryCast(TryCast { expr, field }) | Expr::Cast(Cast { expr, field }) => {
-            Some((expr.as_ref(), field.data_type()))
+        Expr::TryCast(TryCast { expr, field }) => {
+            Some((expr.as_ref(), field.data_type(), true))
+        }
+        Expr::Cast(Cast { expr, field }) => {
+            Some((expr.as_ref(), field.data_type(), false))
         }
         _ => None,
     }
@@ -402,6 +427,43 @@ mod tests {
             ],
             false,
         );
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
+    }
+
+    #[test]
+    fn test_try_cast_timestamp_widening_overflow_kept() {
+        let schema = expr_test_schema();
+        let expr = try_cast(col("ts_milli"), timestamp_nano_type())
+            .gt(lit_timestamp_nano(1_000_000_000));
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
+
+        let expr = lit_timestamp_nano(1_000_000_000)
+            .lt(try_cast(col("ts_milli"), timestamp_nano_type()));
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
+
+        let expr = in_list(
+            try_cast(col("ts_milli"), timestamp_nano_type()),
+            vec![lit_timestamp_nano(1_000_000_000)],
+            false,
+        );
+        let optimized = optimize_test(expr, &schema);
+        assert!(matches!(optimized, Expr::BinaryExpr(_)));
+        assert!(matches!(
+            optimized,
+            Expr::BinaryExpr(BinaryExpr { left, .. })
+                if matches!(*left, Expr::TryCast(_))
+        ));
+    }
+
+    #[test]
+    fn test_try_cast_decimal_overflow_kept() {
+        let schema = expr_test_schema();
+        let target_type = DataType::Decimal128(10, 2);
+        let literal = lit(ScalarValue::Decimal128(Some(400), 10, 2));
+        let expr = try_cast(col("c2"), target_type.clone()).gt(literal.clone());
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
+
+        let expr = literal.lt(try_cast(col("c2"), target_type));
         assert_eq!(optimize_test(expr.clone(), &schema), expr);
     }
 

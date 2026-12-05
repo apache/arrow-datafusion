@@ -50,10 +50,15 @@ fn try_unwrap_cast_binary(
     schema: &Schema,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     // Case 1: cast(left_expr) op literal
-    if let (Some((inner_expr, cast_type)), Some(literal)) = (
+    if let (Some((inner_expr, cast_type, is_try_cast)), Some(literal)) = (
         extract_cast_info(binary.left()),
         binary.right().downcast_ref::<Literal>(),
     ) && binary.op().supports_propagation()
+        && !(is_try_cast
+            && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
+                &inner_expr.data_type(schema)?,
+                cast_type,
+            ))
         && let Some(unwrapped) = try_unwrap_cast_comparison(
             Arc::clone(inner_expr),
             cast_type,
@@ -66,13 +71,18 @@ fn try_unwrap_cast_binary(
     }
 
     // Case 2: literal op cast(right_expr)
-    if let (Some(literal), Some((inner_expr, cast_type))) = (
+    if let (Some(literal), Some((inner_expr, cast_type, is_try_cast))) = (
         binary.left().downcast_ref::<Literal>(),
         extract_cast_info(binary.right()),
     ) {
         // For literal op cast(expr), we need to swap the operator
         if let Some(swapped_op) = binary.op().swap()
             && binary.op().supports_propagation()
+            && !(is_try_cast
+                && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
+                    &inner_expr.data_type(schema)?,
+                    cast_type,
+                ))
             && let Some(unwrapped) = try_unwrap_cast_comparison(
                 Arc::clone(inner_expr),
                 cast_type,
@@ -93,14 +103,15 @@ fn try_unwrap_cast_binary(
 /// Extract cast information from a physical expression
 ///
 /// If the expression is a CAST(expr, datatype) or TRY_CAST(expr, datatype),
-/// returns Some((inner_expr, target_datatype)). Otherwise returns None.
+/// returns the inner expression, target datatype, and whether it is TRY_CAST.
+/// Otherwise returns None.
 fn extract_cast_info(
     expr: &Arc<dyn PhysicalExpr>,
-) -> Option<(&Arc<dyn PhysicalExpr>, &DataType)> {
+) -> Option<(&Arc<dyn PhysicalExpr>, &DataType, bool)> {
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-        Some((cast.expr(), cast.cast_type()))
+        Some((cast.expr(), cast.cast_type(), false))
     } else if let Some(try_cast) = expr.downcast_ref::<TryCastExpr>() {
-        Some((try_cast.expr(), try_cast.cast_type()))
+        Some((try_cast.expr(), try_cast.cast_type(), true))
     } else {
         None
     }
@@ -415,6 +426,37 @@ mod tests {
 
         let result = unwrap_cast_in_comparison(binary_expr, &ms_schema).unwrap();
         assert!(result.transformed);
+    }
+
+    #[test]
+    fn test_no_unwrap_try_cast_timestamp_widening_overflow() {
+        let schema = timestamp_schema(TimeUnit::Millisecond);
+        let column_expr = col("ts", &schema).unwrap();
+        let cast_expr = Arc::new(TryCastExpr::new(
+            column_expr,
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ));
+        let literal_expr =
+            lit(ScalarValue::TimestampNanosecond(Some(1_000_000_000), None));
+        let binary_expr =
+            Arc::new(BinaryExpr::new(cast_expr, Operator::Gt, literal_expr));
+
+        let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+        assert!(!result.transformed);
+    }
+
+    #[test]
+    fn test_no_unwrap_try_cast_decimal_overflow() {
+        let schema = Schema::new(vec![Field::new("value", DataType::Int64, false)]);
+        let value_expr = col("value", &schema).unwrap();
+        let cast_expr =
+            Arc::new(TryCastExpr::new(value_expr, DataType::Decimal128(10, 2)));
+        let literal_expr = lit(ScalarValue::Decimal128(Some(400), 10, 2));
+        let binary_expr =
+            Arc::new(BinaryExpr::new(cast_expr, Operator::Gt, literal_expr));
+
+        let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+        assert!(!result.transformed);
     }
 
     #[test]

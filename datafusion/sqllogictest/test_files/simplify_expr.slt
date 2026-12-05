@@ -495,10 +495,9 @@ physical_plan
 statement ok
 drop table decimal_negative_scale;
 
-# Integer -> decimal scale-up is admitted by the same type-based rule: the
-# rewrite compares the integer column directly, so a source value that Arrow's
-# strict cast rejects (and TRY_CAST renders NULL) simply fails the predicate
-# instead of raising an error.
+# Strict integer -> decimal casts may still unwrap because a failed cast raises
+# an error. TRY_CAST must remain intact when the decimal target cannot represent
+# the full integer range, so overflow continues to produce NULL.
 statement ok
 create table int_prices(v int) as values (4), (2147483647), (-2000000000), (NULL);
 
@@ -513,11 +512,9 @@ select v, try_cast(v as decimal(10,2)) as d from int_prices order by v nulls las
 2147483647 NULL
 NULL NULL
 
-# Newly admitted overflow policy: the strict comparison compares the integer
-# column directly, so the rows whose cast would overflow are TRUE/FALSE instead
-# of a cast error. The TRY_CAST comparison is rewritten the same way and so no
-# longer NULL for those rows; only the NULL source row stays NULL. A plain
-# TRY_CAST projection above still yields NULL, since it is not a comparison.
+# The strict comparison compares the integer column directly, so the row whose
+# cast would overflow is TRUE/FALSE instead of a cast error. TRY_CAST preserves
+# NULL-on-overflow, including inside a comparison.
 query BBB
 select
   cast(v as decimal(10,2)) > cast(4 as decimal(10,2)) as strict_gt,
@@ -526,9 +523,9 @@ select
     from cast(null as decimal(10,2)) as try_distinct
 from int_prices order by v nulls last;
 ----
+false NULL false
 false false true
-false false true
-true true true
+true NULL false
 NULL NULL false
 
 query I
@@ -549,8 +546,51 @@ physical_plan
 statement ok
 drop table int_prices;
 
-# A narrowing TRY_CAST yields NULL on overflow, so it must not be unwrapped.
-# (A TRY_CAST to an overflowing decimal still is, by design; see above.)
+# BIGINT -> DECIMAL overflow must stay NULL in both projection and comparison.
+statement ok
+create table try_cast_decimal_overflow as values (5::bigint), (999999999999::bigint);
+
+query IRB
+select column1, try_cast(column1 as decimal(10,2)) as c,
+  try_cast(column1 as decimal(10,2)) > cast(4 as decimal(10,2)) as try_gt
+from try_cast_decimal_overflow order by column1;
+----
+5 5.00 true
+999999999999 NULL NULL
+
+query I
+select column1 from try_cast_decimal_overflow
+where try_cast(column1 as decimal(10,2)) > cast(4 as decimal(10,2));
+----
+5
+
+statement ok
+drop table try_cast_decimal_overflow;
+
+# Timestamp widening can overflow the nanosecond range; comparisons must
+# preserve the NULL produced by TRY_CAST.
+statement ok
+create table try_cast_timestamp_overflow as
+select arrow_cast(v, 'Timestamp(s)') as t
+from (values (0), (20000000000)) as x(v);
+
+query B
+select try_cast(t as timestamp(9)) > timestamp '1970-01-01 00:00:01'
+from try_cast_timestamp_overflow order by t;
+----
+false
+NULL
+
+query P
+select t from try_cast_timestamp_overflow
+where try_cast(t as timestamp(9)) > timestamp '1970-01-01 00:00:01';
+----
+
+statement ok
+drop table try_cast_timestamp_overflow;
+
+# Narrowing and overflow-prone TRY_CAST expressions remain intact so NULL on
+# overflow propagates through comparisons and IN predicates.
 # See https://github.com/apache/datafusion/issues/24702
 statement ok
 create table try_cast_narrowing as values (5::bigint), (9999999999::bigint);
