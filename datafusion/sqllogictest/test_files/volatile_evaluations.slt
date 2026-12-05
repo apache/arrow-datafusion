@@ -160,9 +160,8 @@ SELECT evaluations();
 ----
 10
 
-# https://github.com/apache/datafusion/issues/25329
-# Known bug: in a Filter, leaf extraction copies the call into the extracted
-# `get_field`, so it is evaluated two times. The count must be 10.
+# https://github.com/apache/datafusion/issues/25329: in a Filter, leaf
+# extraction must not copy the call into the extracted `get_field`.
 query I
 SELECT count(*) FROM (SELECT named_struct('x', a, 'y', a) AS s FROM t)
 WHERE counted_immutable(s) IS NOT NULL AND counted_immutable(s)['x'] > 5;
@@ -172,7 +171,7 @@ WHERE counted_immutable(s) IS NOT NULL AND counted_immutable(s)['x'] > 5;
 query I
 SELECT evaluations();
 ----
-20
+10
 
 statement ok
 DROP TABLE t;
