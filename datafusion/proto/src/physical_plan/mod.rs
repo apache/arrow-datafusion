@@ -2017,21 +2017,15 @@ impl ExecutionPlanEncode for ConverterPlanEncoder<'_> {
     // Bytes-only function serde. `(!buf.is_empty()).then_some(buf)` preserves the
     // existing `fun_definition` wire semantics (empty payload == encode-by-name).
     fn encode_udf(&self, udf: &ScalarUDF) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![];
-        self.codec.try_encode_udf(udf, &mut buf)?;
-        Ok((!buf.is_empty()).then_some(buf))
+        Ok(to_proto::encode_scalar_udf(udf, self.codec)?.0)
     }
 
     fn encode_udaf(&self, udaf: &AggregateUDF) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![];
-        self.codec.try_encode_udaf(udaf, &mut buf)?;
-        Ok((!buf.is_empty()).then_some(buf))
+        Ok(to_proto::encode_aggregate_udf(udaf, self.codec)?.0)
     }
 
     fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![];
-        self.codec.try_encode_udwf(udwf, &mut buf)?;
-        Ok((!buf.is_empty()).then_some(buf))
+        Ok(to_proto::encode_window_udf(udwf, self.codec)?.0)
     }
 }
 
