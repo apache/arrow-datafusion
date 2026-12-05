@@ -586,6 +586,38 @@ impl Unparser<'_> {
         }
     }
 
+    fn union_input_to_sql(&self, input: &LogicalPlan) -> Result<SetExpr> {
+        let mut input_query = Some(QueryBuilder::default());
+        let body = self.select_to_sql_expr(input, &mut input_query)?;
+        let Some(mut input_query) = input_query.filter(QueryBuilder::has_modifiers)
+        else {
+            return Ok(body);
+        };
+        // There are modifiers, we need to wrap in parentheses
+        let query = Box::new(input_query.body(Box::new(body)).build()?);
+        if self.dialect.supports_parenthesized_set_operands() {
+            return Ok(SetExpr::Query(query));
+        }
+        // Parentheses are not supported, fall back to a derived table
+        let alias = self
+            .dialect
+            .requires_derived_table_alias()
+            .then(|| self.new_table_alias("derived_union_input".to_string(), vec![]));
+        let mut derived = DerivedRelationBuilder::default();
+        derived.lateral(false).alias(alias).subquery(query);
+        let mut relation = RelationBuilder::default();
+        relation.derived(derived);
+        let mut from = TableWithJoinsBuilder::default();
+        from.relation(relation);
+        let mut select = SelectBuilder::default();
+        select
+            .projection(vec![ast::SelectItem::Wildcard(
+                ast::WildcardAdditionalOptions::default(),
+            )])
+            .push_from(from);
+        Ok(SetExpr::Select(Box::new(select.build()?)))
+    }
+
     fn derive(
         &self,
         plan: &LogicalPlan,
@@ -1761,10 +1793,12 @@ impl Unparser<'_> {
                     );
                 }
 
+                // Each input with modifiers gets its own query so that its ORDER BY and LIMIT
+                // stay inside its parentheses instead of applying to the union.
                 let input_exprs: Vec<SetExpr> = union
                     .inputs
                     .iter()
-                    .map(|input| self.select_to_sql_expr(input, query))
+                    .map(|input| self.union_input_to_sql(input))
                     .collect::<Result<Vec<_>>>()?;
 
                 assert_or_internal_err!(

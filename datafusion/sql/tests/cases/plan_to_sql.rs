@@ -729,6 +729,47 @@ fn roundtrip_statement_with_dialect_8() -> Result<(), DataFusionError> {
     Ok(())
 }
 
+#[test]
+fn roundtrip_union_input_keeps_its_order_by_and_limit() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT j1_id FROM j1 UNION ALL (SELECT j2_id FROM j2 ORDER BY j2_id LIMIT 1)",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT j1.j1_id FROM j1 UNION ALL (SELECT j2.j2_id FROM j2 ORDER BY j2.j2_id ASC NULLS LAST LIMIT 1)",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "(SELECT j1_id FROM j1 ORDER BY j1_id LIMIT 1) UNION ALL SELECT j2_id FROM j2 ORDER BY j1_id LIMIT 5",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"(SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 1) UNION ALL SELECT j2.j2_id FROM j2 ORDER BY j1_id ASC NULLS LAST LIMIT 5",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT * FROM (SELECT j1_id FROM j1 UNION ALL (SELECT j2_id FROM j2 ORDER BY j2_id LIMIT 1)) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT s.j1_id FROM (SELECT j1.j1_id FROM j1 UNION ALL (SELECT j2.j2_id FROM j2 ORDER BY j2.j2_id ASC NULLS LAST LIMIT 1)) AS s",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT j1_id FROM j1 UNION ALL (SELECT j2_id FROM j2 OFFSET 3)",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT j1.j1_id FROM j1 UNION ALL (SELECT j2.j2_id FROM j2 OFFSET 3)",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "(SELECT j1_id FROM j1 UNION ALL SELECT j2_id FROM j2 ORDER BY j1_id LIMIT 1) UNION ALL SELECT j1_id FROM j1",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"(SELECT j1.j1_id FROM j1 UNION ALL SELECT j2.j2_id FROM j2 ORDER BY j1_id ASC NULLS LAST LIMIT 1) UNION ALL SELECT j1.j1_id FROM j1",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT j1_id FROM j1 UNION ALL (SELECT j2_id FROM j2 ORDER BY j2_id LIMIT 1)",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: SqliteDialect {},
+        expected: @"SELECT `j1`.`j1_id` FROM `j1` UNION ALL SELECT * FROM (SELECT `j2`.`j2_id` FROM `j2` ORDER BY `j2`.`j2_id` ASC NULLS LAST LIMIT 1)",
+    );
+    Ok(())
+}
+
 // Test query with derived tables that put distinct,sort,limit on the wrong level
 #[test]
 fn roundtrip_statement_with_dialect_9() -> Result<(), DataFusionError> {
