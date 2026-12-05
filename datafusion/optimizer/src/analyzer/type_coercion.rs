@@ -224,6 +224,11 @@ fn analyze_internal(
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
+    /// Bottom-up stack of coerced child expression types populated during
+    /// `TreeNode::rewrite` so nested coercions do not repeatedly walk subtrees.
+    type_stack: Vec<DataType>,
+    /// Indices into `type_stack` marking the start of each active node's children.
+    frame_starts: Vec<usize>,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -233,6 +238,8 @@ impl<'a> TypeCoercionRewriter<'a> {
         Self {
             schema,
             session_time_zone: None,
+            type_stack: Vec::new(),
+            frame_starts: Vec::new(),
         }
     }
 
@@ -470,6 +477,51 @@ impl<'a> TypeCoercionRewriter<'a> {
         }
     }
 
+    fn coerce_binary_op_with_types(
+        &self,
+        left: (Expr, &DataType),
+        op: Operator,
+        right: (Expr, &DataType),
+    ) -> Result<(Expr, Expr, DataType, DataType)> {
+        let (left, left_data_type) = left;
+        let (right, right_data_type) = right;
+        let (left_type, right_type) =
+            BinaryTypeCoercer::new(left_data_type, &op, right_data_type)
+                .with_session_time_zone(self.session_time_zone)
+                .get_input_types()?;
+        let left_cast_ok = can_cast_types(left_data_type, &left_type);
+        let right_cast_ok = can_cast_types(right_data_type, &right_type);
+
+        // handle special cases for
+        // * Date +/- int => Date
+        // * Date + time => Timestamp
+        let left_expr = if !left_cast_ok {
+            Self::coerce_date_time_math_op(
+                left,
+                &op,
+                left_data_type,
+                &left_type,
+                &right_type,
+            )?
+        } else {
+            cast_expr_with_known_type(left, left_data_type, &left_type, self.schema)?
+        };
+
+        let right_expr = if !right_cast_ok {
+            Self::coerce_date_time_math_op(
+                right,
+                &op,
+                right_data_type,
+                &right_type,
+                &left_type,
+            )?
+        } else {
+            cast_expr_with_known_type(right, right_data_type, &right_type, self.schema)?
+        };
+
+        Ok((left_expr, right_expr, left_type, right_type))
+    }
+
     fn coerce_binary_op(
         &self,
         left: Expr,
@@ -480,40 +532,11 @@ impl<'a> TypeCoercionRewriter<'a> {
     ) -> Result<(Expr, Expr)> {
         let left_data_type = left.get_type(left_schema)?;
         let right_data_type = right.get_type(right_schema)?;
-        let (left_type, right_type) =
-            BinaryTypeCoercer::new(&left_data_type, &op, &right_data_type)
-                .with_session_time_zone(self.session_time_zone)
-                .get_input_types()?;
-        let left_cast_ok = can_cast_types(&left_data_type, &left_type);
-        let right_cast_ok = can_cast_types(&right_data_type, &right_type);
-
-        // handle special cases for
-        // * Date +/- int => Date
-        // * Date + time => Timestamp
-        let left_expr = if !left_cast_ok {
-            Self::coerce_date_time_math_op(
-                left,
-                &op,
-                &left_data_type,
-                &left_type,
-                &right_type,
-            )?
-        } else {
-            left.cast_to(&left_type, left_schema)?
-        };
-
-        let right_expr = if !right_cast_ok {
-            Self::coerce_date_time_math_op(
-                right,
-                &op,
-                &right_data_type,
-                &right_type,
-                &left_type,
-            )?
-        } else {
-            right.cast_to(&right_type, right_schema)?
-        };
-
+        let (left_expr, right_expr, _, _) = self.coerce_binary_op_with_types(
+            (left, &left_data_type),
+            op,
+            (right, &right_data_type),
+        )?;
         Ok((left_expr, right_expr))
     }
 
@@ -632,40 +655,110 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// have the same physical string type.
     fn coerce_like_operands(
         &self,
-        expr: Expr,
-        pattern: Expr,
+        expr: (Expr, &DataType),
+        pattern: (Expr, &DataType),
         coercion: fn(&DataType, &DataType) -> Option<DataType>,
         op_name: &str,
         preserve_utf8_dictionary: bool,
     ) -> Result<(Box<Expr>, Box<Expr>)> {
-        let left_type = expr.get_type(self.schema)?;
-        let right_type = pattern.get_type(self.schema)?;
-        let coerced_type = coercion(&left_type, &right_type).ok_or_else(|| {
+        let (expr, left_type) = expr;
+        let (pattern, right_type) = pattern;
+        let coerced_type = coercion(left_type, right_type).ok_or_else(|| {
             plan_datafusion_err!(
                 "There isn't a common type to coerce {left_type} and {right_type} in {op_name} expression"
             )
         })?;
         let expr = match left_type {
             DataType::Dictionary(_, inner)
-                if preserve_utf8_dictionary && *inner == DataType::Utf8 =>
+                if preserve_utf8_dictionary && **inner == DataType::Utf8 =>
             {
                 Box::new(expr)
             }
-            _ => Box::new(expr.cast_to(&coerced_type, self.schema)?),
+            _ => Box::new(cast_expr_with_known_type(
+                expr,
+                left_type,
+                &coerced_type,
+                self.schema,
+            )?),
         };
-        let pattern = Box::new(pattern.cast_to(&coerced_type, self.schema)?);
+        let pattern = Box::new(cast_expr_with_known_type(
+            pattern,
+            right_type,
+            &coerced_type,
+            self.schema,
+        )?);
         Ok((expr, pattern))
+    }
+
+    fn take_child_types(&mut self, base: Option<usize>) -> Vec<DataType> {
+        match base {
+            Some(b) if self.type_stack.len() >= b => self.type_stack.drain(b..).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn resolve_child_type(
+        &self,
+        expr: &Expr,
+        known: Option<DataType>,
+    ) -> Result<DataType> {
+        match known {
+            Some(dt) => Ok(dt),
+            None => expr.get_type(self.schema),
+        }
+    }
+}
+
+fn cast_expr_with_known_type(
+    expr: Expr,
+    this_type: &DataType,
+    cast_to_type: &DataType,
+    schema: &DFSchema,
+) -> Result<Expr> {
+    if this_type == cast_to_type {
+        return Ok(expr);
+    }
+
+    let can_cast = match (this_type, cast_to_type) {
+        (DataType::Struct(_), DataType::Struct(_)) => true,
+        _ => can_cast_types(this_type, cast_to_type),
+    };
+
+    if can_cast {
+        match expr {
+            Expr::ScalarSubquery(subquery) => {
+                Ok(Expr::ScalarSubquery(cast_subquery(subquery, cast_to_type)?))
+            }
+            _ => Ok(Expr::Cast(Cast::new(Box::new(expr), cast_to_type.clone()))),
+        }
+    } else {
+        // Defer to `cast_to` error path when types unexpectedly cannot be cast
+        let _ = schema;
+        plan_err!("Cannot automatically convert {this_type} to {cast_to_type}")
     }
 }
 
 impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
     type Node = Expr;
 
+    fn f_down(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        if self.frame_starts.is_empty() {
+            self.type_stack.clear();
+        }
+        self.frame_starts.push(self.type_stack.len());
+        Ok(Transformed::no(expr))
+    }
+
     fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
-        match expr {
-            Expr::Unnest(_) => not_impl_err!(
-                "Unnest should be rewritten to LogicalPlan::Unnest before type coercion"
-            ),
+        let base = self.frame_starts.pop();
+        let mut child_types = self.take_child_types(base);
+
+        let (transformed, result_type): (Transformed<Expr>, DataType) = match expr {
+            Expr::Unnest(_) => {
+                return not_impl_err!(
+                    "Unnest should be rewritten to LogicalPlan::Unnest before type coercion"
+                );
+            }
             Expr::ScalarSubquery(Subquery {
                 subquery,
                 outer_ref_columns,
@@ -677,11 +770,15 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.session_time_zone,
                 )?
                 .data;
-                Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
-                    subquery: Arc::new(new_plan),
-                    outer_ref_columns,
-                    spans,
-                })))
+                let result_type = new_plan.schema().field(0).data_type().clone();
+                (
+                    Transformed::yes(Expr::ScalarSubquery(Subquery {
+                        subquery: Arc::new(new_plan),
+                        outer_ref_columns,
+                        spans,
+                    })),
+                    result_type,
+                )
             }
             Expr::Exists(Exists { subquery, negated }) => {
                 let new_plan = analyze_internal(
@@ -690,20 +787,24 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.session_time_zone,
                 )?
                 .data;
-                Ok(Transformed::yes(Expr::Exists(Exists {
-                    subquery: Subquery {
-                        subquery: Arc::new(new_plan),
-                        outer_ref_columns: subquery.outer_ref_columns,
-                        spans: subquery.spans,
-                    },
-                    negated,
-                })))
+                (
+                    Transformed::yes(Expr::Exists(Exists {
+                        subquery: Subquery {
+                            subquery: Arc::new(new_plan),
+                            outer_ref_columns: subquery.outer_ref_columns,
+                            spans: subquery.spans,
+                        },
+                        negated,
+                    })),
+                    DataType::Boolean,
+                )
             }
             Expr::InSubquery(InSubquery {
                 expr,
                 subquery,
                 negated,
             }) => {
+                let known_expr_type = child_types.pop();
                 let new_plan = analyze_internal(
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
@@ -728,14 +829,18 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                             self.schema,
                             self.session_time_zone,
                         )?;
-                        Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
-                            Box::new(expr),
-                            subquery,
-                            negated,
-                        ))))
+                        (
+                            Transformed::yes(Expr::InSubquery(InSubquery::new(
+                                Box::new(expr),
+                                subquery,
+                                negated,
+                            ))),
+                            DataType::Boolean,
+                        )
                     }
                     expr => {
-                        let expr_type = expr.get_type(self.schema)?;
+                        let expr_type =
+                            self.resolve_child_type(&expr, known_expr_type)?;
                         let subquery_type =
                             new_subquery.subquery.schema().field(0).data_type();
                         let common_type = comparison_coercion_with_session_timezone(
@@ -746,11 +851,20 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         .ok_or(plan_datafusion_err!(
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
-                        Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
-                            Box::new(expr.cast_to(&common_type, self.schema)?),
-                            cast_subquery(new_subquery, &common_type)?,
-                            negated,
-                        ))))
+                        let casted = cast_expr_with_known_type(
+                            expr,
+                            &expr_type,
+                            &common_type,
+                            self.schema,
+                        )?;
+                        (
+                            Transformed::yes(Expr::InSubquery(InSubquery::new(
+                                Box::new(casted),
+                                cast_subquery(new_subquery, &common_type)?,
+                                negated,
+                            ))),
+                            DataType::Boolean,
+                        )
                     }
                 }
             }
@@ -760,13 +874,14 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 op,
                 quantifier,
             }) => {
+                let known_expr_type = child_types.pop();
                 let new_plan = analyze_internal(
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
                 )?
                 .data;
-                let expr_type = expr.get_type(self.schema)?;
+                let expr_type = self.resolve_child_type(&expr, known_expr_type)?;
                 let subquery_type = new_plan.schema().field(0).data_type();
                 if (expr_type.is_numeric() && subquery_type.is_string())
                     || (subquery_type.is_numeric() && expr_type.is_string())
@@ -788,47 +903,123 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     outer_ref_columns: subquery.outer_ref_columns,
                     spans: subquery.spans,
                 };
-                Ok(Transformed::yes(Expr::SetComparison(SetComparison::new(
-                    Box::new(expr.cast_to(&common_type, self.schema)?),
-                    cast_subquery(new_subquery, &common_type)?,
-                    op,
-                    quantifier,
-                ))))
+                let casted = cast_expr_with_known_type(
+                    *expr,
+                    &expr_type,
+                    &common_type,
+                    self.schema,
+                )?;
+                (
+                    Transformed::yes(Expr::SetComparison(SetComparison::new(
+                        Box::new(casted),
+                        cast_subquery(new_subquery, &common_type)?,
+                        op,
+                        quantifier,
+                    ))),
+                    DataType::Boolean,
+                )
             }
-            Expr::Not(expr) => Ok(Transformed::yes(not(get_casted_expr_for_bool_op(
-                *expr,
-                self.schema,
-            )?))),
-            Expr::IsTrue(expr) => Ok(Transformed::yes(is_true(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-            ))),
-            Expr::IsNotTrue(expr) => Ok(Transformed::yes(is_not_true(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-            ))),
-            Expr::IsFalse(expr) => Ok(Transformed::yes(is_false(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-            ))),
-            Expr::IsNotFalse(expr) => Ok(Transformed::yes(is_not_false(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-            ))),
-            Expr::IsUnknown(expr) => Ok(Transformed::yes(is_unknown(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-            ))),
-            Expr::IsNotUnknown(expr) => Ok(Transformed::yes(is_not_unknown(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-            ))),
+            Expr::Not(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(not(get_casted_expr_for_bool_op_with_type(
+                        *expr,
+                        &left_type,
+                        self.schema,
+                    )?)),
+                    DataType::Boolean,
+                )
+            }
+            Expr::IsTrue(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(is_true(get_casted_expr_for_bool_op_with_type(
+                        *expr,
+                        &left_type,
+                        self.schema,
+                    )?)),
+                    DataType::Boolean,
+                )
+            }
+            Expr::IsNotTrue(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(is_not_true(get_casted_expr_for_bool_op_with_type(
+                        *expr,
+                        &left_type,
+                        self.schema,
+                    )?)),
+                    DataType::Boolean,
+                )
+            }
+            Expr::IsFalse(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(is_false(get_casted_expr_for_bool_op_with_type(
+                        *expr,
+                        &left_type,
+                        self.schema,
+                    )?)),
+                    DataType::Boolean,
+                )
+            }
+            Expr::IsNotFalse(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(is_not_false(
+                        get_casted_expr_for_bool_op_with_type(
+                            *expr,
+                            &left_type,
+                            self.schema,
+                        )?,
+                    )),
+                    DataType::Boolean,
+                )
+            }
+            Expr::IsUnknown(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(is_unknown(get_casted_expr_for_bool_op_with_type(
+                        *expr,
+                        &left_type,
+                        self.schema,
+                    )?)),
+                    DataType::Boolean,
+                )
+            }
+            Expr::IsNotUnknown(expr) => {
+                let known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, known)?;
+                (
+                    Transformed::yes(is_not_unknown(
+                        get_casted_expr_for_bool_op_with_type(
+                            *expr,
+                            &left_type,
+                            self.schema,
+                        )?,
+                    )),
+                    DataType::Boolean,
+                )
+            }
             Expr::Negative(expr) => {
-                let data_type = expr.get_type(self.schema)?;
+                let known = child_types.pop();
+                let data_type = self.resolve_child_type(&expr, known)?;
                 if data_type.is_null()
                     || is_signed_numeric(&data_type)
                     || is_interval(&data_type)
                     || is_timestamp(&data_type)
                 {
-                    Ok(Transformed::no(Expr::Negative(expr)))
+                    (Transformed::no(Expr::Negative(expr)), data_type)
                 } else {
-                    plan_err!(
+                    return plan_err!(
                         "Negation only supports numeric, interval and timestamp types"
-                    )
+                    );
                 }
             }
             Expr::Like(Like {
@@ -838,21 +1029,28 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 escape_char,
                 case_insensitive,
             }) => {
+                let pattern_known = child_types.pop();
+                let expr_known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, expr_known)?;
+                let right_type = self.resolve_child_type(&pattern, pattern_known)?;
                 let op_name = if case_insensitive { "ILIKE" } else { "LIKE" };
                 let (expr, pattern) = self.coerce_like_operands(
-                    *expr,
-                    *pattern,
+                    (*expr, &left_type),
+                    (*pattern, &right_type),
                     like_coercion,
                     op_name,
                     true,
                 )?;
-                Ok(Transformed::yes(Expr::Like(Like::new(
-                    negated,
-                    expr,
-                    pattern,
-                    escape_char,
-                    case_insensitive,
-                ))))
+                (
+                    Transformed::yes(Expr::Like(Like::new(
+                        negated,
+                        expr,
+                        pattern,
+                        escape_char,
+                        case_insensitive,
+                    ))),
+                    DataType::Boolean,
+                )
             }
             Expr::SimilarTo(Like {
                 negated,
@@ -861,33 +1059,53 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 escape_char,
                 case_insensitive,
             }) => {
+                let pattern_known = child_types.pop();
+                let expr_known = child_types.pop();
+                let left_type = self.resolve_child_type(&expr, expr_known)?;
+                let right_type = self.resolve_child_type(&pattern, pattern_known)?;
                 // `SIMILAR TO` is planned as a regex operator, so its operands
                 // must be coerced to a common string type using the same
                 // coercion rules as the physical regex operators. Otherwise
                 // mismatched operand types panic during execution.
                 let (expr, pattern) = self.coerce_like_operands(
-                    *expr,
-                    *pattern,
+                    (*expr, &left_type),
+                    (*pattern, &right_type),
                     regex_coercion,
                     "SIMILAR TO",
                     false,
                 )?;
-                Ok(Transformed::yes(Expr::SimilarTo(Like::new(
-                    negated,
-                    expr,
-                    pattern,
-                    escape_char,
-                    case_insensitive,
-                ))))
+                (
+                    Transformed::yes(Expr::SimilarTo(Like::new(
+                        negated,
+                        expr,
+                        pattern,
+                        escape_char,
+                        case_insensitive,
+                    ))),
+                    DataType::Boolean,
+                )
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let (left, right) =
-                    self.coerce_binary_op(*left, self.schema, op, *right, self.schema)?;
-                Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(left),
-                    op,
-                    Box::new(right),
-                ))))
+                let right_known = child_types.pop();
+                let left_known = child_types.pop();
+                let left_data_type = self.resolve_child_type(&left, left_known)?;
+                let right_data_type = self.resolve_child_type(&right, right_known)?;
+                let (left, right, left_type, right_type) = self
+                    .coerce_binary_op_with_types(
+                        (*left, &left_data_type),
+                        op,
+                        (*right, &right_data_type),
+                    )?;
+                let result_type = BinaryTypeCoercer::new(&left_type, &op, &right_type)
+                    .get_result_type()?;
+                (
+                    Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(left),
+                        op,
+                        Box::new(right),
+                    ))),
+                    result_type,
+                )
             }
             Expr::Between(Between {
                 expr,
@@ -895,8 +1113,11 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 low,
                 high,
             }) => {
-                let expr_type = expr.get_type(self.schema)?;
-                let low_type = low.get_type(self.schema)?;
+                let high_known = child_types.pop();
+                let low_known = child_types.pop();
+                let expr_known = child_types.pop();
+                let expr_type = self.resolve_child_type(&expr, expr_known)?;
+                let low_type = self.resolve_child_type(&low, low_known)?;
                 let low_coerced_type = comparison_coercion_with_session_timezone(
                     &expr_type,
                     &low_type,
@@ -907,34 +1128,60 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         "Failed to coerce types {expr_type} and {low_type} in BETWEEN expression"
                     )
                 })?;
-                let high_type = high.get_type(self.schema)?;
+                let high_type = self.resolve_child_type(&high, high_known)?;
                 let coercion_type = comparison_coercion_with_session_timezone(
                     &low_coerced_type,
                     &high_type,
                     self.session_time_zone,
                 )
-                    .ok_or_else(|| {
-                        internal_datafusion_err!(
-                            "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
-                        )
-                    })?;
-                Ok(Transformed::yes(Expr::Between(Between::new(
-                    Box::new(expr.cast_to(&coercion_type, self.schema)?),
-                    negated,
-                    Box::new(low.cast_to(&coercion_type, self.schema)?),
-                    Box::new(high.cast_to(&coercion_type, self.schema)?),
-                ))))
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
+                    )
+                })?;
+                (
+                    Transformed::yes(Expr::Between(Between::new(
+                        Box::new(cast_expr_with_known_type(
+                            *expr,
+                            &expr_type,
+                            &coercion_type,
+                            self.schema,
+                        )?),
+                        negated,
+                        Box::new(cast_expr_with_known_type(
+                            *low,
+                            &low_type,
+                            &coercion_type,
+                            self.schema,
+                        )?),
+                        Box::new(cast_expr_with_known_type(
+                            *high,
+                            &high_type,
+                            &coercion_type,
+                            self.schema,
+                        )?),
+                    ))),
+                    DataType::Boolean,
+                )
             }
             Expr::InList(InList {
                 expr,
                 list,
                 negated,
             }) => {
-                let expr_data_type = expr.get_type(self.schema)?;
-                let list_data_types = list
-                    .iter()
-                    .map(|list_expr| list_expr.get_type(self.schema))
-                    .collect::<Result<Vec<_>>>()?;
+                let (expr_data_type, list_data_types) =
+                    if child_types.len() == 1 + list.len() {
+                        let mut iter = child_types.into_iter();
+                        let expr_dt = iter.next().unwrap();
+                        (expr_dt, iter.collect::<Vec<_>>())
+                    } else {
+                        let expr_dt = expr.get_type(self.schema)?;
+                        let list_dts = list
+                            .iter()
+                            .map(|list_expr| list_expr.get_type(self.schema))
+                            .collect::<Result<Vec<_>>>()?;
+                        (expr_dt, list_dts)
+                    };
                 let result_type = list_data_types.iter().try_fold(
                     expr_data_type.clone(),
                     |coerced_type, list_data_type| {
@@ -946,31 +1193,50 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     },
                 );
                 match result_type {
-                    None => plan_err!(
-                        "Can not find compatible types to compare {expr_data_type} with [{}]",
-                        list_data_types.iter().join(", ")
-                    ),
+                    None => {
+                        return plan_err!(
+                            "Can not find compatible types to compare {expr_data_type} with [{}]",
+                            list_data_types.iter().join(", ")
+                        );
+                    }
                     Some(coerced_type) => {
-                        // find the coerced type
-                        let cast_expr = expr.cast_to(&coerced_type, self.schema)?;
+                        let cast_expr = cast_expr_with_known_type(
+                            *expr,
+                            &expr_data_type,
+                            &coerced_type,
+                            self.schema,
+                        )?;
                         let cast_list_expr = list
                             .into_iter()
-                            .map(|list_expr| {
-                                list_expr.cast_to(&coerced_type, self.schema)
+                            .zip(list_data_types)
+                            .map(|(list_expr, list_dt)| {
+                                cast_expr_with_known_type(
+                                    list_expr,
+                                    &list_dt,
+                                    &coerced_type,
+                                    self.schema,
+                                )
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(Transformed::yes(Expr::InList(InList::new(
-                            Box::new(cast_expr),
-                            cast_list_expr,
-                            negated,
-                        ))))
+                        (
+                            Transformed::yes(Expr::InList(InList::new(
+                                Box::new(cast_expr),
+                                cast_list_expr,
+                                negated,
+                            ))),
+                            DataType::Boolean,
+                        )
                     }
                 }
             }
             Expr::Case(case) => {
-                let case =
-                    coerce_case_expression(case, self.schema, self.session_time_zone)?;
-                Ok(Transformed::yes(Expr::Case(case)))
+                let (case, result_type) = coerce_case_expression_with_types(
+                    case,
+                    &child_types,
+                    self.schema,
+                    self.session_time_zone,
+                )?;
+                (Transformed::yes(Expr::Case(case)), result_type)
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
                 let new_expr = coerce_scalar_function_arguments_for_signature(
@@ -978,9 +1244,10 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     func.as_ref(),
                 )?;
-                Ok(Transformed::yes(Expr::ScalarFunction(
-                    ScalarFunction::new_udf(func, new_expr),
-                )))
+                let coerced =
+                    Expr::ScalarFunction(ScalarFunction::new_udf(func, new_expr));
+                let result_type = coerced.get_type(self.schema)?;
+                (Transformed::yes(coerced), result_type)
             }
             Expr::AggregateFunction(expr::AggregateFunction {
                 func,
@@ -1001,16 +1268,16 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .transpose()?
                     .map(Box::new);
 
-                Ok(Transformed::yes(Expr::AggregateFunction(
-                    expr::AggregateFunction::new_udf(
-                        func,
-                        new_expr,
-                        distinct,
-                        filter,
-                        order_by,
-                        null_treatment,
-                    ),
-                )))
+                let coerced = Expr::AggregateFunction(expr::AggregateFunction::new_udf(
+                    func,
+                    new_expr,
+                    distinct,
+                    filter,
+                    order_by,
+                    null_treatment,
+                ));
+                let result_type = coerced.get_type(self.schema)?;
+                (Transformed::yes(coerced), result_type)
             }
             Expr::WindowFunction(window_fun) => {
                 let WindowFunction {
@@ -1055,7 +1322,8 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         distinct,
                     },
                 });
-                Ok(Transformed::yes(new_expr))
+                let result_type = new_expr.get_type(self.schema)?;
+                (Transformed::yes(new_expr), result_type)
             }
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
                 let current_fields = args
@@ -1082,25 +1350,64 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     })
                     .collect::<Result<_>>()?;
 
-                Ok(Transformed::yes(Expr::HigherOrderFunction(
-                    HigherOrderFunction::new(func, new_args),
-                )))
+                let coerced =
+                    Expr::HigherOrderFunction(HigherOrderFunction::new(func, new_args));
+                let result_type = coerced.get_type(self.schema)?;
+                (Transformed::yes(coerced), result_type)
             }
 
-            Expr::Alias(_)
-            | Expr::Column(_)
-            | Expr::ScalarVariable(_, _)
-            | Expr::Literal(_, _)
-            | Expr::IsNotNull(_)
-            | Expr::IsNull(_)
-            | Expr::Cast(_)
-            | Expr::TryCast(_)
-            | Expr::GroupingSet(_)
-            | Expr::Placeholder(_)
-            | Expr::OuterReferenceColumn(_, _)
-            | Expr::Lambda(_)
-            | Expr::LambdaVariable(_) => Ok(Transformed::no(expr)),
+            Expr::Alias(ref alias) => {
+                let known = child_types.pop();
+                let result_type = self.resolve_child_type(&alias.expr, known)?;
+                (Transformed::no(expr), result_type)
+            }
+            Expr::Column(ref c) => {
+                let result_type =
+                    datafusion_common::ExprSchema::data_type(self.schema, c)?.clone();
+                (Transformed::no(expr), result_type)
+            }
+            Expr::ScalarVariable(ref field, _)
+            | Expr::OuterReferenceColumn(ref field, _) => {
+                let result_type = field.data_type().clone();
+                (Transformed::no(expr), result_type)
+            }
+            Expr::Literal(ref l, _) => {
+                let result_type = l.data_type();
+                (Transformed::no(expr), result_type)
+            }
+            Expr::IsNotNull(_) | Expr::IsNull(_) => {
+                (Transformed::no(expr), DataType::Boolean)
+            }
+            Expr::Cast(Cast { ref field, .. })
+            | Expr::TryCast(datafusion_expr::TryCast { ref field, .. }) => {
+                let result_type = field.data_type().clone();
+                (Transformed::no(expr), result_type)
+            }
+            Expr::GroupingSet(_) => (Transformed::no(expr), DataType::Null),
+            Expr::Placeholder(expr::Placeholder { ref field, .. }) => {
+                let result_type = field
+                    .as_ref()
+                    .map_or(DataType::Null, |f| f.data_type().clone());
+                (Transformed::no(expr), result_type)
+            }
+            Expr::LambdaVariable(expr::LambdaVariable { ref field, .. }) => {
+                let result_type = field
+                    .as_ref()
+                    .map_or(DataType::Null, |f| f.data_type().clone());
+                (Transformed::no(expr), result_type)
+            }
+            Expr::Lambda(_) => {
+                let result_type = expr.get_type(self.schema)?;
+                (Transformed::no(expr), result_type)
+            }
+        };
+
+        if let Some(b) = base {
+            self.type_stack.truncate(b);
+            self.type_stack.push(result_type);
         }
+
+        Ok(transformed)
     }
 }
 
@@ -1375,11 +1682,14 @@ fn coerce_window_frame(
 
 // Support the `IsTrue` `IsNotTrue` `IsFalse` `IsNotFalse` type coercion.
 // The above op will be rewrite to the binary op when creating the physical op.
-fn get_casted_expr_for_bool_op(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    let left_type = expr.get_type(schema)?;
-    BinaryTypeCoercer::new(&left_type, &Operator::IsDistinctFrom, &DataType::Boolean)
+fn get_casted_expr_for_bool_op_with_type(
+    expr: Expr,
+    left_type: &DataType,
+    schema: &DFSchema,
+) -> Result<Expr> {
+    BinaryTypeCoercer::new(left_type, &Operator::IsDistinctFrom, &DataType::Boolean)
         .get_input_types()?;
-    expr.cast_to(&DataType::Boolean, schema)
+    cast_expr_with_known_type(expr, left_type, &DataType::Boolean, schema)
 }
 
 /// Returns `expressions` coerced to types compatible with
@@ -1465,11 +1775,23 @@ fn coerce_scalar_function_argument(
     Expr::Literal(value, metadata).cast_to(data_type, schema)
 }
 
+#[cfg(test)]
 fn coerce_case_expression(
     case: Case,
     schema: &DFSchema,
     session_time_zone: Option<&str>,
 ) -> Result<Case> {
+    let (coerced, _) =
+        coerce_case_expression_with_types(case, &[], schema, session_time_zone)?;
+    Ok(coerced)
+}
+
+fn coerce_case_expression_with_types(
+    case: Case,
+    child_types: &[DataType],
+    schema: &DFSchema,
+    session_time_zone: Option<&str>,
+) -> Result<(Case, DataType)> {
     // Given expressions like:
     //
     // CASE a1
@@ -1500,32 +1822,61 @@ fn coerce_case_expression(
     // Note that case-when and when-boolean expression coercions are mutually exclusive
     // Only one or the other can occur for a case expression, whilst then-else expression coercion will always occur
 
+    let expected_children = case.expr.is_some() as usize
+        + case.when_then_expr.len() * 2
+        + case.else_expr.is_some() as usize;
+    let use_cached = child_types.len() == expected_children;
+    let mut idx = 0;
+    let mut next_cached = || {
+        let dt = child_types[idx].clone();
+        idx += 1;
+        dt
+    };
+
     // prepare types
     let case_type = case
         .expr
         .as_ref()
-        .map(|expr| expr.get_type(schema))
+        .map(|expr| {
+            if use_cached {
+                Ok(next_cached())
+            } else {
+                expr.get_type(schema)
+            }
+        })
         .transpose()?;
-    let then_types = case
-        .when_then_expr
-        .iter()
-        .map(|(_when, then)| then.get_type(schema))
-        .collect::<Result<Vec<_>>>()?;
+
+    let mut when_types = Vec::with_capacity(case.when_then_expr.len());
+    let mut then_types = Vec::with_capacity(case.when_then_expr.len());
+    for (when, then) in &case.when_then_expr {
+        when_types.push(if use_cached {
+            next_cached()
+        } else {
+            when.get_type(schema)?
+        });
+        then_types.push(if use_cached {
+            next_cached()
+        } else {
+            then.get_type(schema)?
+        });
+    }
+
     let else_type = case
         .else_expr
         .as_ref()
-        .map(|expr| expr.get_type(schema))
+        .map(|expr| {
+            if use_cached {
+                Ok(next_cached())
+            } else {
+                expr.get_type(schema)
+            }
+        })
         .transpose()?;
 
     // find common coercible types
     let case_when_coerce_type = case_type
         .as_ref()
         .map(|case_type| {
-            let when_types = case
-                .when_then_expr
-                .iter()
-                .map(|(when, _then)| when.get_type(schema))
-                .collect::<Result<Vec<_>>>()?;
             let coerced_type = when_types.iter().try_fold(
                 case_type.clone(),
                 |coerced_type, when_type| {
@@ -1548,7 +1899,7 @@ fn coerce_case_expression(
     let then_else_coerce_type =
         get_coerce_type_for_case_expression(&then_types, else_type.as_ref()).ok_or_else(
             || {
-                if let Some(else_type) = else_type {
+                if let Some(else_type) = else_type.as_ref() {
                     plan_datafusion_err!(
                         "Failed to coerce then ({}) and else ({else_type}) \
                          to common types in CASE WHEN expression",
@@ -1568,34 +1919,56 @@ fn coerce_case_expression(
     let case_expr = case
         .expr
         .zip(case_when_coerce_type.as_ref())
-        .map(|(case_expr, coercible_type)| case_expr.cast_to(coercible_type, schema))
+        .zip(case_type.as_ref())
+        .map(|((case_expr, coercible_type), orig_type)| {
+            cast_expr_with_known_type(*case_expr, orig_type, coercible_type, schema)
+        })
         .transpose()?
         .map(Box::new);
     let when_then = case
         .when_then_expr
         .into_iter()
-        .map(|(when, then)| {
+        .zip(when_types.iter().zip(then_types.iter()))
+        .map(|((when, then), (orig_when_type, orig_then_type))| {
             let when_type = case_when_coerce_type.as_ref().unwrap_or(&DataType::Boolean);
-            let when = when.cast_to(when_type, schema).map_err(|e| {
-                DataFusionError::Context(
-                    format!(
-                        "WHEN expressions in CASE couldn't be \
-                         converted to common type ({when_type})"
-                    ),
-                    Box::new(e),
-                )
-            })?;
-            let then = then.cast_to(&then_else_coerce_type, schema)?;
+            let when =
+                cast_expr_with_known_type(*when, orig_when_type, when_type, schema)
+                    .map_err(|e| {
+                        DataFusionError::Context(
+                            format!(
+                                "WHEN expressions in CASE couldn't be \
+                             converted to common type ({when_type})"
+                            ),
+                            Box::new(e),
+                        )
+                    })?;
+            let then = cast_expr_with_known_type(
+                *then,
+                orig_then_type,
+                &then_else_coerce_type,
+                schema,
+            )?;
             Ok((Box::new(when), Box::new(then)))
         })
         .collect::<Result<Vec<_>>>()?;
     let else_expr = case
         .else_expr
-        .map(|expr| expr.cast_to(&then_else_coerce_type, schema))
+        .zip(else_type.as_ref())
+        .map(|(expr, orig_else_type)| {
+            cast_expr_with_known_type(
+                *expr,
+                orig_else_type,
+                &then_else_coerce_type,
+                schema,
+            )
+        })
         .transpose()?
         .map(Box::new);
 
-    Ok(Case::new(case_expr, when_then, else_expr))
+    Ok((
+        Case::new(case_expr, when_then, else_expr),
+        then_else_coerce_type,
+    ))
 }
 
 /// Get a common schema that is compatible with all inputs of UNION.
@@ -3651,5 +4024,69 @@ mod test {
           EmptyRelation: rows=0
         "#,
         )
+    }
+
+    #[test]
+    fn deep_binary_expr_chain_coercion() -> Result<()> {
+        // Run with an explicit stack so unoptimized Windows debug frames can
+        // traverse a 1,000-node tree without enabling `recursive_protection`.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> Result<()> {
+                let base = empty_with_type(DataType::Float64);
+                let schema = base.schema();
+
+                let mut expr = col("a");
+                for _ in 0..1000 {
+                    expr = Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(expr),
+                        Operator::Plus,
+                        Box::new(lit(1_i64)),
+                    ));
+                }
+
+                let mut rewriter = TypeCoercionRewriter::new(schema);
+                let rewritten = expr.rewrite(&mut rewriter)?.data;
+                assert_eq!(rewritten.get_type(schema)?, DataType::Float64);
+
+                let mut cur = &rewritten;
+                let mut depth = 0usize;
+                while let Expr::BinaryExpr(bin) = cur {
+                    assert_eq!(
+                        *bin.right,
+                        Expr::Cast(datafusion_expr::Cast::new(
+                            Box::new(lit(1_i64)),
+                            DataType::Float64
+                        ))
+                    );
+                    depth += 1;
+                    cur = &bin.left;
+                }
+                assert_eq!(depth, 1000);
+                assert_eq!(*cur, col("a"));
+                Ok(())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn direct_f_up_without_f_down_falls_back_cleanly() -> Result<()> {
+        use datafusion_common::tree_node::TreeNodeRewriter;
+
+        let base = empty_with_type(DataType::Float64);
+        let schema = base.schema();
+        let mut rewriter = TypeCoercionRewriter::new(schema);
+
+        let expr = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(col("a")),
+            Operator::Plus,
+            Box::new(lit(1_i64)),
+        ));
+        let transformed = rewriter.f_up(expr)?;
+        assert!(transformed.transformed);
+        assert_eq!(transformed.data.get_type(schema)?, DataType::Float64);
+        Ok(())
     }
 }
