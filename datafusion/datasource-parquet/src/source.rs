@@ -15,6 +15,7 @@ use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use crate::schema_coercion::dictionary_reads_enabled;
+use crate::statistics_expr::ArrowStatisticsResolver;
 use arrow_schema::Fields;
 use arrow_schema::extension::ExtensionType;
 use arrow_schema::{DataType, Field};
@@ -827,6 +828,7 @@ impl FileSource for ParquetSource {
                     if let Some(pruning_predicate) = build_pruning_predicates(
                         Some(predicate),
                         self.table_schema.table_schema(),
+                        ArrowStatisticsResolver::new(self.table_schema.table_schema()),
                         &predicate_creation_errors,
                         self.max_in_list_size(),
                     ) {

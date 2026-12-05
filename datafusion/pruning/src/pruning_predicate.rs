@@ -7,7 +7,7 @@
 //!
 //! [`Expr`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.Expr.html
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::in_list::{SetMembership, unwrap_scalar};
 use crate::key_range_bitmap_expr::KeyRangeBitmapPruningExpr;
@@ -26,16 +26,19 @@ use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
+use crate::{ColumnResolver, PruningStatisticsSource, StatisticsResolver};
 use datafusion_common::error::Result;
 use datafusion_common::tree_node::{TransformedResult, TreeNodeRecursion};
-use datafusion_common::{_internal_datafusion_err, Column, assert_eq_or_internal_err};
+use datafusion_common::{_internal_datafusion_err, assert_eq_or_internal_err};
 use datafusion_common::{
-    ScalarValue, internal_datafusion_err, plan_datafusion_err, plan_err,
+    Column, ScalarValue, internal_datafusion_err, plan_datafusion_err, plan_err,
     tree_node::{Transformed, TreeNode},
 };
 use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
+use datafusion_physical_expr::utils::{
+    ExprLiteralGuarantee, Guarantee, LiteralGuarantee,
+};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::joins::HashTableLookupExpr;
@@ -352,15 +355,23 @@ use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 /// [small materialized aggregates]: https://www.vldb.org/conf/1998/p476.pdf
 /// [zone maps]: https://dl.acm.org/doi/10.1007/978-3-642-03730-6_10
 /// [data skipping]: https://dl.acm.org/doi/10.1145/2588555.2610515
+///
+/// # Targets
+///
+/// `T` names the statistics of one expression of the predicate. The default
+/// is [`Column`]: the predicate reads the statistics of columns from a
+/// [`PruningStatistics`]. To read the statistics of other expressions, give
+/// the builder a [`StatisticsResolver`], see
+/// [`PruningPredicateBuilder::with_resolver`].
 #[derive(Debug, Clone)]
-pub struct PruningPredicate {
+pub struct PruningPredicate<T = Column> {
     /// The input schema against which the predicate will be evaluated
     schema: SchemaRef,
     /// A min/max pruning predicate (rewritten in terms of column min/max
     /// values, which are supplied by statistics)
     predicate_expr: Arc<dyn PhysicalExpr>,
     /// Description of which statistics are required to evaluate `predicate_expr`
-    required_columns: RequiredColumns,
+    required_columns: RequiredColumns<T>,
     /// Original physical predicate from which this predicate expr is derived
     /// (required for serialization)
     orig_expr: Arc<dyn PhysicalExpr>,
@@ -368,7 +379,11 @@ pub struct PruningPredicate {
     /// evaluate to `true`.
     ///
     /// See [`PruningPredicate::literal_guarantees`] for more details.
-    literal_guarantees: Vec<LiteralGuarantee>,
+    target_literal_guarantees: Vec<ExprLiteralGuarantee<T>>,
+    /// The column form of `target_literal_guarantees`, for
+    /// [`PruningPredicate::literal_guarantees`]. Built on first use, so that a
+    /// predicate built for each file does not copy the literals.
+    literal_guarantees: OnceLock<Vec<LiteralGuarantee>>,
     /// Maximum IN-list size used to build this predicate.
     max_in_list_size: usize,
     /// Whether its logical inverse can safely prove every row matches.
@@ -411,20 +426,52 @@ pub fn build_pruning_predicate(
 ///  - [`Self::try_build`]: returns a raw `Result<PruningPredicate>` for
 ///    callers that want to surface errors themselves.
 ///
-#[derive(Default)]
-pub struct PruningPredicateBuilder<'a> {
+pub struct PruningPredicateBuilder<'a, R = ColumnResolver> {
     file_schema: Option<SchemaRef>,
     error_counter: Option<&'a Count>,
     max_in_list_size: usize,
+    resolver: R,
 }
 
-impl<'a> PruningPredicateBuilder<'a> {
+impl Default for PruningPredicateBuilder<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PruningPredicateBuilder<'_> {
     /// Create a new builder with the default pruning predicate configuration.
     pub fn new() -> Self {
         Self {
             file_schema: None,
             error_counter: None,
             max_in_list_size: MAX_IN_LIST_SIZE,
+            resolver: ColumnResolver,
+        }
+    }
+}
+
+impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
+    /// Read the statistics of the expressions that `resolver` resolves,
+    /// instead of the statistics of columns.
+    ///
+    /// A statistics source can know the statistics of expressions other than
+    /// columns. For example, Parquet stores statistics for each field of a
+    /// struct column, so it knows the bounds of `get_field(s, 'a')`.
+    ///
+    /// The predicate stores the target that `resolver` returns for an
+    /// expression. [`PruningPredicate::prune`] then takes a
+    /// [`PruningStatisticsSource`] for that target type, and passes the target
+    /// to it. See [`StatisticsResolver`] for the rules.
+    pub fn with_resolver<R2: StatisticsResolver>(
+        self,
+        resolver: R2,
+    ) -> PruningPredicateBuilder<'a, R2> {
+        PruningPredicateBuilder {
+            file_schema: self.file_schema,
+            error_counter: self.error_counter,
+            max_in_list_size: self.max_in_list_size,
+            resolver,
         }
     }
 
@@ -481,7 +528,7 @@ impl<'a> PruningPredicateBuilder<'a> {
     pub fn build(
         self,
         predicate: Arc<dyn PhysicalExpr>,
-    ) -> Option<Arc<PruningPredicate>> {
+    ) -> Option<Arc<PruningPredicate<R::Target>>> {
         let error_counter = self.error_counter;
         match self.try_build(predicate) {
             Ok(pruning_predicate) => {
@@ -505,7 +552,7 @@ impl<'a> PruningPredicateBuilder<'a> {
     pub fn try_build(
         self,
         mut predicate: Arc<dyn PhysicalExpr>,
-    ) -> Result<PruningPredicate> {
+    ) -> Result<PruningPredicate<R::Target>> {
         let file_schema = self.file_schema.ok_or_else(|| {
             _internal_datafusion_err!(
                 "PruningPredicateBuilder requires a file schema (call `with_file_schema`)"
@@ -537,6 +584,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             schema: &file_schema,
             unhandled_hook: &unhandled_hook,
             max_in_list_size: self.max_in_list_size,
+            resolver: &self.resolver,
         };
         let predicate_expr = build_predicate_expression(
             &predicate,
@@ -548,14 +596,16 @@ impl<'a> PruningPredicateBuilder<'a> {
         // Simplify the newly created predicate to get rid of redundant casts, comparisons, etc.
         let predicate_expr =
             PhysicalExprSimplifier::new(&predicate_schema).simplify(predicate_expr)?;
-        let literal_guarantees = LiteralGuarantee::analyze(&predicate);
+        let target_literal_guarantees =
+            ExprLiteralGuarantee::analyze(&predicate, |expr| ctx.resolve(expr));
 
         Ok(PruningPredicate {
             schema: file_schema,
             predicate_expr,
             required_columns,
             orig_expr: predicate,
-            literal_guarantees,
+            target_literal_guarantees,
+            literal_guarantees: OnceLock::new(),
             max_in_list_size: self.max_in_list_size,
             can_be_inverted_for_full_match: !properties.has_filter_semantics_only,
         })
@@ -563,7 +613,8 @@ impl<'a> PruningPredicateBuilder<'a> {
 
     /// Builds the predicate that proves that every row of a container passes
     /// `predicate`. If the result prunes a container, every row of the
-    /// container passes `predicate`.
+    /// container passes `predicate`. The result reads statistics through the
+    /// resolver of this builder.
     ///
     /// Returns `Ok(None)` if no inverse can prove a full match, see
     /// [`PruningPredicate::can_be_inverted_for_full_match`].
@@ -576,18 +627,19 @@ impl<'a> PruningPredicateBuilder<'a> {
     /// rewrite(NOT predicate) OR x_null_count > 0 OR y_null_count > 0 ...
     ///  \___________________/    \________________________________/
     ///   a row can be FALSE         a row can be NULL: one term for each
-    ///                              nullable column `x`, `y` that
+    ///                              nullable input `x`, `y` that
     ///                              `rewrite(NOT predicate)` reads
     /// ```
     ///
-    /// A column that the rewrite does not read needs no term. The rewrite
+    /// An input is a column, or another expression that the resolver resolves.
+    /// An input that the rewrite does not read needs no term. The rewrite
     /// replaces a comparison that it cannot use with `true`. So it prunes a
     /// container only if the comparisons that it reads are FALSE on their own,
     /// and `FALSE AND x` is FALSE for every `x`, also for NULL.
     pub fn try_build_inverse(
         self,
         predicate: Arc<dyn PhysicalExpr>,
-    ) -> Result<Option<PruningPredicate>> {
+    ) -> Result<Option<PruningPredicate<R::Target>>> {
         let file_schema = self.file_schema.clone().ok_or_else(|| {
             _internal_datafusion_err!(
                 "PruningPredicateBuilder requires a file schema (call `with_file_schema`)"
@@ -672,7 +724,9 @@ impl PruningPredicate {
             .with_file_schema(schema)
             .try_build(expr)
     }
+}
 
+impl<T> PruningPredicate<T> {
     /// For each set of statistics, evaluates the pruning predicate
     /// and returns a `bool` with the following meaning for a
     /// all rows whose values match the statistics:
@@ -687,21 +741,25 @@ impl PruningPredicate {
     /// simplified version `b`. See [`ExprSimplifier`] to simplify expressions.
     ///
     /// [`ExprSimplifier`]: https://docs.rs/datafusion/latest/datafusion/optimizer/simplify_expressions/struct.ExprSimplifier.html
-    pub fn prune<S: PruningStatistics + ?Sized>(
+    pub fn prune<S: PruningStatisticsSource<T> + ?Sized>(
         &self,
         statistics: &S,
-    ) -> Result<Vec<bool>> {
+    ) -> Result<Vec<bool>>
+    where
+        T: std::fmt::Debug,
+    {
         let mut builder = BoolVecBuilder::new(statistics.num_containers());
 
         // Try to prove the predicate can't be true for the containers based on
         // literal guarantees
-        for literal_guarantee in &self.literal_guarantees {
-            let LiteralGuarantee {
-                column,
-                guarantee,
-                literals,
-            } = literal_guarantee;
-            if let Some(results) = statistics.contained(column, literals) {
+        for ExprLiteralGuarantee {
+            target,
+            guarantee,
+            literals,
+            ..
+        } in &self.target_literal_guarantees
+        {
+            if let Some(results) = statistics.contained(target, literals) {
                 match guarantee {
                     // `In` means the values in the column must be one of the
                     // values in the set for the predicate to evaluate to true.
@@ -759,8 +817,28 @@ impl PruningPredicate {
     /// Note that **All** `LiteralGuarantee`s must be satisfied for the
     /// expression to possibly be `true`. If any is not satisfied, the
     /// expression is guaranteed to be `null` or `false`.
+    ///
+    /// This is the column form of [`Self::target_literal_guarantees`]. It
+    /// leaves out a guarantee on an expression that is not a column. The
+    /// project plans to deprecate this method together with
+    /// [`LiteralGuarantee`]. Use [`Self::target_literal_guarantees`] in new
+    /// code.
     pub fn literal_guarantees(&self) -> &[LiteralGuarantee] {
-        &self.literal_guarantees
+        self.literal_guarantees.get_or_init(|| {
+            self.target_literal_guarantees
+                .iter()
+                .filter_map(LiteralGuarantee::try_from_expr_guarantee)
+                .collect()
+        })
+    }
+
+    /// Returns the literal guarantees that [`Self::prune`] checks with
+    /// [`PruningStatisticsSource::contained`]. Each guarantee holds the
+    /// target that `prune` passes to `contained`.
+    ///
+    /// [`Self::literal_guarantees`] is the column form of these guarantees.
+    pub fn target_literal_guarantees(&self) -> &[ExprLiteralGuarantee<T>] {
+        &self.target_literal_guarantees
     }
 
     /// Returns true if this pruning predicate can not prune anything.
@@ -770,7 +848,7 @@ impl PruningPredicate {
     ///
     /// This can happen when a predicate is simplified to a constant `true`
     pub fn always_true(&self) -> bool {
-        is_always_true(&self.predicate_expr) && self.literal_guarantees.is_empty()
+        is_always_true(&self.predicate_expr) && self.target_literal_guarantees.is_empty()
     }
 
     /// Returns the configured maximum IN-list size used to build this predicate.
@@ -785,24 +863,34 @@ impl PruningPredicate {
     }
 
     /// Changes this predicate to keep every container that can hold a NULL in
-    /// a column that the predicate reads.
-    fn keep_containers_with_nulls(&mut self) -> Result<()> {
-        let mut columns: Vec<phys_expr::Column> = vec![];
-        for (column, _, _) in self.required_columns.iter() {
-            if !columns.contains(column) {
-                columns.push(column.clone());
+    /// a column, or another expression, that the predicate reads.
+    fn keep_containers_with_nulls(&mut self) -> Result<()>
+    where
+        T: Clone,
+    {
+        let mut inputs: Vec<(Arc<dyn PhysicalExpr>, T)> = vec![];
+        for statistic in self.required_columns.iter() {
+            if !inputs.iter().any(|(expr, _)| expr == &statistic.expr) {
+                inputs.push((Arc::clone(&statistic.expr), statistic.target.clone()));
             }
         }
-        for column in columns {
-            let field = self.schema.field_with_name(column.name())?;
-            if !field.is_nullable() {
+        for (expr, target) in inputs {
+            let (name, nullable) = match expr.downcast_ref::<phys_expr::Column>() {
+                Some(column) => {
+                    let field = self.schema.field_with_name(column.name())?;
+                    (field.name().clone(), field.is_nullable())
+                }
+                // For example, a struct field can be NULL when its struct
+                // column is not nullable.
+                None => (expr.to_string(), true),
+            };
+            if !nullable {
                 continue;
             }
-            let null_count_field = Field::new(field.name(), DataType::UInt64, true);
-            let column_expr = Arc::new(column.clone()) as _;
+            let null_count_field = Field::new(name, DataType::UInt64, true);
             let null_count = self.required_columns.null_count_column_expr(
-                &column,
-                &column_expr,
+                (&expr, &target),
+                &expr,
                 &null_count_field,
             )?;
             // A missing null count makes this term NULL, which keeps the
@@ -820,11 +908,12 @@ impl PruningPredicate {
         }
         // A literal guarantee prunes a container on its own, before the
         // null count terms can keep it.
-        self.literal_guarantees.clear();
+        self.target_literal_guarantees.clear();
+        self.literal_guarantees = OnceLock::new();
         Ok(())
     }
 
-    pub fn required_columns(&self) -> &RequiredColumns {
+    pub fn required_columns(&self) -> &RequiredColumns<T> {
         &self.required_columns
     }
 
@@ -836,10 +925,11 @@ impl PruningPredicate {
     /// used in the predicate. For example, it can be used to avoid reading
     /// unneeded bloom filters (a non trivial operation).
     pub fn literal_columns(&self) -> Vec<String> {
-        let mut seen = HashSet::with_capacity(self.literal_guarantees.len());
-        self.literal_guarantees
+        let mut seen = HashSet::with_capacity(self.target_literal_guarantees.len());
+        self.target_literal_guarantees
             .iter()
-            .map(|e| &e.column.name)
+            .filter_map(|e| e.expr.downcast_ref::<phys_expr::Column>())
+            .map(|column| column.name())
             // avoid duplicates
             .filter(|name| seen.insert(*name))
             .map(|s| s.to_string())
@@ -926,7 +1016,7 @@ fn is_always_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
         .is_some_and(|l| *l.value() == ScalarValue::Boolean(Some(false)))
 }
 
-/// Describes which columns statistics are necessary to evaluate a
+/// Describes which statistics are necessary to evaluate a
 /// [`PruningPredicate`].
 ///
 /// This structure permits reading and creating the minimum number statistics,
@@ -935,27 +1025,40 @@ fn is_always_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
 ///
 /// Handles creating references to the min/max statistics
 /// for columns as well as recording which statistics are needed
-#[derive(Debug, Default, Clone)]
-pub struct RequiredColumns {
-    /// The statistics required to evaluate this predicate:
-    /// * The unqualified column in the input schema
-    /// * Statistics type (e.g. Min or Max or Null_Count)
-    /// * The field the statistics value should be placed in for
-    ///   pruning predicate evaluation (e.g. `min_value` or `max_value`)
-    columns: Vec<(phys_expr::Column, StatisticsType, Field)>,
+///
+/// `T` is the target type of the [`PruningPredicate`].
+#[derive(Debug, Clone)]
+pub struct RequiredColumns<T = Column> {
+    /// The statistics required to evaluate this predicate, in the order of the
+    /// columns of the statistics batch.
+    columns: Vec<RequiredStatistic<T>>,
 }
 
-impl RequiredColumns {
-    fn new() -> Self {
-        Self::default()
+impl Default for RequiredColumns {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    /// Returns the column of each statistic that the predicate requires, in order.
-    ///
-    /// A column appears once for each of its statistics. For example, if the
-    /// predicate requires the min and the max of `a`, `a` appears twice.
-    pub fn columns(&self) -> impl Iterator<Item = &phys_expr::Column> {
-        self.columns.iter().map(|(column, _, _)| column)
+/// One statistic that a [`PruningPredicate`] reads from the statistics source.
+#[derive(Debug, Clone)]
+pub(crate) struct RequiredStatistic<T> {
+    /// Names the statistic for the statistics source.
+    pub(crate) target: T,
+    /// The expression that the statistic describes: a column in the input
+    /// schema, or another expression that the source has statistics for.
+    /// The rewrite finds the statistic of an expression with it.
+    pub(crate) expr: Arc<dyn PhysicalExpr>,
+    /// Statistics type (e.g. Min or Max or Null_Count)
+    pub(crate) statistics_type: StatisticsType,
+    /// The field the statistics value should be placed in for
+    /// pruning predicate evaluation (e.g. `min_value` or `max_value`)
+    pub(crate) field: Field,
+}
+
+impl<T> RequiredColumns<T> {
+    fn new() -> Self {
+        Self { columns: vec![] }
     }
 
     /// Returns Some(column) if this is a single column predicate.
@@ -968,19 +1071,29 @@ impl RequiredColumns {
     /// * `true` returns None
     #[deprecated(
         since = "57.0.0",
-        note = "use `RequiredColumns::columns` and compare the columns instead"
+        note = "use `RequiredColumns::targets` and compare the targets instead"
     )]
     pub fn single_column(&self) -> Option<&phys_expr::Column> {
-        if self.columns.windows(2).all(|w| {
-            // check if all columns are the same (ignoring statistics and field)
-            let c1 = &w[0].0;
-            let c2 = &w[1].0;
-            c1 == c2
-        }) {
-            self.columns.first().map(|r| &r.0)
-        } else {
-            None
-        }
+        let (first, rest) = self.columns.split_first()?;
+        rest.iter()
+            .all(|statistic| statistic.expr.eq(&first.expr))
+            .then(|| first.expr.downcast_ref::<phys_expr::Column>())
+            .flatten()
+    }
+
+    /// Returns the expression that each required statistic describes: a
+    /// column, or another expression that the source has statistics for.
+    ///
+    /// An expression appears once for each of its statistics.
+    pub fn exprs(&self) -> impl Iterator<Item = &Arc<dyn PhysicalExpr>> {
+        self.columns.iter().map(|statistic| &statistic.expr)
+    }
+
+    /// Returns the target of each required statistic.
+    ///
+    /// A target appears once for each of its statistics.
+    pub fn targets(&self) -> impl Iterator<Item = &T> {
+        self.columns.iter().map(|statistic| &statistic.target)
     }
 
     /// Returns a schema that describes the columns required to evaluate this
@@ -993,43 +1106,31 @@ impl RequiredColumns {
         let fields = self
             .columns
             .iter()
-            .map(|(_c, _t, f)| f.clone())
+            .map(|statistic| statistic.field.clone())
             .collect::<Vec<_>>();
         Schema::new(fields)
     }
 
     /// Returns an iterator over items in columns (see doc on
     /// `self.columns` for details)
-    pub(crate) fn iter(
-        &self,
-    ) -> impl Iterator<Item = &(phys_expr::Column, StatisticsType, Field)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &RequiredStatistic<T>> {
         self.columns.iter()
     }
 
     fn find_stat_column(
         &self,
-        column: &phys_expr::Column,
+        stats_expr: &Arc<dyn PhysicalExpr>,
         statistics_type: StatisticsType,
     ) -> Option<usize> {
-        match statistics_type {
-            StatisticsType::RowCount => {
+        self.columns.iter().position(|statistic| {
+            statistic.statistics_type == statistics_type
                 // Use the first row count we find, if any
-                self.columns
-                    .iter()
-                    .enumerate()
-                    .find(|(_i, (_c, t, _f))| t == &statistics_type)
-                    .map(|(i, (_c, _t, _f))| i)
-            }
-            _ => self
-                .columns
-                .iter()
-                .enumerate()
-                .find(|(_i, (c, t, _f))| c == column && t == &statistics_type)
-                .map(|(i, (_c, _t, _f))| i),
-        }
+                && (statistics_type == StatisticsType::RowCount
+                    || &statistic.expr == stats_expr)
+        })
     }
 
-    /// Rewrites column_expr so that all appearances of column
+    /// Rewrites column_expr so that all appearances of `stats_expr`
     /// are replaced with a reference to either the min or max
     /// statistics column, while keeping track that a reference to the statistics
     /// column is required
@@ -1039,17 +1140,23 @@ impl RequiredColumns {
     /// 5` with the appropriate entry noted in self.columns
     fn stat_column_expr(
         &mut self,
-        column: &phys_expr::Column,
+        (stats_expr, target): StatisticsExpr<'_, T>,
         column_expr: &Arc<dyn PhysicalExpr>,
         field: &Field,
         stat_type: StatisticsType,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        let (idx, need_to_insert) = match self.find_stat_column(column, stat_type) {
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        T: Clone,
+    {
+        let (idx, need_to_insert) = match self.find_stat_column(stats_expr, stat_type) {
             Some(idx) => (idx, false),
             None => (self.columns.len(), true),
         };
 
-        let column_name = column.name();
+        let column_name = match stats_expr.downcast_ref::<phys_expr::Column>() {
+            Some(column) => column.name().to_string(),
+            None => stats_expr.to_string(),
+        };
         let stat_column_name = match stat_type {
             StatisticsType::Min => format!("{column_name}_min"),
             StatisticsType::Max => format!("{column_name}_max"),
@@ -1065,54 +1172,83 @@ impl RequiredColumns {
             let nullable = true;
             let stat_field =
                 Field::new(stat_column.name(), field.data_type().clone(), nullable);
-            self.columns.push((column.clone(), stat_type, stat_field));
+            self.columns.push(RequiredStatistic {
+                target: target.clone(),
+                expr: Arc::clone(stats_expr),
+                statistics_type: stat_type,
+                field: stat_field,
+            });
         }
-        rewrite_column_expr(Arc::clone(column_expr), column, &stat_column)
+        rewrite_column_expr(Arc::clone(column_expr), stats_expr, &stat_column)
     }
 
     /// rewrite col --> col_min
     fn min_column_expr(
         &mut self,
-        column: &phys_expr::Column,
+        stats_expr: StatisticsExpr<'_, T>,
         column_expr: &Arc<dyn PhysicalExpr>,
         field: &Field,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        self.stat_column_expr(column, column_expr, field, StatisticsType::Min)
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        T: Clone,
+    {
+        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::Min)
     }
 
     /// rewrite col --> col_max
     fn max_column_expr(
         &mut self,
-        column: &phys_expr::Column,
+        stats_expr: StatisticsExpr<'_, T>,
         column_expr: &Arc<dyn PhysicalExpr>,
         field: &Field,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        self.stat_column_expr(column, column_expr, field, StatisticsType::Max)
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        T: Clone,
+    {
+        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::Max)
     }
 
     /// rewrite col --> col_null_count
     fn null_count_column_expr(
         &mut self,
-        column: &phys_expr::Column,
+        stats_expr: StatisticsExpr<'_, T>,
         column_expr: &Arc<dyn PhysicalExpr>,
         field: &Field,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        self.stat_column_expr(column, column_expr, field, StatisticsType::NullCount)
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        T: Clone,
+    {
+        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::NullCount)
     }
 
     /// rewrite col --> col_row_count
     fn row_count_column_expr(
         &mut self,
-        column: &phys_expr::Column,
+        stats_expr: StatisticsExpr<'_, T>,
         column_expr: &Arc<dyn PhysicalExpr>,
         field: &Field,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        self.stat_column_expr(column, column_expr, field, StatisticsType::RowCount)
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        T: Clone,
+    {
+        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::RowCount)
     }
 }
 
+/// An expression with statistics, and the target of those statistics.
+type StatisticsExpr<'a, T> = (&'a Arc<dyn PhysicalExpr>, &'a T);
+
 impl From<Vec<(phys_expr::Column, StatisticsType, Field)>> for RequiredColumns {
     fn from(columns: Vec<(phys_expr::Column, StatisticsType, Field)>) -> Self {
+        let columns = columns
+            .into_iter()
+            .map(|(column, statistics_type, field)| RequiredStatistic {
+                target: Column::from_name(column.name()),
+                expr: Arc::new(column),
+                statistics_type,
+                field,
+            })
+            .collect();
         Self { columns }
     }
 }
@@ -1142,22 +1278,30 @@ impl From<Vec<(phys_expr::Column, StatisticsType, Field)>> for RequiredColumns {
 /// -------+--------
 ///   5    | 1000
 /// ```
-fn build_statistics_record_batch<S: PruningStatistics + ?Sized>(
+fn build_statistics_record_batch<T, S: PruningStatisticsSource<T> + ?Sized>(
     statistics: &S,
-    required_columns: &RequiredColumns,
-) -> Result<RecordBatch> {
+    required_columns: &RequiredColumns<T>,
+) -> Result<RecordBatch>
+where
+    T: std::fmt::Debug,
+{
     let mut arrays = Vec::<ArrayRef>::with_capacity(required_columns.columns.len());
     // For each needed statistics column:
-    for (column, statistics_type, stat_field) in required_columns.iter() {
-        let column = Column::from_name(column.name());
+    for RequiredStatistic {
+        target,
+        statistics_type,
+        field: stat_field,
+        ..
+    } in required_columns.iter()
+    {
         let data_type = stat_field.data_type();
 
         let num_containers = statistics.num_containers();
 
         let array = match statistics_type {
-            StatisticsType::Min => statistics.min_values(&column),
-            StatisticsType::Max => statistics.max_values(&column),
-            StatisticsType::NullCount => statistics.null_counts(&column),
+            StatisticsType::Min => statistics.min_values(target),
+            StatisticsType::Max => statistics.max_values(target),
+            StatisticsType::NullCount => statistics.null_counts(target),
             StatisticsType::RowCount => statistics.row_counts(),
         };
         let array = array.unwrap_or_else(|| new_null_array(data_type, num_containers));
@@ -1189,63 +1333,70 @@ fn build_statistics_record_batch<S: PruningStatistics + ?Sized>(
     })
 }
 
-struct PruningExpressionBuilder<'a> {
-    column: phys_expr::Column,
+struct PruningExpressionBuilder<'a, T> {
+    /// The column, or other expression, whose statistics the predicate reads
+    stats_expr: Arc<dyn PhysicalExpr>,
+    /// The target of `stats_expr`
+    target: T,
     column_expr: Arc<dyn PhysicalExpr>,
     op: Operator,
     scalar_expr: Arc<dyn PhysicalExpr>,
-    field: &'a Field,
-    required_columns: &'a mut RequiredColumns,
+    field: Field,
+    required_columns: &'a mut RequiredColumns<T>,
 }
 
-impl<'a> PruningExpressionBuilder<'a> {
-    fn try_new(
+impl<'a, T: Clone> PruningExpressionBuilder<'a, T> {
+    fn try_new<R: StatisticsResolver<Target = T>>(
         left: &'a Arc<dyn PhysicalExpr>,
         right: &'a Arc<dyn PhysicalExpr>,
-        left_columns: ColumnReferenceCount,
-        right_columns: ColumnReferenceCount,
+        left_columns: StatisticsExprCount<T>,
+        right_columns: StatisticsExprCount<T>,
         op: Operator,
-        schema: &'a SchemaRef,
-        required_columns: &'a mut RequiredColumns,
+        ctx: &PredicateBuildContext<'_, R>,
+        required_columns: &'a mut RequiredColumns<T>,
     ) -> Result<Self> {
         // find column name; input could be a more complicated expression
-        let (column_expr, scalar_expr, column, correct_operator) = match (
+        let (column_expr, scalar_expr, (stats_expr, target), correct_operator) = match (
             left_columns,
             right_columns,
         ) {
-            (ColumnReferenceCount::One(column), ColumnReferenceCount::Zero) => {
-                (left, right, column, op)
+            (StatisticsExprCount::One(column, target), StatisticsExprCount::Zero) => {
+                (left, right, (column, target), op)
             }
-            (ColumnReferenceCount::Zero, ColumnReferenceCount::One(column)) => {
-                (right, left, column, reverse_operator(op)?)
+            (StatisticsExprCount::Zero, StatisticsExprCount::One(column, target)) => {
+                (right, left, (column, target), reverse_operator(op)?)
             }
-            (ColumnReferenceCount::One(_), ColumnReferenceCount::One(_)) => {
+            (StatisticsExprCount::One(..), StatisticsExprCount::One(..)) => {
                 // both sides have one column - not supported
                 return plan_err!(
                     "Expression not supported for pruning: left has 1 column, right has 1 column"
                 );
             }
-            (ColumnReferenceCount::Zero, ColumnReferenceCount::Zero) => {
+            (StatisticsExprCount::Zero, StatisticsExprCount::Zero) => {
                 // both sides are literals - should be handled before calling try_new
                 return plan_err!(
                     "Pruning literal expressions is not supported, please call PhysicalExprSimplifier first"
                 );
             }
-            (ColumnReferenceCount::Many, _) | (_, ColumnReferenceCount::Many) => {
+            (StatisticsExprCount::Many, _) | (_, StatisticsExprCount::Many) => {
                 return plan_err!(
                     "Expression not supported for pruning: left or right has multiple columns"
                 );
             }
         };
 
-        let (column_expr, correct_operator, scalar_expr) =
-            rewrite_expr_to_prunable(column_expr, correct_operator, scalar_expr, schema)?;
-        let Some((_, field)) = schema.column_with_name(column.name()) else {
-            return plan_err!("Field not found in schema");
-        };
+        let (column_expr, correct_operator, scalar_expr) = rewrite_expr_to_prunable(
+            column_expr,
+            correct_operator,
+            scalar_expr,
+            &stats_expr,
+            ctx.schema,
+        )?;
+        let field = ctx.statistics_field(&stats_expr)?;
 
         Ok(Self {
-            column,
+            stats_expr,
+            target,
             column_expr,
             op: correct_operator,
             scalar_expr,
@@ -1263,13 +1414,19 @@ impl<'a> PruningExpressionBuilder<'a> {
     }
 
     fn min_column_expr(&mut self) -> Result<Arc<dyn PhysicalExpr>> {
-        self.required_columns
-            .min_column_expr(&self.column, &self.column_expr, self.field)
+        self.required_columns.min_column_expr(
+            (&self.stats_expr, &self.target),
+            &self.column_expr,
+            &self.field,
+        )
     }
 
     fn max_column_expr(&mut self) -> Result<Arc<dyn PhysicalExpr>> {
-        self.required_columns
-            .max_column_expr(&self.column, &self.column_expr, self.field)
+        self.required_columns.max_column_expr(
+            (&self.stats_expr, &self.target),
+            &self.column_expr,
+            &self.field,
+        )
     }
 
     /// This function is to simply retune the `null_count` physical expression no matter what the
@@ -1279,14 +1436,13 @@ impl<'a> PruningExpressionBuilder<'a> {
     ///       cast(x as int) < 10 => x_null_count,
     ///       try_cast(x as float) < 10.0 => x_null_count
     fn null_count_column_expr(&mut self) -> Result<Arc<dyn PhysicalExpr>> {
-        // Retune to [`phys_expr::Column`]
-        let column_expr = Arc::new(self.column.clone()) as _;
+        let column_expr = Arc::clone(&self.stats_expr);
 
         // null_count is DataType::UInt64, which is different from the column's data type (i.e. self.field)
         let null_count_field = &Field::new(self.field.name(), DataType::UInt64, true);
 
         self.required_columns.null_count_column_expr(
-            &self.column,
+            (&self.stats_expr, &self.target),
             &column_expr,
             null_count_field,
         )
@@ -1299,14 +1455,13 @@ impl<'a> PruningExpressionBuilder<'a> {
     ///       cast(x as int) < 10 => x_row_count,
     ///       try_cast(x as float) < 10.0 => x_row_count
     fn row_count_column_expr(&mut self) -> Result<Arc<dyn PhysicalExpr>> {
-        // Retune to [`phys_expr::Column`]
-        let column_expr = Arc::new(self.column.clone()) as _;
+        let column_expr = Arc::clone(&self.stats_expr);
 
         // row_count is DataType::UInt64, which is different from the column's data type (i.e. self.field)
         let row_count_field = &Field::new(self.field.name(), DataType::UInt64, true);
 
         self.required_columns.row_count_column_expr(
-            &self.column,
+            (&self.stats_expr, &self.target),
             &column_expr,
             row_count_field,
         )
@@ -1325,17 +1480,20 @@ impl<'a> PruningExpressionBuilder<'a> {
 /// 6. `try_cast(can_prunable_expr) > 10`
 ///
 /// More rewrite rules are still in progress.
+///
+/// `stats_expr` is the one expression in `column_expr` that has statistics.
 fn rewrite_expr_to_prunable(
     column_expr: &PhysicalExprRef,
     op: Operator,
     scalar_expr: &PhysicalExprRef,
+    stats_expr: &PhysicalExprRef,
     schema: &Schema,
 ) -> Result<(PhysicalExprRef, Operator, PhysicalExprRef)> {
     if !is_compare_op(op) {
         return plan_err!("rewrite_expr_to_prunable only support compare expression");
     }
 
-    if column_expr.downcast_ref::<phys_expr::Column>().is_some() {
+    if column_expr == stats_expr {
         // `col op lit()`
         Ok((Arc::clone(column_expr), op, Arc::clone(scalar_expr)))
     } else if let Some(cast) = column_expr.downcast_ref::<phys_expr::CastExpr>() {
@@ -1345,6 +1503,7 @@ fn rewrite_expr_to_prunable(
             cast.cast_type(),
             op,
             scalar_expr,
+            stats_expr,
             schema,
         )?;
         let left = Arc::new(phys_expr::CastExpr::new_with_target_field(
@@ -1364,6 +1523,7 @@ fn rewrite_expr_to_prunable(
             try_cast.cast_type(),
             op,
             scalar_expr,
+            stats_expr,
             schema,
         )?;
         let left = Arc::new(phys_expr::TryCastExpr::new(
@@ -1374,7 +1534,7 @@ fn rewrite_expr_to_prunable(
     } else if let Some(neg) = column_expr.downcast_ref::<phys_expr::NegativeExpr>() {
         // `-col > lit()`  --> `col < -lit()`
         let (left, op, right) =
-            rewrite_expr_to_prunable(neg.arg(), op, scalar_expr, schema)?;
+            rewrite_expr_to_prunable(neg.arg(), op, scalar_expr, stats_expr, schema)?;
         let right = Arc::new(phys_expr::NegativeExpr::new(right));
         Ok((left, reverse_operator(op)?, right))
     } else if let Some(not) = column_expr.downcast_ref::<phys_expr::NotExpr>() {
@@ -1390,7 +1550,7 @@ fn rewrite_expr_to_prunable(
                 "Not with operator other than Eq / NotEq / IsDistinctFrom / IsNotDistinctFrom is not supported"
             );
         }
-        if not.arg().downcast_ref::<phys_expr::Column>().is_some() {
+        if not.arg() == stats_expr {
             let left = Arc::clone(not.arg());
             let right = Arc::new(phys_expr::NotExpr::new(Arc::clone(scalar_expr)));
             Ok((left, reverse_operator(op)?, right))
@@ -1407,10 +1567,11 @@ fn rewrite_cast_child_to_prunable(
     cast_type: &DataType,
     op: Operator,
     scalar_expr: &PhysicalExprRef,
+    stats_expr: &PhysicalExprRef,
     schema: &Schema,
 ) -> Result<(PhysicalExprRef, Operator, PhysicalExprRef)> {
     verify_support_type_for_prune(&cast_child_expr.data_type(schema)?, cast_type)?;
-    rewrite_expr_to_prunable(cast_child_expr, op, scalar_expr, schema)
+    rewrite_expr_to_prunable(cast_child_expr, op, scalar_expr, stats_expr, schema)
 }
 
 fn is_compare_op(op: Operator) -> bool {
@@ -1456,16 +1617,14 @@ fn verify_support_type_for_prune(from_type: &DataType, to_type: &DataType) -> Re
     }
 }
 
-/// replaces a column with an old name with a new name in an expression
+/// Replaces every appearance of `old` in `e` with the column `column_new`
 fn rewrite_column_expr(
     e: Arc<dyn PhysicalExpr>,
-    column_old: &phys_expr::Column,
+    old: &Arc<dyn PhysicalExpr>,
     column_new: &phys_expr::Column,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     e.transform(|expr| {
-        if let Some(column) = expr.downcast_ref::<phys_expr::Column>()
-            && column == column_old
-        {
+        if &expr == old {
             return Ok(Transformed::yes(Arc::new(column_new.clone())));
         }
 
@@ -1486,16 +1645,16 @@ fn reverse_operator(op: Operator) -> Result<Operator> {
 /// expression in terms of the min and max that will evaluate to true
 /// if the column may contain values, and false if definitely does not
 /// contain values
-fn build_single_column_expr(
-    column: &phys_expr::Column,
-    schema: &Schema,
-    required_columns: &mut RequiredColumns,
+fn build_single_column_expr<R: StatisticsResolver>(
+    column: StatisticsExpr<'_, R::Target>,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Target>,
     is_not: bool, // if true, treat as !col
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let field = schema.field_with_name(column.name()).ok()?;
+    let field = &ctx.statistics_field(column.0).ok()?;
 
     if *field.data_type() == DataType::Boolean {
-        let col_ref = Arc::new(column.clone()) as _;
+        let col_ref = Arc::clone(column.0);
 
         let min = required_columns
             .min_column_expr(column, &col_ref, field)
@@ -1531,22 +1690,23 @@ fn build_single_column_expr(
 /// The pruning expression evaluates to true ONLY if the column definitely CONTAINS
 /// at least one NULL value.  In this case we can know that `IS NOT NULL` can not be true and
 /// thus can prune the row group / value
-fn build_is_null_column_expr(
+fn build_is_null_column_expr<R: StatisticsResolver>(
     expr: &Arc<dyn PhysicalExpr>,
-    schema: &Schema,
-    required_columns: &mut RequiredColumns,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Target>,
     with_not: bool,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    if let Some(col) = expr.downcast_ref::<phys_expr::Column>() {
-        let field = schema.field_with_name(col.name()).ok()?;
+    if let Some(target) = ctx.resolve(expr) {
+        let field = ctx.statistics_field(expr).ok()?;
+        let stats_expr = (expr, &target);
 
         let null_count_field = &Field::new(field.name(), DataType::UInt64, true);
         if with_not {
             if let Ok(row_count_expr) =
-                required_columns.row_count_column_expr(col, expr, null_count_field)
+                required_columns.row_count_column_expr(stats_expr, expr, null_count_field)
             {
                 required_columns
-                    .null_count_column_expr(col, expr, null_count_field)
+                    .null_count_column_expr(stats_expr, expr, null_count_field)
                     .map(|null_count_column_expr| {
                         // IsNotNull(column) => null_count != row_count
                         Arc::new(phys_expr::BinaryExpr::new(
@@ -1561,7 +1721,7 @@ fn build_is_null_column_expr(
             }
         } else {
             required_columns
-                .null_count_column_expr(col, expr, null_count_field)
+                .null_count_column_expr(stats_expr, expr, null_count_field)
                 .map(|null_count_column_expr| {
                     // IsNull(column) => null_count > 0
                     Arc::new(phys_expr::BinaryExpr::new(
@@ -1597,12 +1757,12 @@ impl CompactInListDomain {
 /// Statistics expressions for `column`: its min, its max, and "not every row is
 /// NULL". Appends to `required_columns`, rolling the appends back if any part
 /// cannot be built, since [`RequiredColumns::stat_column_expr`] only appends.
-fn min_max_non_null_exprs(
-    column: &phys_expr::Column,
+fn min_max_non_null_exprs<R: StatisticsResolver>(
+    column: StatisticsExpr<'_, R::Target>,
     column_expr: &Arc<dyn PhysicalExpr>,
     field: &Field,
-    schema: &Schema,
-    required_columns: &mut RequiredColumns,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Target>,
 ) -> Option<(PhysicalExprRef, PhysicalExprRef, PhysicalExprRef)> {
     let appended = required_columns.columns.len();
     let statistics = (|| {
@@ -1612,14 +1772,9 @@ fn min_max_non_null_exprs(
         let max = required_columns
             .max_column_expr(column, column_expr, field)
             .ok()?;
-        // A cast on `column_expr` (widening it towards min/max's target type)
-        // does not affect nullability, so check it on the bare column beneath.
-        let bare_expr = match column_expr.downcast_ref::<phys_expr::CastExpr>() {
-            Some(cast) => cast.expr(),
-            None => column_expr,
-        };
-        let non_null =
-            build_is_null_column_expr(bare_expr, schema, required_columns, true)?;
+        // A cast around `column` in `column_expr` does not change which rows
+        // are NULL, so check the nullability of `column` itself.
+        let non_null = build_is_null_column_expr(column.0, ctx, required_columns, true)?;
         Some((min, max, non_null))
     })();
     if statistics.is_none() {
@@ -1632,10 +1787,10 @@ fn min_max_non_null_exprs(
 /// build side pushed down as an opaque hash-table lookup): tests container
 /// min/max stats against the build side's key-range bitmap, which is fixed size
 /// and built once with the join's hash table.
-fn build_hash_lookup_pruning_expr(
+fn build_hash_lookup_pruning_expr<R: StatisticsResolver>(
     lookup: &HashTableLookupExpr,
-    schema: &Schema,
-    required_columns: &mut RequiredColumns,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Target>,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     let bitmap = Arc::clone(lookup.pruning_bitmap()?);
     let on_columns = lookup.children();
@@ -1645,20 +1800,24 @@ fn build_hash_lookup_pruning_expr(
     // The schema adapter often wraps the column in a same-type or widening cast
     // (a nullable table column over a REQUIRED file column, or a narrower file
     // type). `stat_column_expr` rewrites only the inner `Column`, keeping it.
-    let column = match column_expr.downcast_ref::<phys_expr::CastExpr>() {
-        Some(cast) => {
-            let column = cast.expr().downcast_ref::<phys_expr::Column>()?;
-            let from = schema.fields().get(column.index())?.data_type();
-            cast.is_bigger_cast(from).then_some(column)?
+    let (column, cast, target) = match ctx.resolve(column_expr) {
+        Some(target) => (column_expr, None, target),
+        None => {
+            let cast = column_expr.downcast_ref::<phys_expr::CastExpr>()?;
+            (cast.expr(), Some(cast), ctx.resolve(cast.expr())?)
         }
-        None => column_expr.downcast_ref::<phys_expr::Column>()?,
     };
-    let field = schema.fields().get(column.index())?;
-    if field.name() != column.name() {
+    let field = ctx.statistics_field(column).ok()?;
+    if cast.is_some_and(|cast| !cast.is_bigger_cast(field.data_type())) {
         return None;
     }
-    let (min, max, non_null) =
-        min_max_non_null_exprs(column, column_expr, field, schema, required_columns)?;
+    let (min, max, non_null) = min_max_non_null_exprs(
+        (column, &target),
+        column_expr,
+        &field,
+        ctx,
+        required_columns,
+    )?;
     Some(Arc::new(phys_expr::BinaryExpr::new(
         non_null,
         Operator::And,
@@ -1681,10 +1840,10 @@ fn build_hash_lookup_pruning_expr(
 /// A NULL list member makes `NOT IN` and an all-NULL `IN` list never TRUE. For
 /// other `IN` lists, NULL does not change which rows can make the predicate TRUE,
 /// but prevents inversion from proving that a container is fully matched.
-fn build_compact_in_list_expr(
+fn build_compact_in_list_expr<R: StatisticsResolver>(
     in_list: &phys_expr::InListExpr,
-    schema: &Schema,
-    required_columns: &mut RequiredColumns,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Target>,
     properties: &mut PruningExpressionProperties,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     let membership = if in_list.negated() {
@@ -1692,15 +1851,13 @@ fn build_compact_in_list_expr(
     } else {
         SetMembership::In
     };
-    let column = in_list.expr().downcast_ref::<phys_expr::Column>()?;
-    let field = schema.fields().get(column.index())?;
+    let column = in_list.expr();
+    let target = ctx.resolve(column)?;
+    let field = &ctx.statistics_field(column).ok()?;
     let data_type = match field.data_type() {
         DataType::Dictionary(_, value) => value.as_ref(),
         data_type => data_type,
     };
-    if field.name() != column.name() {
-        return None;
-    }
     let mut domain = if data_type.is_string() {
         CompactInListDomain::String(Vec::with_capacity(in_list.list().len()))
     } else if matches!(
@@ -1742,8 +1899,13 @@ fn build_compact_in_list_expr(
             Some(false),
         ))));
     }
-    let (min, max, non_null) =
-        min_max_non_null_exprs(column, in_list.expr(), field, schema, required_columns)?;
+    let (min, max, non_null) = min_max_non_null_exprs(
+        (column, &target),
+        in_list.expr(),
+        field,
+        ctx,
+        required_columns,
+    )?;
     let may_match = match domain {
         CompactInListDomain::String(values) => {
             Arc::new(StringInListPruningExpr::new(membership, min, max, values))
@@ -1841,6 +2003,7 @@ impl PredicateRewriter {
             schema: &schema,
             unhandled_hook: &self.unhandled_hook,
             max_in_list_size: self.max_in_list_size,
+            resolver: &ColumnResolver,
         };
         build_predicate_expression(expr, &ctx, &mut required_columns, &mut properties)
     }
@@ -1848,14 +2011,40 @@ impl PredicateRewriter {
 
 /// The settings that do not change while [`build_predicate_expression`]
 /// rewrites one predicate.
-#[derive(Clone, Copy)]
-struct PredicateBuildContext<'a> {
+struct PredicateBuildContext<'a, R> {
     /// The schema of the predicate
     schema: &'a SchemaRef,
     /// Rewrites the predicates that pruning cannot use
     unhandled_hook: &'a Arc<dyn UnhandledPredicateHook>,
     /// The largest `IN (...)` list that pruning uses
     max_in_list_size: usize,
+    /// See [`PruningPredicateBuilder::with_resolver`]
+    resolver: &'a R,
+}
+
+impl<R: StatisticsResolver> PredicateBuildContext<'_, R> {
+    /// Returns the target of `expr` if the predicate reads the statistics of
+    /// `expr` as a whole.
+    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<R::Target> {
+        self.resolver.resolve(expr)
+    }
+
+    /// Returns a field with the type of the values of the statistics
+    /// expression `expr`.
+    fn statistics_field(&self, expr: &Arc<dyn PhysicalExpr>) -> Result<Field> {
+        match expr.downcast_ref::<phys_expr::Column>() {
+            // A statistics source identifies a column by its name.
+            Some(column) => match self.schema.column_with_name(column.name()) {
+                Some((_, field)) => Ok(field.clone()),
+                None => plan_err!("Field not found in schema"),
+            },
+            None => Ok(Field::new(
+                expr.to_string(),
+                expr.data_type(self.schema)?,
+                true,
+            )),
+        }
+    }
 }
 
 /// Translate logical filter expression into pruning predicate
@@ -1870,17 +2059,19 @@ struct PredicateBuildContext<'a> {
 /// pruning. Large literal lists of supported ordered types use a compact
 /// representation for both `IN` and `NOT IN`; unsupported lists use per-value
 /// checks. Longer lists fall back to `unhandled_hook`.
-fn build_predicate_expression(
+fn build_predicate_expression<R: StatisticsResolver>(
     expr: &Arc<dyn PhysicalExpr>,
-    ctx: &PredicateBuildContext,
-    required_columns: &mut RequiredColumns,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Target>,
     properties: &mut PruningExpressionProperties,
 ) -> Arc<dyn PhysicalExpr> {
     let PredicateBuildContext {
         schema,
         unhandled_hook,
         max_in_list_size,
-    } = *ctx;
+        ..
+    } = ctx;
+    let max_in_list_size = *max_in_list_size;
     if is_always_false(expr) {
         // Shouldn't return `unhandled_hook.handle(expr)`
         // Because it will transfer false to true.
@@ -1888,27 +2079,27 @@ fn build_predicate_expression(
     }
     // predicate expression can only be a binary expression
     if let Some(is_null) = expr.downcast_ref::<phys_expr::IsNullExpr>() {
-        return build_is_null_column_expr(is_null.arg(), schema, required_columns, false)
+        return build_is_null_column_expr(is_null.arg(), ctx, required_columns, false)
             .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
     if let Some(is_not_null) = expr.downcast_ref::<phys_expr::IsNotNullExpr>() {
-        return build_is_null_column_expr(
-            is_not_null.arg(),
-            schema,
-            required_columns,
-            true,
-        )
-        .unwrap_or_else(|| unhandled_hook.handle(expr));
+        return build_is_null_column_expr(is_not_null.arg(), ctx, required_columns, true)
+            .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
-    if let Some(col) = expr.downcast_ref::<phys_expr::Column>() {
-        return build_single_column_expr(col, schema, required_columns, false)
+    if let Some(target) = ctx.resolve(expr) {
+        return build_single_column_expr((expr, &target), ctx, required_columns, false)
             .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
     if let Some(not) = expr.downcast_ref::<phys_expr::NotExpr>() {
         // match !col (don't do so recursively)
-        if let Some(col) = not.arg().downcast_ref::<phys_expr::Column>() {
-            return build_single_column_expr(col, schema, required_columns, true)
-                .unwrap_or_else(|| unhandled_hook.handle(expr));
+        if let Some(target) = ctx.resolve(not.arg()) {
+            return build_single_column_expr(
+                (not.arg(), &target),
+                ctx,
+                required_columns,
+                true,
+            )
+            .unwrap_or_else(|| unhandled_hook.handle(expr));
         } else {
             return unhandled_hook.handle(expr);
         }
@@ -1921,7 +2112,7 @@ fn build_predicate_expression(
         if in_list.list().len() > MAX_IN_LIST_SIZE
             && in_list.list().len() <= max_in_list_size
             && let Some(pruning_expr) =
-                build_compact_in_list_expr(in_list, schema, required_columns, properties)
+                build_compact_in_list_expr(in_list, ctx, required_columns, properties)
         {
             return pruning_expr;
         }
@@ -1959,7 +2150,7 @@ fn build_predicate_expression(
         }
     }
     if let Some(lookup) = expr.downcast_ref::<HashTableLookupExpr>() {
-        return build_hash_lookup_pruning_expr(lookup, schema, required_columns)
+        return build_hash_lookup_pruning_expr(lookup, ctx, required_columns)
             .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
     // A partitioned hash join hides its per-partition filters under a `CASE` on the
@@ -2045,15 +2236,15 @@ fn build_predicate_expression(
         return expr;
     }
 
-    let left_columns = ColumnReferenceCount::from_expression(&left);
-    let right_columns = ColumnReferenceCount::from_expression(&right);
+    let left_columns = StatisticsExprCount::from_expression(&left, ctx);
+    let right_columns = StatisticsExprCount::from_expression(&right, ctx);
     let expr_builder = PruningExpressionBuilder::try_new(
         &left,
         &right,
         left_columns,
         right_columns,
         op,
-        schema,
+        ctx,
         required_columns,
     );
     let mut expr_builder = match expr_builder {
@@ -2070,52 +2261,60 @@ fn build_predicate_expression(
         .unwrap_or_else(|_| unhandled_hook.handle(expr))
 }
 
-/// Count of distinct column references in an expression.
-/// This is the same as [`collect_columns`] but optimized to stop counting
-/// once more than one distinct column is found.
+/// Count of the distinct statistics expressions in an expression: the
+/// columns, and the other expressions that the predicate reads statistics for.
+/// The children of a statistics expression do not count.
 ///
 /// For example, in expression `col1 + col2`, the count is `Many`.
 /// In expression `col1 + 5`, the count is `One`.
 /// In expression `5 + 10`, the count is `Zero`.
-///
-/// [`collect_columns`]: datafusion_physical_expr::utils::collect_columns
-#[derive(Debug, PartialEq, Eq)]
-enum ColumnReferenceCount {
-    /// no column references
+#[derive(Debug)]
+enum StatisticsExprCount<T> {
+    /// no statistics expressions
     Zero,
-    /// Only one column reference
-    One(phys_expr::Column),
-    /// More than one column reference
+    /// Only one statistics expression, and its target
+    One(Arc<dyn PhysicalExpr>, T),
+    /// More than one statistics expression, or a column without a target
     Many,
 }
 
-impl ColumnReferenceCount {
-    /// Count the number of distinct column references in an expression
-    fn from_expression(expr: &Arc<dyn PhysicalExpr>) -> Self {
-        let mut seen = HashSet::<phys_expr::Column>::new();
+impl<T> StatisticsExprCount<T> {
+    /// Count the number of distinct statistics expressions in an expression
+    fn from_expression<R: StatisticsResolver<Target = T>>(
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &PredicateBuildContext<'_, R>,
+    ) -> Self {
+        let mut count = StatisticsExprCount::Zero;
         expr.apply(|expr| {
-            if let Some(column) = expr.downcast_ref::<phys_expr::Column>() {
-                seen.insert(column.clone());
-                if seen.len() > 1 {
+            let Some(target) = ctx.resolve(expr) else {
+                // A column without a target has no statistics, and it is not
+                // a constant. So the predicate cannot use the comparison.
+                if expr.is::<phys_expr::Column>() {
+                    count = StatisticsExprCount::Many;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            match &count {
+                StatisticsExprCount::Zero => {
+                    count = StatisticsExprCount::One(Arc::clone(expr), target);
+                }
+                StatisticsExprCount::One(seen, _) if seen == expr => {}
+                _ => {
+                    count = StatisticsExprCount::Many;
                     return Ok(TreeNodeRecursion::Stop);
                 }
             }
-            Ok(TreeNodeRecursion::Continue)
+            Ok(TreeNodeRecursion::Jump)
         })
         // pre_visit always returns OK, so this will always too
         .expect("no way to return error during recursion");
-        match seen.len() {
-            0 => ColumnReferenceCount::Zero,
-            1 => ColumnReferenceCount::One(
-                seen.into_iter().next().expect("just checked len==1"),
-            ),
-            _ => ColumnReferenceCount::Many,
-        }
+        count
     }
 }
 
-fn build_statistics_expr(
-    expr_builder: &mut PruningExpressionBuilder,
+fn build_statistics_expr<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let statistics_expr: Arc<dyn PhysicalExpr> = match expr_builder.op() {
         Operator::NotEq => build_ne_statistics_expr(expr_builder)?,
@@ -2197,8 +2396,8 @@ fn or_expr(
     binary_expr(left, Operator::Or, right)
 }
 
-fn build_eq_statistics_expr(
-    expr_builder: &mut PruningExpressionBuilder,
+fn build_eq_statistics_expr<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
@@ -2216,8 +2415,8 @@ fn build_eq_statistics_expr(
     ))
 }
 
-fn build_ne_statistics_expr(
-    expr_builder: &mut PruningExpressionBuilder,
+fn build_ne_statistics_expr<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
@@ -2235,8 +2434,8 @@ fn build_ne_statistics_expr(
     ))
 }
 
-fn column_has_nulls_expr(
-    expr_builder: &mut PruningExpressionBuilder,
+fn column_has_nulls_expr<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     Ok(binary_expr(
         expr_builder.null_count_column_expr()?,
@@ -2245,8 +2444,8 @@ fn column_has_nulls_expr(
     ))
 }
 
-fn column_has_non_nulls_expr(
-    expr_builder: &mut PruningExpressionBuilder,
+fn column_has_non_nulls_expr<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     Ok(binary_expr(
         expr_builder.null_count_column_expr()?,
@@ -2255,8 +2454,8 @@ fn column_has_non_nulls_expr(
     ))
 }
 
-fn build_is_distinct_from(
-    expr_builder: &mut PruningExpressionBuilder,
+fn build_is_distinct_from<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let scalar_expr = Arc::clone(expr_builder.scalar_expr());
 
@@ -2275,8 +2474,8 @@ fn build_is_distinct_from(
     ))
 }
 
-fn build_is_not_distinct_from(
-    expr_builder: &mut PruningExpressionBuilder,
+fn build_is_not_distinct_from<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let scalar_expr = Arc::clone(expr_builder.scalar_expr());
 
@@ -2327,8 +2526,8 @@ fn string_literal_as(value: String, target_type: &DataType) -> Arc<dyn PhysicalE
 /// Convert `column LIKE literal` where P is a constant prefix of the literal
 /// to a range check on the column: `P <= column && column < P'`, where P' is the
 /// lowest string after all P* strings.
-fn build_like_match(
-    expr_builder: &mut PruningExpressionBuilder,
+fn build_like_match<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     // column LIKE literal => (min, max) LIKE literal split at unescaped % => min <= split literal && split literal <= max
     // column LIKE 'foo%' => min <= 'foo' && 'foo' <= max
@@ -2387,8 +2586,8 @@ fn build_like_match(
 // The intuition is that if both `col_min` and `col_max` begin with `const_prefix` that means
 // **all** data in this row group begins with `const_prefix` as well (and therefore the predicate
 // looking for rows that don't begin with `const_prefix` can never be true)
-fn build_not_like_match(
-    expr_builder: &mut PruningExpressionBuilder<'_>,
+fn build_not_like_match<T: Clone>(
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     // col NOT LIKE 'const_prefix%' -> !(col_min LIKE 'const_prefix%' && col_max LIKE 'const_prefix%') -> (col_min NOT LIKE 'const_prefix%' || col_max NOT LIKE 'const_prefix%')
 
@@ -2523,9 +2722,9 @@ fn increment_utf8(data: &str) -> Option<String> {
 /// If the column is known to be all nulls, then the expression
 /// `x_null_count = x_row_count` will be true, which will cause the
 /// boolean expression to return false. Therefore, prune out the container.
-fn wrap_null_count_check_expr(
+fn wrap_null_count_check_expr<T: Clone>(
     statistics_expr: Arc<dyn PhysicalExpr>,
-    expr_builder: &mut PruningExpressionBuilder,
+    expr_builder: &mut PruningExpressionBuilder<'_, T>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     // (x_null_count != x_row_count) AND (<statistics_expr>)
     Ok(and_expr(
@@ -2548,6 +2747,7 @@ mod tests {
     use std::ops::{Not, Rem};
 
     use super::*;
+    use datafusion_common::Column;
     use datafusion_common::test_util::batches_to_string;
     use datafusion_expr::{and, col, lit, or};
     use datafusion_physical_expr::utils::collect_columns;
@@ -2977,7 +3177,7 @@ mod tests {
         // Fields in required schema should be unique, otherwise when creating batches
         // it will fail because of duplicate field names
         let mut fields = HashSet::new();
-        for (_col, _ty, field) in p.required_columns().iter() {
+        for RequiredStatistic { field, .. } in p.required_columns().iter() {
             let was_new = fields.insert(field);
             assert!(
                 was_new,
@@ -4426,7 +4626,7 @@ mod tests {
     }
 
     #[test]
-    fn required_columns_lists_each_statistic_column() {
+    fn required_columns_lists_each_statistic_target() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, true),
             Field::new("b", DataType::Int32, true),
@@ -4439,8 +4639,8 @@ mod tests {
             .unwrap();
         let names: Vec<_> = predicate
             .required_columns()
-            .columns()
-            .map(|c| c.name())
+            .targets()
+            .map(|c| c.name.as_str())
             .collect();
         assert_eq!(names, ["a", "a", "a", "b", "b"]);
     }
@@ -4526,8 +4726,8 @@ mod tests {
                 assert_eq!(predicate.literal_guarantees()[0].literals.len(), count);
                 let names: HashSet<_> = predicate
                     .required_columns()
-                    .columns()
-                    .map(|c| c.name())
+                    .targets()
+                    .map(|c| c.name.as_str())
                     .collect();
                 assert_eq!(names, HashSet::from(["c1"]));
                 if count > MAX_IN_LIST_SIZE {
@@ -7125,7 +7325,7 @@ mod tests {
         let right_input = lit(ScalarValue::Int32(Some(12)));
         let right_input = logical2physical(&right_input, &schema);
         let (result_left, _, result_right) =
-            rewrite_expr_to_prunable(&left_input, Operator::Eq, &right_input, &schema)
+            rewrite_to_prunable(&left_input, Operator::Eq, &right_input, &schema)
                 .unwrap();
         assert_eq!(result_left.to_string(), left_input.to_string());
         assert_eq!(result_right.to_string(), right_input.to_string());
@@ -7136,7 +7336,7 @@ mod tests {
         let right_input = lit(ScalarValue::Decimal128(Some(12), 20, 3));
         let right_input = logical2physical(&right_input, &schema);
         let (result_left, _, result_right) =
-            rewrite_expr_to_prunable(&left_input, Operator::Gt, &right_input, &schema)
+            rewrite_to_prunable(&left_input, Operator::Gt, &right_input, &schema)
                 .unwrap();
         // The rewrite rebuilds the cast with its nullable target field
         assert_eq!(result_left.to_string(), "CAST(a@0 AS Decimal128(20, 3);N)");
@@ -7148,7 +7348,7 @@ mod tests {
         let right_input = lit(ScalarValue::Int64(Some(12)));
         let right_input = logical2physical(&right_input, &schema);
         let (result_left, _, result_right) =
-            rewrite_expr_to_prunable(&left_input, Operator::Gt, &right_input, &schema)
+            rewrite_to_prunable(&left_input, Operator::Gt, &right_input, &schema)
                 .unwrap();
         assert_eq!(result_left.to_string(), left_input.to_string());
         assert_eq!(result_right.to_string(), right_input.to_string());
@@ -7234,7 +7434,7 @@ mod tests {
         let right_input = lit(ScalarValue::Int64(Some(12)));
         let right_input = logical2physical(&right_input, &schema);
         let result =
-            rewrite_expr_to_prunable(&left_input, Operator::Gt, &right_input, &schema);
+            rewrite_to_prunable(&left_input, Operator::Gt, &right_input, &schema);
         assert!(result.is_err());
 
         // other expr
@@ -7243,7 +7443,7 @@ mod tests {
         let right_input = lit(ScalarValue::Int64(Some(12)));
         let right_input = logical2physical(&right_input, &schema);
         let result =
-            rewrite_expr_to_prunable(&left_input, Operator::Gt, &right_input, &schema);
+            rewrite_to_prunable(&left_input, Operator::Gt, &right_input, &schema);
         assert!(result.is_err());
         // TODO: add other negative test for other case and op
     }
@@ -7738,6 +7938,30 @@ mod tests {
         ))
     }
 
+    impl<T> PartialEq<(phys_expr::Column, StatisticsType, Field)> for RequiredStatistic<T> {
+        fn eq(
+            &self,
+            (column, statistics_type, field): &(phys_expr::Column, StatisticsType, Field),
+        ) -> bool {
+            self.expr.downcast_ref::<phys_expr::Column>() == Some(column)
+                && &self.statistics_type == statistics_type
+                && &self.field == field
+        }
+    }
+
+    /// Calls [`rewrite_expr_to_prunable`] for the one column of `column_expr`.
+    fn rewrite_to_prunable(
+        column_expr: &PhysicalExprRef,
+        op: Operator,
+        scalar_expr: &PhysicalExprRef,
+        schema: &Schema,
+    ) -> Result<(PhysicalExprRef, Operator, PhysicalExprRef)> {
+        let mut columns = collect_columns(column_expr).into_iter();
+        let stats_expr = Arc::new(columns.next().expect("a column")) as PhysicalExprRef;
+        assert!(columns.next().is_none());
+        rewrite_expr_to_prunable(column_expr, op, scalar_expr, &stats_expr, schema)
+    }
+
     fn test_build_predicate_expression(
         expr: &Expr,
         schema: &Schema,
@@ -7751,6 +7975,7 @@ mod tests {
             schema: &schema,
             unhandled_hook: &unhandled_hook,
             max_in_list_size: MAX_IN_LIST_SIZE,
+            resolver: &ColumnResolver,
         };
         build_predicate_expression(&expr, &ctx, required_columns, &mut properties)
     }

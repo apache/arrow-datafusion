@@ -170,6 +170,24 @@ The trait already required `'static`, which `Any` implies, so existing
 implementations need no changes. `ParquetSource::parquet_file_reader_factory`
 returns the trait object to downcast.
 
+### `PruningPredicate` has a statistics target type
+
+`PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
+type parameter with a default, and the new trait `PruningStatisticsSource` has
+methods with the same names as `PruningStatistics`
+([#27736](https://github.com/apache/datafusion/pull/27736)). Most code compiles
+without changes.
+
+Code that imports both traits must name the trait in a call:
+
+```diff
+-let min = statistics.min_values(&column);
++let min = PruningStatistics::min_values(&statistics, &column);
+```
+
+Code that lets the compiler infer the type of a `PruningPredicate` or a
+`RequiredColumns` from nothing else must name the type.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering. Add an
