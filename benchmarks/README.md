@@ -131,6 +131,25 @@ You might want to adjust the results location to avoid overwriting previous resu
 Environment configuration that was picked up by datafusion is logged at `info` level.
 To verify that datafusion picked up your configuration, run the benchmarks with `RUST_LOG=info` or higher.
 
+### Control iterations and timing
+
+For benchmarks that run with `benchmark_runner`, which writes results that `bench.sh compare` reads, `bench.sh` forwards the query argument and the following environment variables to `benchmark_runner`.
+It passes each option only when its variable is set.
+
+| Variable                       | `benchmark_runner` option         | Meaning                                                                        |
+| ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------ |
+| `[query]` argument of `bench.sh run` | `--query` | Runs one query                                                                 |
+| `BENCH_SUBGROUP`               | `--subgroup`                      | Runs one subgroup of the suite                                                 |
+| `SIMULATE_LATENCY=true`        | `--simulate-latency`              | Serves local files as if they were remote object storage                       |
+| `ITERATIONS`                   | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
+| `MAX_TIME`                     | `--max-time`                      | Runs each query adaptively for up to this many seconds                         |
+| `LOCKSTEP_IN`, `LOCKSTEP_OUT`  | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or none |
+
+```shell
+ITERATIONS=10 ./bench.sh run tpch
+MAX_TIME=30 ./bench.sh run tpch 21
+```
+
 ## Comparing performance of main and a branch
 
 For TPC-H
