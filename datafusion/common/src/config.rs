@@ -1395,6 +1395,31 @@ config_namespace! {
         /// parquet reader setting. 0 means no caching.
         pub max_predicate_cache_size: Option<usize>, default = None
 
+        /// (reading) If set, fetch Parquet data ahead of the decoder, in the
+        /// order the decoder reads it, up to this many bytes for each file a
+        /// partition stream reads. If unset, the reader fetches one row group
+        /// at a time, when the decoder needs it.
+        ///
+        /// The window bounds the bytes in flight plus the fetched bytes the
+        /// decoder still holds, including the gaps between ranges that one
+        /// request reads through. Bytes the decoder needs are fetched even if
+        /// the window is full. Read-ahead fetches small row groups whole and
+        /// large ones in parts, with several requests in flight.
+        ///
+        /// The throughput of a partition stream is at most about this window
+        /// divided by the storage latency. Thus, windows below a few MiB are
+        /// slow on object storage.
+        ///
+        /// With read-ahead, the reader decodes a batch at a time. Scans that
+        /// return the rows of each row group in reverse order (`reverse_rows`)
+        /// decode a row group at a time, and read ahead the next row groups.
+        ///
+        /// Read-ahead also fetches ranges that a pushed-down filter can make
+        /// unnecessary. In addition to this window, read-ahead takes only the
+        /// memory that the memory pool grants. Bytes the decoder needs are
+        /// fetched even if the pool is full.
+        pub read_ahead_bytes: Option<usize>, default = None
+
         /// Maximum number of input values in an `IN (...)` list eligible for
         /// min/max pruning. Lists above this cap, or a cap of 0, skip this
         /// rewrite; other predicates and Bloom-filter pruning remain available.
