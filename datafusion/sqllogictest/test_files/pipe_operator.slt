@@ -72,6 +72,66 @@ FROM test
 ----
 1 1.1 2.1
 
+# Window functions in SELECT and EXTEND pipes
+query III rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> EXTEND ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn
+|> WHERE rn = 1
+----
+1 20 1
+2 30 1
+
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn
+----
+1 1
+1 2
+2 1
+
+query IIII rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> EXTEND LAG(v) OVER (PARTITION BY k ORDER BY v) AS prev_v,
+          LEAD(v) OVER (PARTITION BY k ORDER BY v) AS next_v
+----
+1 10 NULL 20
+1 20 10 NULL
+2 30 NULL NULL
+
+query III rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> SELECT k, v - LAG(v) OVER (PARTITION BY k ORDER BY v) AS dv, LEAD(v, 1, 0) OVER (ORDER BY v) AS next_v
+----
+1 10 30
+1 NULL 20
+2 NULL 0
+
+# unnest in SELECT and EXTEND pipes
+query I
+SELECT [1, 2, 3] AS xs
+|> SELECT unnest(xs) AS x
+----
+1
+2
+3
+
+query ?I
+SELECT [1, 2, 3] AS xs
+|> EXTEND unnest(xs) AS x
+----
+[1, 2, 3] 1
+[1, 2, 3] 2
+[1, 2, 3] 3
+
+# Window functions in ORDER BY pipe
+query II
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> ORDER BY row_number() OVER (ORDER BY v DESC)
+----
+2 30
+1 20
+1 10
+
 # AS pipe
 query I
 SELECT *
@@ -160,6 +220,133 @@ query TII rowsort
 ----
 apples 2 9
 
+# Ordering suffixes in AGGREGATE pipe
+query II
+SELECT * FROM (VALUES (3, 1), (1, 2), (2, 3), (NULL, 4)) AS t(k, v)
+|> AGGREGATE sum(v) AS s GROUP BY k DESC
+----
+NULL 4
+3 1
+2 3
+1 2
+
+query II
+SELECT * FROM (VALUES (3, 1), (1, 2), (2, 3), (NULL, 4)) AS t(k, v)
+|> AGGREGATE sum(v) AS s DESC GROUP BY k
+----
+NULL 4
+2 3
+1 2
+3 1
+
+query III
+SELECT * FROM (VALUES (1, 1, 10), (1, 2, 30), (2, 1, 5), (2, 2, 7)) AS t(a, b, v)
+|> AGGREGATE sum(v) AS s DESC GROUP BY a ASC, b
+----
+1 2 30
+1 1 10
+2 2 7
+2 1 5
+
+# unnest in AGGREGATE pipe GROUP BY
+query II
+SELECT * FROM (VALUES (1, [1, 2]), (2, [3]), (3, [1])) AS t(k, xs)
+|> AGGREGATE count(*) AS c GROUP BY unnest(xs) AS x ASC
+----
+1 2
+2 1
+3 1
+
+# Pipe syntax has no column ordinals, so integer literals in AGGREGATE's
+# GROUP BY group by a constant, like other literals
+query II
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY 2
+----
+2 2
+
+query II
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY (2)
+----
+2 2
+
+query II
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY -1
+----
+-1 2
+
+query III rowsort
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY k, 5
+----
+1 5 1
+2 5 1
+
+query TI
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY 'x'
+----
+x 2
+
+query RI
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY 2.5
+----
+2.5 2
+
+# Window functions aren't allowed in AGGREGATE pipe
+statement error DataFusion error: Error during planning: Window function calls are not allowed in \|> AGGREGATE
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE sum(v) AS s, row_number() OVER (ORDER BY k) AS rn GROUP BY k
+
+statement error DataFusion error: Error during planning: Window function calls are not allowed in GROUP BY
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> AGGREGATE count(*) AS c GROUP BY row_number() OVER (ORDER BY k) AS rn
+
+# Aggregate functions aren't allowed in SELECT, EXTEND and ORDER BY pipes
+statement error
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> SELECT sum(v) AS s
+----
+DataFusion error: Error during planning: Aggregate function calls are not allowed in |> SELECT: 'sum(t.v)'. Use |> AGGREGATE instead
+
+
+statement error
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> EXTEND sum(v) AS s
+----
+DataFusion error: Error during planning: Aggregate function calls are not allowed in |> EXTEND: 'sum(t.v)'. Use |> AGGREGATE instead
+
+
+statement error
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
+|> ORDER BY sum(v)
+----
+DataFusion error: Error during planning: Aggregate function calls are not allowed in |> ORDER BY: 'sum(t.v)'. Use |> AGGREGATE instead
+
+
+# but aggregate functions used as window functions are
+query III
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> EXTEND sum(v) OVER (PARTITION BY k) AS s
+|> ORDER BY v
+----
+1 10 30
+1 20 30
+2 30 30
+
+# ORDER BY pipe keeps the rows that DISTINCT ON picked with its own ORDER BY
+query II
+SELECT DISTINCT ON (k) k, v
+FROM (VALUES (1, 10), (1, 20), (2, 30), (2, 40)) AS t(k, v)
+ORDER BY k, v DESC
+|> ORDER BY k DESC
+----
+2 40
+1 20
+
 # JOIN pipe
 query TII
 (
@@ -177,3 +364,12 @@ query TII
 ----
 apples 2 123
 bananas 5 NULL
+
+# ORDER BY pipe expands * like a SELECT, so a USING join column appears once
+query III
+SELECT * FROM (VALUES (1, 10), (2, 20)) AS l(k, a)
+|> JOIN (SELECT * FROM (VALUES (1, 100), (2, 200)) AS r(k, b)) AS r USING (k)
+|> ORDER BY k DESC
+----
+2 20 200
+1 10 100
