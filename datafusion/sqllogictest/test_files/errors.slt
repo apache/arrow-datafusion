@@ -200,11 +200,19 @@ drop table a;
 
 # Test valid fields in a nested query when providing an invalid column name
 # (https://github.com/apache/datafusion/issues/24773)
-query error DataFusion error: Schema error: No field named y\.\nValid fields are t\.x\.$
+query error
 select * from (select 1 as x) t order by y;
+----
+DataFusion error: Schema error: No field named y.
+Valid fields are t.x.
 
-query error DataFusion error: Schema error: No field named t\.y\. Did you mean 't\.x'\?\nValid fields are t\.x\.$
+
+query error
 select * from (select 1 as x) t order by t.y;
+----
+DataFusion error: Schema error: No field named t.y. Did you mean 't.x'?
+Valid fields are t.x.
+
 
 # Unquoted `end` after a complete expression or relation is rejected
 
