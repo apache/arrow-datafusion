@@ -1230,6 +1230,30 @@ FROM distinct_pct_nulls ORDER BY id;
 statement ok
 DROP TABLE distinct_pct_nulls;
 
+# Issue #25266: percentile_cont does not round the interpolation weight for floats
+query RR
+SELECT percentile_cont(x, 2.5e-7), percentile_cont(2.5e-7) WITHIN GROUP (ORDER BY x)
+FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE))) AS t(x);
+----
+0.0000005 0.0000005
+
+# Issue #25267: percentile_cont does not overflow for finite Float64 extremes
+query RRR
+SELECT percentile_cont(x, 0.5), percentile_cont(0.5) WITHIN GROUP (ORDER BY x), median(x)
+FROM (VALUES (CAST(-1.7976931348623157e308 AS DOUBLE)), (CAST(1.7976931348623157e308 AS DOUBLE))) AS t(x);
+----
+0 0 0
+
+query IR
+SELECT id, percentile_cont(x, 0.5) OVER (
+    ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+)
+FROM (VALUES (1, CAST(-1.7976931348623157e308 AS DOUBLE)), (2, CAST(1.7976931348623157e308 AS DOUBLE))) AS t(id, x)
+ORDER BY id;
+----
+1 0
+2 0
+
 # percentile_cont for shorter floats
 
 query RT
@@ -4752,7 +4776,7 @@ SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY c3 DESC) FROM aggregate_test
 query R
 SELECT percentile_cont(0.05) WITHIN GROUP (ORDER BY c3 DESC) FROM aggregate_test_100
 ----
-118.099998
+118.1
 
 # Test with GROUP BY
 query TR
@@ -4770,7 +4794,7 @@ SELECT c1, percentile_cont(0.95) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_
 a 65
 b 68
 c 118
-d 123.299998
+d 123.3
 e 112
 
 # Test with NULLs
@@ -4992,7 +5016,7 @@ SELECT percentile_cont(0.6) WITHIN GROUP (ORDER BY v DESC) FROM (VALUES (1), (2)
 query R
 SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v) FROM (VALUES (10), (20), (30), (40), (50)) as t (v)
 ----
-21.99999
+22
 
 # Show 0.7 descending (should be same as 0.3 ascending)
 query R
