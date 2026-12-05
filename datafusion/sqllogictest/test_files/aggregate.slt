@@ -7976,6 +7976,28 @@ LIMIT 30;
 prod 2
 staging 1
 
+# Regression test for https://github.com/apache/datafusion/issues/27813:
+# DISTINCT + LIMIT over a filtered row_number() subquery must execute cleanly
+# without "Ordering direction required for DISTINCT with limit".
+query I
+SELECT count(*) FROM (
+  SELECT DISTINCT env FROM (
+    SELECT env, row_number() OVER (PARTITION BY env, deployment ORDER BY deployment DESC) AS rn
+    FROM distinct_limit_window_table
+  ) WHERE rn = 1 LIMIT 1
+);
+----
+1
+
+query T rowsort
+SELECT DISTINCT env FROM (
+  SELECT env, row_number() OVER (PARTITION BY env, deployment ORDER BY deployment DESC) AS rn
+  FROM distinct_limit_window_table
+) WHERE rn = 1 LIMIT 10;
+----
+prod
+staging
+
 statement ok
 DROP TABLE distinct_limit_window_table;
 
