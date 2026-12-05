@@ -57,6 +57,7 @@ pub fn serialize_physical_aggr_expr(
                 fun_definition: (!buf.is_empty()).then_some(buf),
                 human_display,
                 is_reversed: aggr_expr.is_reversed(),
+                fun_type_name: None,
             },
         )),
     })
@@ -202,6 +203,7 @@ pub fn serialize_physical_expr_with_converter(
                     name: expr.name().to_string(),
                     args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
                     fun_definition: (!buf.is_empty()).then_some(buf),
+                    fun_type_name: None,
                     return_type: Some(return_field.data_type().try_into()?),
                     nullable: return_field.is_nullable(),
                     return_field_name: return_field.name().to_string(),
@@ -219,6 +221,7 @@ pub fn serialize_physical_expr_with_converter(
                     name: expr.name().to_string(),
                     args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
                     fun_definition: (!buf.is_empty()).then_some(buf),
+                    fun_type_name: None,
                 },
             )),
         })

@@ -1715,6 +1715,11 @@ pub struct PhysicalScalarUdfNode {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// Registry key of the decoder for a function that encoded its own state
+    /// with `ScalarUDFImpl::try_encode_state`. Absent: `fun_definition`, if
+    /// any, belongs to the `PhysicalExtensionCodec`.
+    #[prost(string, optional, tag = "8")]
+    pub fun_type_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalHigherOrderUdfNode {
@@ -1724,6 +1729,11 @@ pub struct PhysicalHigherOrderUdfNode {
     pub args: ::prost::alloc::vec::Vec<PhysicalExprNode>,
     #[prost(bytes = "vec", optional, tag = "3")]
     pub fun_definition: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// Registry key of the decoder for a function that encoded its own state
+    /// with `HigherOrderUDFImpl::try_encode_state`. Absent: `fun_definition`, if
+    /// any, belongs to the `PhysicalExtensionCodec`.
+    #[prost(string, optional, tag = "4")]
+    pub fun_type_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalLambdaExprNode {
@@ -1755,6 +1765,11 @@ pub struct PhysicalAggregateExprNode {
     pub human_display: ::prost::alloc::string::String,
     #[prost(bool, tag = "9")]
     pub is_reversed: bool,
+    /// Registry key of the decoder for a function that encoded its own state
+    /// with `AggregateUDFImpl::try_encode_state`. Absent: `fun_definition`, if
+    /// any, belongs to the `PhysicalExtensionCodec`.
+    #[prost(string, optional, tag = "10")]
+    pub fun_type_name: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(oneof = "physical_aggregate_expr_node::AggregateFunction", tags = "4")]
     pub aggregate_function: ::core::option::Option<
         physical_aggregate_expr_node::AggregateFunction,
@@ -1792,6 +1807,12 @@ pub struct PhysicalWindowExprNode {
     pub is_reversed: bool,
     #[prost(message, repeated, tag = "15")]
     pub ordering_req: ::prost::alloc::vec::Vec<PhysicalSortExprNode>,
+    /// Registry key of the decoder for a function that encoded its own state
+    /// with `AggregateUDFImpl::try_encode_state` or
+    /// `WindowUDFImpl::try_encode_state`. Absent: `fun_definition`, if any,
+    /// belongs to the `PhysicalExtensionCodec`.
+    #[prost(string, optional, tag = "16")]
+    pub fun_type_name: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(oneof = "physical_window_expr_node::WindowFunction", tags = "3, 10")]
     pub window_function: ::core::option::Option<
         physical_window_expr_node::WindowFunction,

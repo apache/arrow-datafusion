@@ -239,6 +239,7 @@ pub fn parse_physical_expr_with_converter(
                 name,
                 args,
                 fun_definition,
+                fun_type_name: _,
                 return_type,
                 nullable,
                 return_field_name,

@@ -118,6 +118,7 @@ pub fn encode_physical_window_expr(
         filter,
         is_reversed,
         ordering_req,
+        fun_type_name: None,
     })
 }
 

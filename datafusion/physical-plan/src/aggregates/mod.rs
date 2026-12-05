@@ -2705,6 +2705,7 @@ fn encode_aggregate_expr(
                 fun_definition,
                 human_display,
                 is_reversed: aggr_expr.is_reversed(),
+                fun_type_name: None,
             },
         )),
     })

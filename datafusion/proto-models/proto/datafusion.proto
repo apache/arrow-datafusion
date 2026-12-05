@@ -1104,12 +1104,20 @@ message PhysicalScalarUdfNode {
   bool nullable = 5;
   string return_field_name = 6;
   map<string, string> return_field_metadata = 7;
+  // Registry key of the decoder for a function that encoded its own state
+  // with `ScalarUDFImpl::try_encode_state`. Absent: `fun_definition`, if
+  // any, belongs to the `PhysicalExtensionCodec`.
+  optional string fun_type_name = 8;
 }
 
 message PhysicalHigherOrderUdfNode {
   string name = 1;
   repeated PhysicalExprNode args = 2;
   optional bytes fun_definition = 3;
+  // Registry key of the decoder for a function that encoded its own state
+  // with `HigherOrderUDFImpl::try_encode_state`. Absent: `fun_definition`, if
+  // any, belongs to the `PhysicalExtensionCodec`.
+  optional string fun_type_name = 4;
 }
 
 message PhysicalLambdaExprNode {
@@ -1133,6 +1141,10 @@ message PhysicalAggregateExprNode {
   optional bytes fun_definition = 7;
   string human_display = 8;
   bool is_reversed = 9;
+  // Registry key of the decoder for a function that encoded its own state
+  // with `AggregateUDFImpl::try_encode_state`. Absent: `fun_definition`, if
+  // any, belongs to the `PhysicalExtensionCodec`.
+  optional string fun_type_name = 10;
 }
 
 message PhysicalWindowExprNode {
@@ -1152,6 +1164,11 @@ message PhysicalWindowExprNode {
   PhysicalExprNode filter = 13;
   bool is_reversed = 14;
   repeated PhysicalSortExprNode ordering_req = 15;
+  // Registry key of the decoder for a function that encoded its own state
+  // with `AggregateUDFImpl::try_encode_state` or
+  // `WindowUDFImpl::try_encode_state`. Absent: `fun_definition`, if any,
+  // belongs to the `PhysicalExtensionCodec`.
+  optional string fun_type_name = 16;
 }
 
 message PhysicalIsNull {
