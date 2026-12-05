@@ -2420,6 +2420,10 @@ pub fn wrap_projection_for_join_if_necessary(
             if matches!(key, Expr::Cast(_)) || matches!(key, Expr::TryCast(_)) {
                 let alias = format!("{key}");
                 key.clone().alias(alias)
+            } else if !matches!(key, Expr::Column(_)) {
+                // Alias every other non-column key to its schema_name so
+                // LogicalPlanBuilder::project preserves the column name expected by join_on.
+                key.clone().alias(key.schema_name().to_string())
             } else {
                 key.clone()
             }
@@ -3541,5 +3545,97 @@ mod tests {
             "Execution error: Types don't match and no valid cast exists, \
          received data of type Boolean for field of type Date32"
         );
+    }
+
+    #[test]
+    fn wrap_projection_for_join_if_necessary_aliases_non_column_keys() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("__datafusion_extracted_1", DataType::Int64, false),
+            Field::new("s", DataType::Int64, false),
+        ]);
+        let aliased = table_scan(Some("a"), &schema, None)?.alias("x")?.build()?;
+
+        let (single_wrapped, single_join_on, single_projected) =
+            wrap_projection_for_join_if_necessary(
+                &[col("__datafusion_extracted_1") + lit(1i64)],
+                aliased.clone(),
+            )?;
+        assert!(single_projected);
+        assert_eq!(
+            single_join_on,
+            vec![Column::from_name("__datafusion_extracted_1 + Int64(1)")]
+        );
+        assert_eq!(
+            single_wrapped
+                .schema()
+                .qualified_field_from_column(&single_join_on[0])?
+                .1
+                .name(),
+            "__datafusion_extracted_1 + Int64(1)"
+        );
+        assert_snapshot!(single_wrapped, @r"
+        Projection: x.__datafusion_extracted_1, x.s, x.__datafusion_extracted_1 + Int64(1) AS __datafusion_extracted_1 + Int64(1)
+          SubqueryAlias: x
+            TableScan: a
+        ");
+
+        let (wrapped, join_on, projected) = wrap_projection_for_join_if_necessary(
+            &[
+                col("__datafusion_extracted_1") + lit(1i64),
+                col("x.__datafusion_extracted_1") + lit(1i64),
+            ],
+            aliased.clone(),
+        )?;
+
+        assert!(projected);
+        assert_eq!(
+            join_on,
+            vec![
+                Column::from_name("__datafusion_extracted_1 + Int64(1)"),
+                Column::from_name("x.__datafusion_extracted_1 + Int64(1)"),
+            ]
+        );
+        assert_eq!(
+            wrapped
+                .schema()
+                .qualified_field_from_column(&join_on[0])?
+                .1
+                .name(),
+            "__datafusion_extracted_1 + Int64(1)"
+        );
+        assert_eq!(
+            wrapped
+                .schema()
+                .qualified_field_from_column(&join_on[1])?
+                .1
+                .name(),
+            "x.__datafusion_extracted_1 + Int64(1)"
+        );
+
+        let (wrapped_cast, cast_join_on, cast_projected) =
+            wrap_projection_for_join_if_necessary(
+                &[
+                    col("__datafusion_extracted_1"),
+                    Expr::Cast(crate::Cast::new(
+                        Box::new(col("__datafusion_extracted_1")),
+                        DataType::Int32,
+                    )),
+                ],
+                aliased,
+            )?;
+
+        assert!(cast_projected);
+        assert_eq!(
+            cast_join_on,
+            vec![
+                Column::from("__datafusion_extracted_1"),
+                Column::from_name("CAST(__datafusion_extracted_1 AS Int32)"),
+            ]
+        );
+        for key in &cast_join_on {
+            wrapped_cast.schema().qualified_field_from_column(key)?;
+        }
+
+        Ok(())
     }
 }
