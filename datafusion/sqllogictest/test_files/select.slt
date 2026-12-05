@@ -1428,6 +1428,41 @@ statement error DataFusion error: Error during planning: EXCLUDE or EXCEPT conta
 SELECT * EXCLUDE(d, b, c, a, a, b, c, d)
 FROM table1
 
+query II
+SELECT * EXCLUDE(A, B) FROM table1 ORDER BY c
+----
+100 1000
+200 2000
+
+query II
+SELECT * EXCEPT(A, B) FROM table1 ORDER BY c
+----
+100 1000
+200 2000
+
+query IIII
+SELECT * REPLACE(a + 1 AS A) FROM table1 ORDER BY c
+----
+2 10 100 1000
+3 20 200 2000
+
+query III
+SELECT * EXCLUDE A FROM table1 ORDER BY c
+----
+10 100 1000
+20 200 2000
+
+statement ok
+CREATE TABLE quoted_case (a INT, "A" INT) AS VALUES (1, 2);
+
+query I
+SELECT * EXCLUDE ("A") FROM quoted_case
+----
+1
+
+statement ok
+DROP TABLE quoted_case;
+
 # avoiding adding an alias if the column name is the same
 query TT
 EXPLAIN select a as a FROM table1 order by a
