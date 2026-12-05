@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use super::bitwise_stream::BitwiseSortMergeJoinStream;
+use super::bitwise_stream::{BitwiseSortMergeJoinStream, MAX_DEFERRED_PAIRS_PER_GROUP};
 use crate::joins::utils::{ColumnIndex, JoinFilter, JoinOn};
 use crate::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
@@ -32,8 +32,8 @@ use crate::{
     joins::sort_merge_join::materializing_stream::JoinedRecordBatches,
 };
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, DictionaryArray,
-    FixedSizeBinaryArray, Int32Array, RecordBatch, UInt64Array,
+    ArrayRef, AsArray, BinaryArray, BooleanArray, Date32Array, Date64Array,
+    DictionaryArray, FixedSizeBinaryArray, Int32Array, RecordBatch, UInt64Array,
 };
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
 use arrow::datatypes::{DataType, Field, Int32Type, Schema};
@@ -7035,15 +7035,34 @@ fn small_key_group_batches(
 async fn bitwise_small_key_groups_charged_by_row_share() -> Result<()> {
     const NUM_BATCHES: i32 = 2;
     const ROWS_PER_BATCH: i32 = 1024;
+    const LEFT_GROUP_ROWS: i32 = 8;
+    const RIGHT_GROUP_ROWS: i32 = 12;
+    // Key groups forming fewer row pairs skip the inner key buffer, and so
+    // would not be charged at all.
+    const {
+        assert!(
+            (LEFT_GROUP_ROWS * RIGHT_GROUP_ROWS) as usize > MAX_DEFERRED_PAIRS_PER_GROUP
+        )
+    };
 
-    // Left key groups hold 2 rows, right key groups hold 3. Left keys past
+    // Left key groups hold 8 rows, right key groups hold 12. Left keys past
     // the right side's last key have no match, and c1 < c2 holds for only
     // some rows within matching keys, so every join type returns some but
     // not all of its outer rows.
-    let left_batches =
-        small_key_group_batches(("a1", "b1", "c1"), NUM_BATCHES, ROWS_PER_BATCH, 2, 1);
-    let right_batches =
-        small_key_group_batches(("a2", "b1", "c2"), NUM_BATCHES, ROWS_PER_BATCH, 3, 7);
+    let left_batches = small_key_group_batches(
+        ("a1", "b1", "c1"),
+        NUM_BATCHES,
+        ROWS_PER_BATCH,
+        LEFT_GROUP_ROWS,
+        1,
+    );
+    let right_batches = small_key_group_batches(
+        ("a2", "b1", "c2"),
+        NUM_BATCHES,
+        ROWS_PER_BATCH,
+        RIGHT_GROUP_ROWS,
+        7,
+    );
 
     // Half of the smallest input batch: far above the row share charged to
     // any key group ending inside its batch, but below what one whole parent
@@ -7055,12 +7074,14 @@ async fn bitwise_small_key_groups_charged_by_row_share() -> Result<()> {
         .min()
         .unwrap();
     let memory_limit = parent_batch_size / 2;
-    // The largest group holds 3 rows, charged at the per-row share of the
+    // The largest group holds 12 rows, charged at the per-row share of the
     // largest parent batch, matching how the stream charges it.
     let largest_group_size = left_batches
         .iter()
         .chain(&right_batches)
-        .map(|b| b.get_array_memory_size().div_ceil(b.num_rows()) * 3)
+        .map(|b| {
+            b.get_array_memory_size().div_ceil(b.num_rows()) * RIGHT_GROUP_ROWS as usize
+        })
         .max()
         .unwrap();
     // Keep 10x headroom over a group's rows so the test turns on how a
@@ -7184,6 +7205,541 @@ async fn bitwise_key_group_at_inner_batch_end_charged_full_parent() -> Result<()
         );
     }
 
+    Ok(())
+}
+
+/// One input row of the deferred filter tests: `(row id, join key, c)`.
+type DeferredFilterRow = (i32, i32, Option<i32>);
+
+/// Sorted rows for one side of the deferred filter tests.
+///
+/// Key `10 * k` gets `group_rows(k)` rows, for each `k` below `num_keys`.
+/// Every `keys_per_run` keys, and after the last one, a single row with key
+/// `10 * k + side_only_offset` follows; with a different offset per side
+/// that key never has a match. `c` cycles through `0..5` with an occasional
+/// NULL.
+fn deferred_filter_rows(
+    num_keys: i32,
+    keys_per_run: i32,
+    side_only_offset: i32,
+    group_rows: impl Fn(i32) -> i32,
+) -> Vec<DeferredFilterRow> {
+    let mut rows: Vec<DeferredFilterRow> = vec![];
+    let mut push = |key: i32, c_step: i32| {
+        let id = rows.len() as i32;
+        let c = (id % 11 != 5).then_some(id * c_step % 5);
+        rows.push((id, key, c));
+    };
+    for k in 0..num_keys {
+        for _ in 0..group_rows(k) {
+            push(10 * k, 2 + side_only_offset);
+        }
+        if (k + 1) % keys_per_run == 0 || k + 1 == num_keys {
+            push(10 * k + side_only_offset, 1);
+        }
+    }
+    rows
+}
+
+/// Splits `rows` into batches named `names`, starting a new batch after
+/// every row for which `ends_batch(row index, row)` holds.
+fn deferred_filter_batches(
+    rows: &[DeferredFilterRow],
+    names: [&str; 3],
+    ends_batch: impl Fn(usize, &DeferredFilterRow) -> bool,
+) -> Vec<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(names[0], DataType::Int32, false),
+        Field::new(names[1], DataType::Int32, false),
+        Field::new(names[2], DataType::Int32, true),
+    ]));
+    let mut batches = vec![];
+    let mut start = 0;
+    for (i, row) in rows.iter().enumerate() {
+        if ends_batch(i, row) || i + 1 == rows.len() {
+            let chunk = &rows[start..=i];
+            batches.push(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(chunk.iter().map(|r| r.0))),
+                        Arc::new(Int32Array::from_iter_values(chunk.iter().map(|r| r.1))),
+                        Arc::new(Int32Array::from_iter(chunk.iter().map(|r| r.2))),
+                    ],
+                )
+                .unwrap(),
+            );
+            start = i + 1;
+        }
+    }
+    batches
+}
+
+/// Runs a semi, anti or mark join of `left` and `right` on `b1` with the
+/// filter `c1 < c2` and checks its output against a nested-loop evaluation
+/// of the same join over the input rows.
+async fn assert_deferred_filter_join(
+    left: (&[DeferredFilterRow], &[RecordBatch]),
+    right: (&[DeferredFilterRow], &[RecordBatch]),
+    join_type: JoinType,
+    task_ctx: Arc<TaskContext>,
+    context: &str,
+) -> Result<()> {
+    let left_exec = build_table_from_batches(left.1.to_vec());
+    let right_exec = build_table_from_batches(right.1.to_vec());
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &left_exec.schema())?) as _,
+        Arc::new(Column::new_with_schema("b1", &right_exec.schema())?) as _,
+    )];
+    let filter =
+        build_c1_lt_c2_filter(left_exec.schema().as_ref(), right_exec.schema().as_ref());
+    let join = join_with_filter(
+        left_exec,
+        right_exec,
+        on,
+        filter,
+        join_type,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+
+    // (outer row id, whether some inner row with the same key passes c1 < c2)
+    let outer_is_left = matches!(join_type, LeftSemi | LeftAnti | LeftMark);
+    let (outer, inner) = if outer_is_left {
+        (left.0, right.0)
+    } else {
+        (right.0, left.0)
+    };
+    let matched = outer.iter().map(|&(id, key, outer_c)| {
+        let matched = inner.iter().any(|&(_, inner_key, inner_c)| {
+            let (c1, c2) = if outer_is_left {
+                (outer_c, inner_c)
+            } else {
+                (inner_c, outer_c)
+            };
+            // A NULL comparison is not a match.
+            inner_key == key && c1.zip(c2).is_some_and(|(c1, c2)| c1 < c2)
+        });
+        (id, matched)
+    });
+    let expected: Vec<(i32, bool)> = match join_type {
+        LeftSemi | RightSemi => matched.filter(|(_, matched)| *matched).collect(),
+        LeftAnti | RightAnti => matched.filter(|(_, matched)| !*matched).collect(),
+        LeftMark | RightMark => matched.collect(),
+        other => panic!("unexpected join type {other:?}"),
+    };
+
+    let mut actual: Vec<(i32, bool)> = vec![];
+    for batch in &batches {
+        let ids = batch.column(0).as_primitive::<Int32Type>();
+        let marks = matches!(join_type, LeftMark | RightMark)
+            .then(|| batch.column(batch.num_columns() - 1).as_boolean());
+        for row in 0..batch.num_rows() {
+            let matched = match (marks, join_type) {
+                (Some(marks), _) => marks.value(row),
+                (None, LeftSemi | RightSemi) => true,
+                (None, _) => false,
+            };
+            actual.push((ids.value(row), matched));
+        }
+    }
+    assert_eq!(actual, expected, "{join_type:?}, {context}");
+    Ok(())
+}
+
+/// A filtered key group that ends inside its batches on both sides and
+/// forms at most `MAX_DEFERRED_PAIRS_PER_GROUP` row pairs is evaluated from
+/// queued row pairs, without buffering its inner rows. Here the last key of
+/// every batch has no match, so no matching group reaches a batch end, and a
+/// 1-byte pool with spilling disabled fails the join as soon as any inner
+/// key group is buffered.
+#[tokio::test]
+async fn bitwise_small_key_groups_skip_inner_key_buffer() -> Result<()> {
+    // 1 to 4 rows per key on the left and 1 to 5 on the right: at most 20
+    // row pairs per key group.
+    let left_rows = deferred_filter_rows(60, 7, 1, |k| 1 + k % 4);
+    let right_rows = deferred_filter_rows(60, 9, 2, |k| 1 + k * 3 % 5);
+    // Batches end right after the rows whose keys have no match.
+    let left_batches =
+        deferred_filter_batches(&left_rows, ["a1", "b1", "c1"], |_, r| r.1 % 10 != 0);
+    let right_batches =
+        deferred_filter_batches(&right_rows, ["a2", "b1", "c2"], |_, r| r.1 % 10 != 0);
+    assert!(left_batches.len() > 1 && right_batches.len() > 1);
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(1, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+
+    // The batch size is also the number of queued pairs that triggers an
+    // evaluation: after every key group, mid-batch, and only at batch ends.
+    for batch_size in [1, 16, 8192] {
+        for join_type in [
+            LeftSemi, LeftAnti, RightSemi, RightAnti, LeftMark, RightMark,
+        ] {
+            let task_ctx = Arc::new(
+                TaskContext::default()
+                    .with_session_config(
+                        SessionConfig::default().with_batch_size(batch_size),
+                    )
+                    .with_runtime(Arc::clone(&runtime)),
+            );
+            assert_deferred_filter_join(
+                (&left_rows, &left_batches),
+                (&right_rows, &right_batches),
+                join_type,
+                task_ctx,
+                &format!("batch_size={batch_size}"),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Small filtered key groups that reach a batch end, or continue into the
+/// next batch, take the buffered path, while the groups between them are
+/// evaluated from queued row pairs. Both must settle on the same matches
+/// wherever the batch boundaries fall.
+#[tokio::test]
+async fn bitwise_small_key_groups_across_batch_boundaries() -> Result<()> {
+    let left_rows = deferred_filter_rows(60, 7, 1, |k| 1 + k % 4);
+    let right_rows = deferred_filter_rows(60, 9, 2, |k| 1 + k * 3 % 5);
+
+    for (left_batch_rows, right_batch_rows) in [(1, 1), (3, 5), (7, 4), (64, 50)] {
+        let left_batches =
+            deferred_filter_batches(&left_rows, ["a1", "b1", "c1"], |i, _| {
+                (i + 1) % left_batch_rows == 0
+            });
+        let right_batches =
+            deferred_filter_batches(&right_rows, ["a2", "b1", "c2"], |i, _| {
+                (i + 1) % right_batch_rows == 0
+            });
+        for batch_size in [2, 8192] {
+            for join_type in [
+                LeftSemi, LeftAnti, RightSemi, RightAnti, LeftMark, RightMark,
+            ] {
+                let task_ctx = Arc::new(TaskContext::default().with_session_config(
+                    SessionConfig::default().with_batch_size(batch_size),
+                ));
+                assert_deferred_filter_join(
+                    (&left_rows, &left_batches),
+                    (&right_rows, &right_batches),
+                    join_type,
+                    task_ctx,
+                    &format!(
+                        "batch_size={batch_size}, input batches of \
+                         {left_batch_rows} and {right_batch_rows} rows"
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A filtered key group forming exactly `MAX_DEFERRED_PAIRS_PER_GROUP` row
+/// pairs is evaluated from queued pairs; one more pair sends it to the inner
+/// key buffer, which a 1-byte pool with spilling disabled refuses.
+#[tokio::test]
+async fn bitwise_key_group_above_deferred_pair_limit_is_buffered() -> Result<()> {
+    const { assert!(MAX_DEFERRED_PAIRS_PER_GROUP == 64) };
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(1, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+
+    // One key group per side, followed by a row whose key has no match so
+    // that the group ends inside its batch.
+    for (left_group_rows, right_group_rows, deferred) in
+        [(8, 8, true), (1, 64, true), (5, 13, false), (65, 1, false)]
+    {
+        let left_rows = deferred_filter_rows(1, 1, 1, |_| left_group_rows);
+        let right_rows = deferred_filter_rows(1, 1, 2, |_| right_group_rows);
+        let left_batches =
+            deferred_filter_batches(&left_rows, ["a1", "b1", "c1"], |_, _| false);
+        let right_batches =
+            deferred_filter_batches(&right_rows, ["a2", "b1", "c2"], |_, _| false);
+
+        for join_type in [LeftSemi, RightAnti, LeftMark] {
+            let task_ctx =
+                Arc::new(TaskContext::default().with_runtime(Arc::clone(&runtime)));
+            let result = assert_deferred_filter_join(
+                (&left_rows, &left_batches),
+                (&right_rows, &right_batches),
+                join_type,
+                task_ctx,
+                &format!("{left_group_rows} x {right_group_rows} rows"),
+            )
+            .await;
+            if deferred {
+                result?;
+            } else {
+                assert_contains!(
+                    result.unwrap_err().to_string(),
+                    "Disk spilling disabled"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A join filter over columns `c1` (left) and `c2` (right) of the given
+/// types, each the third column of its side.
+fn c1_c2_filter(
+    expression: PhysicalExprRef,
+    c1_type: DataType,
+    c2_type: DataType,
+) -> JoinFilter {
+    JoinFilter::new(
+        expression,
+        vec![
+            ColumnIndex {
+                index: 2,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: 2,
+                side: JoinSide::Right,
+            },
+        ],
+        Arc::new(Schema::new(vec![
+            Field::new("c1", c1_type, true),
+            Field::new("c2", c2_type, true),
+        ])),
+    )
+}
+
+/// Only filters that compare fixed-width columns are evaluated from queued
+/// row pairs: gathering a variable-width or run-end encoded column once per
+/// pair can overflow it, and an expression that can fail must not be
+/// evaluated for pairs the buffered path would have stopped before.
+#[test]
+fn bitwise_can_defer_filter() {
+    use super::bitwise_stream::can_defer_filter;
+    use datafusion_physical_expr::expressions::{
+        CastExpr, IsNotNullExpr, IsNullExpr, NotExpr,
+    };
+
+    let c1 = || Arc::new(Column::new("c1", 0)) as PhysicalExprRef;
+    let c2 = || Arc::new(Column::new("c2", 1)) as PhysicalExprRef;
+    let binary = |left: PhysicalExprRef, op: Operator, right: PhysicalExprRef| {
+        Arc::new(BinaryExpr::new(left, op, right)) as PhysicalExprRef
+    };
+    let zero = || Arc::new(Literal::new(ScalarValue::Int32(Some(0)))) as PhysicalExprRef;
+    let int_filter = |expression| {
+        can_defer_filter(&c1_c2_filter(expression, DataType::Int32, DataType::Int32))
+    };
+
+    // Comparisons, and what combines or negates them
+    for op in [
+        Operator::Eq,
+        Operator::NotEq,
+        Operator::Lt,
+        Operator::LtEq,
+        Operator::Gt,
+        Operator::GtEq,
+        Operator::IsDistinctFrom,
+        Operator::IsNotDistinctFrom,
+    ] {
+        assert!(int_filter(binary(c1(), op, c2())), "{op}");
+    }
+    assert!(int_filter(binary(
+        binary(c1(), Operator::Lt, c2()),
+        Operator::And,
+        binary(c2(), Operator::NotEq, zero()),
+    )));
+    assert!(int_filter(binary(
+        Arc::new(NotExpr::new(binary(c1(), Operator::Eq, c2()))),
+        Operator::Or,
+        Arc::new(IsNullExpr::new(c1())),
+    )));
+    assert!(int_filter(Arc::new(IsNotNullExpr::new(c2()))));
+
+    // Expressions that can fail on the data of a pair
+    for op in [
+        Operator::Plus,
+        Operator::Minus,
+        Operator::Multiply,
+        Operator::Divide,
+        Operator::Modulo,
+    ] {
+        assert!(
+            !int_filter(binary(binary(c1(), op, c2()), Operator::Gt, zero())),
+            "{op}"
+        );
+    }
+    assert!(!int_filter(binary(
+        Arc::new(CastExpr::new(c1(), DataType::Int8, None)),
+        Operator::Lt,
+        c2(),
+    )));
+
+    // Fixed-width columns only
+    let run_end_encoded = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+        Arc::new(Field::new("values", DataType::Int32, true)),
+    );
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
+    for (data_type, deferred) in [
+        (DataType::Int64, true),
+        (DataType::Float64, true),
+        (DataType::Boolean, true),
+        (DataType::Date32, true),
+        (DataType::Decimal128(12, 2), true),
+        (DataType::Utf8, false),
+        (DataType::Utf8View, false),
+        (DataType::Binary, false),
+        (run_end_encoded, false),
+        (dictionary, false),
+    ] {
+        // One side at a time: either column makes the filter ineligible.
+        for (c1_type, c2_type) in [
+            (data_type.clone(), DataType::Int64),
+            (DataType::Int64, data_type.clone()),
+        ] {
+            let filter =
+                c1_c2_filter(binary(c1(), Operator::NotEq, c2()), c1_type, c2_type);
+            assert_eq!(can_defer_filter(&filter), deferred, "{data_type}");
+        }
+    }
+}
+
+/// A filter that can fail keeps the buffered path, which stops at the first
+/// inner row matching every outer row of the group. Here `8 / 2 > 0` settles
+/// the key group before `8 / 0` is evaluated; the key group ends inside both
+/// batches, so it would otherwise be evaluated from queued row pairs, all of
+/// them.
+#[tokio::test]
+async fn bitwise_filter_that_can_fail_stops_at_first_match() -> Result<()> {
+    // Key 1 matches; keys 2 and 3 are on one side only.
+    let left = build_table(
+        ("a1", &vec![0, 1]),
+        ("b1", &vec![1, 2]),
+        ("c1", &vec![8, 1]),
+    );
+    let right = build_table(
+        ("a2", &vec![0, 1, 2]),
+        ("b1", &vec![1, 1, 3]),
+        ("c2", &vec![2, 0, 1]),
+    );
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+    )];
+    // c1 / c2 > 0
+    let filter = c1_c2_filter(
+        Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c1", 0)),
+                Operator::Divide,
+                Arc::new(Column::new("c2", 1)),
+            )),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+        )),
+        DataType::Int32,
+        DataType::Int32,
+    );
+
+    for (join_type, expected_a1) in [(LeftSemi, vec![0]), (LeftAnti, vec![1])] {
+        let join = join_with_filter(
+            Arc::clone(&left),
+            Arc::clone(&right),
+            on.clone(),
+            filter.clone(),
+            join_type,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?;
+        let batches =
+            common::collect(join.execute(0, Arc::new(TaskContext::default()))?).await?;
+        let a1: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(a1, expected_a1, "{join_type:?}");
+    }
+    Ok(())
+}
+
+/// A filter over a variable-width column keeps the buffered path even for a
+/// small key group that ends inside both batches: a 1-byte pool with
+/// spilling disabled refuses to buffer the inner key group.
+#[tokio::test]
+async fn bitwise_variable_width_filter_keeps_buffered_path() -> Result<()> {
+    use arrow::array::StringArray;
+
+    let table = |names: [&str; 3], keys: Vec<i32>, strings: Vec<&str>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(names[0], DataType::Int32, false),
+            Field::new(names[1], DataType::Int32, false),
+            Field::new(names[2], DataType::Utf8, false),
+        ]));
+        let ids: Vec<i32> = (0..keys.len() as i32).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(StringArray::from(strings)),
+            ],
+        )
+        .unwrap();
+        TestMemoryExec::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    };
+    // Key 1 matches; keys 2 and 3 are on one side only.
+    let left = table(["a1", "b1", "c1"], vec![1, 2], vec!["x", "y"]);
+    let right = table(["a2", "b1", "c2"], vec![1, 3], vec!["z", "w"]);
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+    )];
+    let filter = c1_c2_filter(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c1", 0)),
+            Operator::NotEq,
+            Arc::new(Column::new("c2", 1)),
+        )),
+        DataType::Utf8,
+        DataType::Utf8,
+    );
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(1, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        filter,
+        LeftSemi,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+    let err = common::collect(join.execute(0, task_ctx)?)
+        .await
+        .unwrap_err();
+    assert_contains!(err.to_string(), "Disk spilling disabled");
     Ok(())
 }
 

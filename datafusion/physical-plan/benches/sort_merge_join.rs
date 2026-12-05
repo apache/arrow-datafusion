@@ -93,6 +93,62 @@ fn schema() -> SchemaRef {
     ]))
 }
 
+/// Build pre-sorted batches of 8192 rows shaped like TPC-H `lineitem` rows
+/// per order: every key has 1 to 7 rows, of which about `keep_percent` are
+/// kept, and `data` is a pseudo-random value below 10,000.
+///
+/// The generator is deterministic and draws the same rows whatever
+/// `keep_percent` is, so a smaller percentage keeps a subset of the rows of a
+/// larger one, like two filters over one table in a self-join.
+fn build_small_group_batches(
+    num_keys: usize,
+    keep_percent: u64,
+    schema: &SchemaRef,
+) -> Vec<RecordBatch> {
+    // SplitMix64: enough randomness for benchmark data without a dependency.
+    let mut state = 0u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let mut keys = Vec::new();
+    let mut data = Vec::new();
+    for key in 0..num_keys {
+        let group_rows = 1 + next() % 7;
+        for _ in 0..group_rows {
+            let value = (next() % 10_000) as i64;
+            if next() % 100 < keep_percent {
+                keys.push(key as i64);
+                data.push(value);
+            }
+        }
+    }
+    let payload: Vec<String> = data.iter().map(|d| format!("val_{d}")).collect();
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(keys)),
+            Arc::new(Int64Array::from(data)),
+            Arc::new(StringArray::from(payload)),
+        ],
+    )
+    .unwrap();
+
+    let mut batches = Vec::new();
+    let mut offset = 0;
+    while offset < batch.num_rows() {
+        let len = (batch.num_rows() - offset).min(8192);
+        batches.push(batch.slice(offset, len));
+        offset += len;
+    }
+    batches
+}
+
 /// The join filter `left.data < right.data`.
 fn data_lt_filter() -> JoinFilter {
     data_filter(Operator::Lt)
@@ -396,6 +452,78 @@ fn bench_smj(c: &mut Criterion) {
                 do_join(left, right, datafusion_common::JoinType::LeftAnti, &rt)
             })
         });
+    }
+
+    // Filtered semi/anti joins over small key groups — 100K keys with 1 to 7
+    // rows per key on each side and the filter `left.data <> right.data`.
+    //
+    // This is the shape of the correlated `EXISTS` / `NOT EXISTS` subqueries
+    // of TPC-H q21, which join `lineitem` to itself on the order key. The
+    // outer side keeps 60% of the rows; the inner side keeps all of them for
+    // the semi join and the same 60% for the anti join.
+    {
+        let num_keys = 100_000;
+        let outer_batches = build_small_group_batches(num_keys, 60, &s);
+        for (name, join_type, inner_keep_percent) in [
+            (
+                "left_semi_small_groups_filtered",
+                datafusion_common::JoinType::LeftSemi,
+                100,
+            ),
+            (
+                "left_anti_small_groups_filtered",
+                datafusion_common::JoinType::LeftAnti,
+                60,
+            ),
+        ] {
+            let inner_batches =
+                build_small_group_batches(num_keys, inner_keep_percent, &s);
+            group.bench_function(BenchmarkId::new(name, num_keys), |b| {
+                b.iter(|| {
+                    let left = make_exec(&outer_batches, &s);
+                    let right = make_exec(&inner_batches, &s);
+                    do_join_with_filter(
+                        left,
+                        right,
+                        join_type,
+                        Some(data_filter(Operator::NotEq)),
+                        &rt,
+                    )
+                })
+            });
+        }
+    }
+
+    // Filtered semi join over square key groups — 80K rows per side with
+    // `group_rows` rows per key, so a key group forms `group_rows²` row pairs.
+    //
+    // These two sizes sit on either side of the largest group whose filter is
+    // evaluated from queued row pairs (64 pairs); the 81 pairs of the larger
+    // one go through the inner key buffer. `left.data <> right.data` passes
+    // for all but one inner row of every outer row, the best case for the
+    // buffered path: it settles a group after two inner rows.
+    {
+        let n = 80_000;
+        for group_rows in [8, 9] {
+            let left_batches = build_sorted_batches(n, n / group_rows, &s);
+            let right_batches = build_sorted_batches(n, n / group_rows, &s);
+            group.bench_function(
+                BenchmarkId::new("left_semi_square_groups_filtered", group_rows),
+                |b| {
+                    b.iter(|| {
+                        let left = make_exec(&left_batches, &s);
+                        let right = make_exec(&right_batches, &s);
+                        do_join_with_filter(
+                            left,
+                            right,
+                            datafusion_common::JoinType::LeftSemi,
+                            Some(data_filter(Operator::NotEq)),
+                            &rt,
+                        )
+                    })
+                },
+            );
+        }
     }
 
     // Multi-source interleave path — one buffered key group spanning many
