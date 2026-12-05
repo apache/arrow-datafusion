@@ -601,6 +601,71 @@ fn unparse_preserves_derived_aggregate_output_name() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_names_derived_table_columns() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select * from (select 'a', j1_id from j1 union all select 'b', j1_id from j1 union all select 'c', j1_id from j1) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "s"."Utf8(""a"")", "s"."j1_id" FROM (SELECT 'a' AS "Utf8(""a"")", "j1"."j1_id" FROM "j1" UNION ALL SELECT 'b' AS "Utf8(""a"")", "j1"."j1_id" FROM "j1" UNION ALL SELECT 'c' AS "Utf8(""a"")", "j1"."j1_id" FROM "j1") AS "s""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select * from (select 'parent', j1_id from j1 union select 'child', j1_id from j1) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "s"."Utf8(""parent"")", "s"."j1_id" FROM (SELECT 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1" UNION SELECT 'child' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1") AS "s""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: r#"select "Utf8(""parent"")", j1_id + 1 from (select 'parent', j1_id from j1 union all select 'child', j1_id from j1)"#,
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "Utf8(""parent"")", ("j1_id" + 1) FROM (SELECT 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1" UNION ALL SELECT 'child' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1") AS "derived_union""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select * from (select distinct 'parent', j1_id from j1) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "s"."Utf8(""parent"")", "s"."j1_id" FROM (SELECT DISTINCT 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1") AS "s""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select * from (select distinct on (j1_id) 'parent', j1_id from j1 order by j1_id) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "s"."Utf8(""parent"")", "s"."j1_id" FROM (SELECT DISTINCT ON ("j1"."j1_id") 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1" ORDER BY "j1"."j1_id" ASC NULLS LAST) AS "s""#,
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select * from (select 'parent', j1_id from j1 order by j1_id limit 1) s",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "s"."Utf8(""parent"")", "s"."j1_id" FROM (SELECT 'parent' AS "Utf8(""parent"")", "j1"."j1_id" FROM "j1" ORDER BY "j1"."j1_id" ASC NULLS LAST LIMIT 1) AS "s""#,
+    );
+    Ok(())
+}
+
+#[test]
+fn unparse_keeps_derived_union_of_aggregates_unnamed() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("j1_id", DataType::Int32, false)]);
+    let aggregate = || {
+        table_scan(Some("j1"), &schema, None)?
+            .aggregate(vec![col("j1.j1_id")], vec![sum(col("j1.j1_id"))])?
+            .build()
+    };
+    let plan = LogicalPlanBuilder::from(aggregate()?)
+        .union(aggregate()?)?
+        .alias("s")?
+        .project(vec![col("s.j1_id")])?
+        .build()?;
+
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT "s"."j1_id" FROM (SELECT sum("j1"."j1_id"), "j1"."j1_id" FROM "j1" GROUP BY "j1"."j1_id" UNION ALL SELECT sum("j1"."j1_id"), "j1"."j1_id" FROM "j1" GROUP BY "j1"."j1_id") AS "s""#
+    );
+    Ok(())
+}
+
+#[test]
 fn roundtrip_rebases_derived_projection_references() -> Result<(), DataFusionError> {
     roundtrip_statement_with_dialect_helper!(
         sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta);",

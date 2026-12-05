@@ -38,8 +38,8 @@ use datafusion_common::{
 use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX};
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
-    LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    Limit, LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort,
+    SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -586,6 +586,24 @@ impl Unparser<'_> {
         }
     }
 
+    /// Whether the outermost `SELECT` that `plan` unparses to lists exactly the
+    /// columns of `plan`'s schema, so its items can be named after them.
+    fn can_name_output_columns(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Projection(_) | LogicalPlan::Distinct(Distinct::On(_)) => true,
+            LogicalPlan::Union(union) => union
+                .inputs
+                .first()
+                .is_some_and(|input| Self::can_name_output_columns(input)),
+            LogicalPlan::Distinct(Distinct::All(input))
+            | LogicalPlan::Limit(Limit { input, .. })
+            | LogicalPlan::Sort(Sort { input, .. }) => {
+                Self::can_name_output_columns(input)
+            }
+            _ => false,
+        }
+    }
+
     fn derive(
         &self,
         plan: &LogicalPlan,
@@ -593,7 +611,7 @@ impl Unparser<'_> {
         alias: Option<ast::TableAlias>,
         lateral: bool,
     ) -> Result<()> {
-        let preserve_names = matches!(plan, LogicalPlan::Projection(_))
+        let preserve_names = Self::can_name_output_columns(plan)
             && alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
         let mut derived_builder = DerivedRelationBuilder::default();
         if preserve_names {
