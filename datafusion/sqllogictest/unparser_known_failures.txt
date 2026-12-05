@@ -56,6 +56,7 @@ cast_extension_type_metadata.slt
 coalesce.slt
 cosine_distance.slt
 cte.slt
+cte_auto_materialize.slt
 cte_materialized.slt
 date_bin_errors.slt
 datetime/arith_date_time.slt

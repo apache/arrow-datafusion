@@ -318,6 +318,18 @@ After the scans get new types, the closure must recompute the schemas of the
 continuation from its leaves, because the plans above a scan keep their old
 schemas until it does.
 
+### Automatic materialized CTEs
+
+`MaterializedCte::is_automatic` is `false` for a CTE with `AS MATERIALIZED`. It
+is `true` when the SQL planner created the node because
+`datafusion.optimizer.enable_automatic_cte_materialization` is on (the default
+is off). Set it with `MaterializedCteBuilder::with_automatic`. The optimizer
+rule `InlineAutomaticCtes` replaces an automatic node with
+`MaterializedCte::inline` when materialization is not expected to help. With the
+option on, a plan that is not optimized has these nodes for each CTE, and the
+unparser, the Substrait producer and the protobuf serializer return a "not
+implemented" error for them.
+
 ### Null-aware sort-merge joins add a protobuf field
 
 `SortMergeJoinExec` now supports null-aware (`NOT IN`) semantics for

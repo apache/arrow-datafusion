@@ -104,6 +104,12 @@ pub struct MaterializedCte {
     pub(crate) cte: Arc<LogicalPlan>,
     /// The query that declared the CTE and reads it
     pub(crate) continuation: Arc<LogicalPlan>,
+    /// `false` when the query asked for this node with `AS MATERIALIZED`.
+    /// `true` when the planner created the node without a directive from the
+    /// user (see `datafusion.optimizer.enable_automatic_cte_materialization`).
+    /// The optimizer can replace an automatic node with [`Self::inline`], and
+    /// never does that for an explicit node.
+    pub(crate) automatic: bool,
 }
 
 /// Builds a [`MaterializedCte`]: the body first, then one
@@ -134,6 +140,7 @@ pub struct MaterializedCteBuilder {
     id: MaterializedCteId,
     name: String,
     body: Arc<LogicalPlan>,
+    automatic: bool,
 }
 
 impl MaterializedCteBuilder {
@@ -143,7 +150,20 @@ impl MaterializedCteBuilder {
             id: MaterializedCteId::next(),
             name: name.into(),
             body: Arc::new(body),
+            automatic: false,
         }
+    }
+
+    /// Mark the node as automatic or explicit. See
+    /// [`MaterializedCte::is_automatic`].
+    pub fn with_automatic(mut self, automatic: bool) -> Self {
+        self.automatic = automatic;
+        self
+    }
+
+    /// Returns `true` when the node will be automatic.
+    pub fn is_automatic(&self) -> bool {
+        self.automatic
     }
 
     /// A scan of all the columns of the body. Call this once for each
@@ -163,6 +183,7 @@ impl MaterializedCteBuilder {
     /// the names and types of the columns of the body that it reads.
     pub fn build(self, continuation: LogicalPlan) -> Result<MaterializedCte> {
         MaterializedCte::try_new(self.id, self.name, self.body, Arc::new(continuation))
+            .map(|cte| cte.with_automatic(self.automatic))
     }
 }
 
@@ -197,7 +218,100 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            automatic: false,
         })
+    }
+
+    /// Mark this node as automatic or explicit. See [`Self::is_automatic`].
+    pub fn with_automatic(mut self, automatic: bool) -> Self {
+        self.automatic = automatic;
+        self
+    }
+
+    /// Returns `true` when the user did not ask for this node with `AS
+    /// MATERIALIZED`, so the optimizer is free to inline it.
+    pub fn is_automatic(&self) -> bool {
+        self.automatic
+    }
+
+    /// Return the continuation with a copy of the body in place of each scan
+    /// of this CTE, also in subquery expressions. The result does not contain
+    /// this node, and computes the body once for each scan.
+    ///
+    /// Each copy has the schema of the scan that it replaces, so the parents
+    /// of the scans stay valid. A copy for a scan with a
+    /// [`projection`](MaterializedCteScan::projection) outputs only the
+    /// columns that the scan reads.
+    pub fn inline(&self) -> Result<LogicalPlan> {
+        let id = self.id;
+        self.continuation
+            .as_ref()
+            .clone()
+            .transform_down_with_subqueries(|node| match node {
+                // A nested occurrence of the same CTE owns the scans below it.
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(ref nested))
+                    if nested.id == id =>
+                {
+                    Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
+                }
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
+                    if scan.id == id =>
+                {
+                    Ok(Transformed::new(
+                        self.body_with_schema_of(&scan)?,
+                        true,
+                        TreeNodeRecursion::Jump,
+                    ))
+                }
+                _ => Ok(Transformed::no(node)),
+            })
+            .map(|t| t.data)
+    }
+
+    /// Return a copy of the body that outputs the columns that `scan` reads,
+    /// with the qualified column names of `scan`.
+    fn body_with_schema_of(&self, scan: &MaterializedCteScan) -> Result<LogicalPlan> {
+        let body = self.cte.as_ref().clone();
+        let body_schema = body.schema();
+        let body_len = body_schema.fields().len();
+        // The positions of the columns of the body that the scan outputs.
+        let indices: Vec<usize> = match scan.projection() {
+            Some(projection) => projection.to_vec(),
+            None => (0..body_len).collect(),
+        };
+        if indices.len() != scan.schema.fields().len()
+            || indices.iter().any(|index| *index >= body_len)
+        {
+            return internal_err!(
+                "A scan of the materialized CTE {} does not match the {body_len} columns of the CTE",
+                self.name
+            );
+        }
+        let same_columns = indices.iter().copied().eq(0..body_len)
+            && scan
+                .schema
+                .iter()
+                .zip(body_schema.iter())
+                .all(|((sq, sf), (bq, bf))| sq == bq && sf.name() == bf.name());
+        if same_columns {
+            return Ok(body);
+        }
+        // The scan reads a subset of the columns, or a rule changed the names
+        // of the body after the scan was created.
+        let exprs = indices
+            .iter()
+            .zip(scan.schema.iter())
+            .map(|(index, (sq, sf))| {
+                let (bq, bf) = body_schema.qualified_field(*index);
+                let column = Expr::Column(Column::from((bq, bf)));
+                if sq == bq && sf.name() == bf.name() {
+                    column
+                } else {
+                    column.alias_qualified(sq.cloned(), sf.name())
+                }
+            })
+            .collect();
+        Projection::try_new(exprs, Arc::new(body)).map(LogicalPlan::Projection)
     }
 
     /// The id that binds the scans in the continuation to this node.
@@ -265,9 +379,12 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            automatic,
         } = self;
-        f(Arc::unwrap_or_clone(continuation))?
-            .map_data(|continuation| Self::try_new(id, name, cte, Arc::new(continuation)))
+        f(Arc::unwrap_or_clone(continuation))?.map_data(|continuation| {
+            Self::try_new(id, name, cte, Arc::new(continuation))
+                .map(|cte| cte.with_automatic(automatic))
+        })
     }
 
     /// Replace the body with the result of `f`. The scans do not change.
@@ -283,9 +400,12 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            automatic,
         } = self;
-        f(Arc::unwrap_or_clone(cte))?
-            .map_data(|cte| Self::try_new(id, name, Arc::new(cte), continuation))
+        f(Arc::unwrap_or_clone(cte))?.map_data(|cte| {
+            Self::try_new(id, name, Arc::new(cte), continuation)
+                .map(|cte| cte.with_automatic(automatic))
+        })
     }
 
     /// Replace the body with the result of `f`, give each scan the new types
@@ -306,6 +426,7 @@ impl MaterializedCte {
             name,
             cte,
             continuation,
+            automatic,
         } = self;
         let body = f(Arc::unwrap_or_clone(cte))?;
         let continuation = Self::map_scans(id, continuation, |scan| {
@@ -318,6 +439,7 @@ impl MaterializedCte {
         })?;
         let continuation = f(Arc::unwrap_or_clone(continuation))?;
         Self::try_new(id, name, Arc::new(body), Arc::new(continuation))
+            .map(|cte| cte.with_automatic(automatic))
     }
 
     /// Remove from the body the columns that no scan of this CTE reads. The
@@ -418,6 +540,7 @@ impl MaterializedCte {
             name: self.name.clone(),
             cte,
             continuation,
+            automatic: self.automatic,
         }
     }
 }
@@ -810,6 +933,7 @@ mod tests {
             name: "c".to_string(),
             cte: empty(false),
             continuation: empty(false),
+            automatic: false,
         };
         let mut b = a.clone();
         assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
@@ -1320,6 +1444,77 @@ mod tests {
         assert_eq!(MaterializedCteScan::find_in(&plan, other)?.len(), 1);
         assert!(
             MaterializedCteScan::find_in(&plan, MaterializedCteId::next())?.is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_replaces_the_scans_and_keeps_their_schema() -> Result<()> {
+        let id = MaterializedCteId::next();
+        // The scan in the subquery expression has another qualifier than the
+        // body, so its copy of the body gets a projection.
+        let other_schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let other = LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(
+            MaterializedCteScan::new(
+                id,
+                "c",
+                Arc::new(DFSchema::try_from_qualified_schema("d", &other_schema)?),
+            ),
+        ));
+        let continuation = LogicalPlanBuilder::from(scan(id, DataType::Int32))
+            .filter(exists(Arc::new(other)))?
+            .build()?;
+        let cte = MaterializedCte::try_new(
+            id,
+            "c",
+            body(DataType::Int32),
+            Arc::new(continuation),
+        )?
+        .with_automatic(true);
+        assert!(cte.is_automatic());
+        assert_eq!(
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte.clone()))
+                .display_indent()
+                .to_string()
+                .lines()
+                .next(),
+            Some("MaterializedCte: name=c, automatic=true")
+        );
+
+        let inlined = cte.inline()?;
+        assert_eq!(inlined.schema(), cte.schema());
+        assert!(MaterializedCteScan::find_in(&inlined, id)?.is_empty());
+        assert_eq!(
+            inlined.display_indent().to_string(),
+            "Filter: EXISTS (<subquery>)\
+            \n  Subquery:\
+            \n    Projection: c.a AS a\
+            \n      EmptyRelation: rows=0\
+            \n  EmptyRelation: rows=0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_applies_the_projection_of_a_scan() -> Result<()> {
+        let builder = MaterializedCteBuilder::new(
+            "c",
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: wide_schema(),
+            }),
+        );
+        // The scan reads the columns 2 and 0 of the body, in this order.
+        let scan = builder.scan().with_projection(&[2, 0])?;
+        let expected_schema = Arc::clone(scan.schema());
+        let cte = builder.build(LogicalPlan::from(scan))?;
+
+        let inlined = cte.inline()?;
+        assert_eq!(inlined.schema(), &expected_schema);
+        assert_eq!(
+            inlined.display_indent().to_string(),
+            "Projection: c.c, c.a\
+            \n  EmptyRelation: rows=0"
         );
         Ok(())
     }

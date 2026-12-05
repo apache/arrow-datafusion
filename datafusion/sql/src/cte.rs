@@ -23,6 +23,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<MaterializedCteBuilder>> {
         let is_recursive = with.recursive;
+        // Without a directive, a CTE of a `WITH RECURSIVE` block is always
+        // inlined.
+        let automatic_enabled = !is_recursive
+            && self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_automatic_cte_materialization;
         let mut materialized = vec![];
         // Process CTEs from top to bottom
         for cte in with.cte_tables {
@@ -48,8 +56,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             // A body that refers to an outer query would have to run once
             // per outer row, which is not supported. Such a CTE is inlined,
             // as if MATERIALIZED was not given.
-            let is_materialized = cte.materialized
-                == Some(CteAsMaterialized::Materialized)
+            //
+            // Without a directive, the CTE is planned as an automatic
+            // materialized CTE when the option is on, and the optimizer
+            // decides if it stays materialized (`InlineAutomaticCtes`).
+            // `NOT MATERIALIZED` always inlines the CTE here.
+            let automatic = cte.materialized.is_none() && automatic_enabled;
+            let is_materialized = (automatic
+                || cte.materialized == Some(CteAsMaterialized::Materialized))
                 && cte_plan.all_out_ref_exprs().is_empty();
             let final_plan = if is_recursive {
                 LogicalPlanBuilder::from(cte_plan)
@@ -64,7 +78,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // Every reference reads the shared result instead of a copy
                 // of the body. The body is already planned, so a reference
                 // of a recursive CTE to itself stays a work table scan.
-                let builder = MaterializedCteBuilder::new(cte_name.clone(), final_plan);
+                let builder = MaterializedCteBuilder::new(cte_name.clone(), final_plan)
+                    .with_automatic(automatic);
                 planner_context.insert_cte(cte_name, builder.scan().into());
                 materialized.push(builder);
                 continue;
