@@ -577,10 +577,60 @@ fn first_last_nested_view(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measure complete SQL queries whose partial aggregates can cross the probe
+/// threshold. The smaller fixtures above do not exercise skipping or re-probing.
+fn partial_aggregation_reprobe(c: &mut Criterion) {
+    let cases = [
+        ("unique_short", 2_000_000, Some("value * 104729 % 2000000")),
+        ("unique_long", 10_000_000, Some("value * 104729 % 10000000")),
+        (
+            "changing",
+            2_000_000,
+            Some("CASE WHEN value <= 400000 THEN value ELSE value % 1000 END"),
+        ),
+        (
+            "late_change",
+            12_000_000,
+            Some(
+                "CASE WHEN value <= 8000000 THEN value * 104729 % 8000000 \
+                 ELSE value % 1000 END",
+            ),
+        ),
+        ("repeated", 2_000_000, Some("value % 1000")),
+        ("ungrouped", 2_000_000, None),
+    ];
+    let rt = Runtime::new().unwrap();
+    let mut group = c.benchmark_group("partial_aggregation_reprobe");
+    let mut config = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_batch_size(8192);
+    let execution = &mut config.options_mut().execution;
+    execution.skip_partial_aggregation_probe_rows_threshold = 100_000;
+    execution.skip_partial_aggregation_probe_ratio_threshold = 0.8;
+    let ctx = Arc::new(Mutex::new(SessionContext::new_with_config(config)));
+
+    for (name, input_rows, key) in cases {
+        let sql = match key {
+            Some(key) => format!(
+                "SELECT {key} AS k, SUM(value) AS total \
+                 FROM generate_series(1, {input_rows}) GROUP BY k"
+            ),
+            None => format!(
+                "SELECT SUM(value) AS total FROM generate_series(1, {input_rows})"
+            ),
+        };
+        group.bench_function(name, |b| {
+            b.iter(|| query(ctx.clone(), &rt, &sql));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     criterion_benchmark,
     fully_ordered,
-    first_last_nested_view
+    first_last_nested_view,
+    partial_aggregation_reprobe
 );
 criterion_main!(benches);
