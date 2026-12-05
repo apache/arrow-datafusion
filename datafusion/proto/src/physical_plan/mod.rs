@@ -622,14 +622,17 @@ mod tests {
         use datafusion_expr::function::AccumulatorArgs;
         use datafusion_expr::{
             Accumulator, AggregateUDFImpl, ColumnarValue, PartitionEvaluator,
-            ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility, WindowUDFImpl,
+            ScalarFunctionArgs, ScalarUDFImpl, Signature, UDFState, Volatility,
+            WindowUDFImpl,
         };
         use datafusion_functions_window_common::field::WindowUDFFieldArgs;
         use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
+        use datafusion_physical_plan::proto::EncodedFunction;
 
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TestUdf {
             signature: Signature,
+            self_encoded: bool,
         }
 
         impl TestUdf {
@@ -639,6 +642,15 @@ mod tests {
                         vec![DataType::Int64],
                         Volatility::Immutable,
                     ),
+                    self_encoded: false,
+                }
+            }
+
+            /// An instance that writes its own state.
+            fn self_encoded() -> Self {
+                Self {
+                    self_encoded: true,
+                    ..Self::new()
                 }
             }
         }
@@ -646,6 +658,12 @@ mod tests {
         impl ScalarUDFImpl for TestUdf {
             fn name(&self) -> &str {
                 "test_udf"
+            }
+            fn try_encode_state(&self) -> Result<Option<UDFState>> {
+                Ok(self.self_encoded.then(|| UDFState {
+                    type_name: "test.TestUdf",
+                    payload: b"state".to_vec(),
+                }))
             }
             fn signature(&self) -> &Signature {
                 &self.signature
@@ -664,6 +682,7 @@ mod tests {
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TestUdaf {
             signature: Signature,
+            self_encoded: bool,
         }
 
         impl TestUdaf {
@@ -673,6 +692,15 @@ mod tests {
                         vec![DataType::Int64],
                         Volatility::Immutable,
                     ),
+                    self_encoded: false,
+                }
+            }
+
+            /// An instance that writes its own state.
+            fn self_encoded() -> Self {
+                Self {
+                    self_encoded: true,
+                    ..Self::new()
                 }
             }
         }
@@ -680,6 +708,12 @@ mod tests {
         impl AggregateUDFImpl for TestUdaf {
             fn name(&self) -> &str {
                 "test_udaf"
+            }
+            fn try_encode_state(&self) -> Result<Option<UDFState>> {
+                Ok(self.self_encoded.then(|| UDFState {
+                    type_name: "test.TestUdaf",
+                    payload: b"state".to_vec(),
+                }))
             }
             fn signature(&self) -> &Signature {
                 &self.signature
@@ -698,6 +732,7 @@ mod tests {
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TestUdwf {
             signature: Signature,
+            self_encoded: bool,
         }
 
         impl TestUdwf {
@@ -707,6 +742,15 @@ mod tests {
                         vec![DataType::Int64],
                         Volatility::Immutable,
                     ),
+                    self_encoded: false,
+                }
+            }
+
+            /// An instance that writes its own state.
+            fn self_encoded() -> Self {
+                Self {
+                    self_encoded: true,
+                    ..Self::new()
                 }
             }
         }
@@ -714,6 +758,12 @@ mod tests {
         impl WindowUDFImpl for TestUdwf {
             fn name(&self) -> &str {
                 "test_udwf"
+            }
+            fn try_encode_state(&self) -> Result<Option<UDFState>> {
+                Ok(self.self_encoded.then(|| UDFState {
+                    type_name: "test.TestUdwf",
+                    payload: b"state".to_vec(),
+                }))
             }
             fn signature(&self) -> &Signature {
                 &self.signature
@@ -891,6 +941,85 @@ mod tests {
                 ctx.encode_udwf(&WindowUDF::from(TestUdwf::new()))?
                     .as_deref(),
                 Some(b"test_udwf".as_slice())
+            );
+            Ok(())
+        }
+
+        /// `PayloadCodec` writes bytes for every function. A function's own
+        /// state must win over those bytes, and a channel with no slot for the
+        /// type name must fail instead of dropping the state.
+        #[test]
+        fn bytes_only_encoders_reject_self_encoded_functions() {
+            let codec = PayloadCodec;
+            let converter = DefaultPhysicalProtoConverter {};
+            let encoder = encode_ctx_over(&codec, &converter);
+            let ctx = ExecutionPlanEncodeCtx::new(&encoder);
+
+            let err = ctx
+                .encode_udf(&ScalarUDF::from(TestUdf::self_encoded()))
+                .unwrap_err();
+            assert_eq!(
+                err.strip_backtrace(),
+                "This feature is not implemented: Scalar function 'test_udf' (type \
+                 'test.TestUdf') encodes its own state, which this plan node cannot \
+                 carry"
+            );
+            let err = ctx
+                .encode_udaf(&AggregateUDF::from(TestUdaf::self_encoded()))
+                .unwrap_err();
+            assert_eq!(
+                err.strip_backtrace(),
+                "This feature is not implemented: Aggregate function 'test_udaf' (type \
+                 'test.TestUdaf') encodes its own state, which this plan node cannot \
+                 carry. Use `encode_udaf_definition`"
+            );
+            let err = ctx
+                .encode_udwf(&WindowUDF::from(TestUdwf::self_encoded()))
+                .unwrap_err();
+            assert_eq!(
+                err.strip_backtrace(),
+                "This feature is not implemented: Window function 'test_udwf' (type \
+                 'test.TestUdwf') encodes its own state, which this plan node cannot \
+                 carry. Use `encode_udwf_definition`"
+            );
+        }
+
+        #[test]
+        fn definition_encoders_prefer_function_state_over_codec() -> Result<()> {
+            let codec = PayloadCodec;
+            let converter = DefaultPhysicalProtoConverter {};
+            let encoder = encode_ctx_over(&codec, &converter);
+            let ctx = ExecutionPlanEncodeCtx::new(&encoder);
+
+            assert_eq!(
+                ctx.encode_udaf_definition(
+                    &AggregateUDF::from(TestUdaf::self_encoded())
+                )?,
+                EncodedFunction {
+                    payload: Some(b"state".to_vec()),
+                    type_name: Some("test.TestUdaf".to_string()),
+                }
+            );
+            assert_eq!(
+                ctx.encode_udwf_definition(&WindowUDF::from(TestUdwf::self_encoded()))?,
+                EncodedFunction {
+                    payload: Some(b"state".to_vec()),
+                    type_name: Some("test.TestUdwf".to_string()),
+                }
+            );
+            assert_eq!(
+                ctx.encode_udaf_definition(&AggregateUDF::from(TestUdaf::new()))?,
+                EncodedFunction {
+                    payload: Some(b"test_udaf".to_vec()),
+                    type_name: None,
+                }
+            );
+            assert_eq!(
+                ctx.encode_udwf_definition(&WindowUDF::from(TestUdwf::new()))?,
+                EncodedFunction {
+                    payload: Some(b"test_udwf".to_vec()),
+                    type_name: None,
+                }
             );
             Ok(())
         }
