@@ -31,12 +31,12 @@ use datafusion_physical_plan::{ExecutionPlan, collect};
 use std::sync::Arc;
 
 use crate::physical_optimizer::test_utils::{
-    OptimizationTest, TestScan, coalesce_partitions_exec, exact_memory_exec,
+    OptimizationTest, TestScan, coalesce_partitions_exec, exact_memory_exec, filter_exec,
     inexact_memory_exec, parquet_exec, parquet_exec_with_sort, projection_exec,
     projection_exec_with_alias, repartition_exec, schema, simple_projection_exec,
     sort_exec, sort_exec_with_fetch, sort_exec_with_fetch_and_preserve_partitioning,
     sort_expr, sort_expr_named, sort_preserving_merge_exec_with_fetch,
-    test_scan_with_ordering,
+    test_scan_with_ordering, union_exec,
 };
 
 #[test]
@@ -1554,4 +1554,226 @@ async fn test_sort_pushdown_exact_partitioned_fetch_through_projection_returns_t
     ];
     assert_batches_eq!(expected, &batches);
     Ok(())
+}
+
+// ============================================================================
+// UNION TESTS
+// ============================================================================
+
+#[test]
+fn test_sort_pushdown_through_union_exact() {
+    // Every input of the union is exact, so the per-partition sort is removed
+    // and the merge above the union combines the inputs.
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(ordering.clone(), Some(10), union);
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+        -     UnionExec
+        -       TestScan
+        -       TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+          -   BufferExec: capacity=1073741824
+          -     UnionExec
+          -       GlobalLimitExec: skip=0, fetch=10
+          -         TestScan: requested_ordering=[a@0 DESC NULLS LAST]
+          -       GlobalLimitExec: skip=0, fetch=10
+          -         TestScan: requested_ordering=[a@0 DESC NULLS LAST]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_union_inexact_input_keeps_sort() {
+    // One input is only inexact, so the sort stays. Only the inexact input is
+    // rewritten: an exact rewrite pays off only when it replaces the sort.
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+        Arc::new(TestScan::new(schema.clone(), vec![])),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(ordering.clone(), Some(10), union);
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+        -     UnionExec
+        -       TestScan
+        -       TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+          -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+          -     UnionExec
+          -       TestScan
+          -       TestScan: requested_ordering=[a@0 DESC NULLS LAST]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_union_under_coalesce_unchanged() {
+    // Every input is exact, but the coalesce above the union keeps the sort,
+    // so the exact rewrites would not pay off and the plan is unchanged.
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let plan = sort_exec(ordering, coalesce_partitions_exec(union));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+        -   CoalescePartitionsExec
+        -     UnionExec
+        -       TestScan
+        -       TestScan
+      output:
+        Ok:
+          - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+          -   CoalescePartitionsExec
+          -     UnionExec
+          -       TestScan
+          -       TestScan
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_union_unsupported_input_keeps_sort() {
+    // A `FilterExec` input can't take the ordering, so the sort stays. No input
+    // is inexact, so the plan is unchanged.
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true)),
+        filter_exec(expressions::lit(true), parquet_exec(schema.clone())),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(ordering.clone(), Some(10), union);
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+        -     UnionExec
+        -       TestScan
+        -       FilterExec: true
+        -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+          -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+          -     UnionExec
+          -       TestScan
+          -       FilterExec: true
+          -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_union_all_unsupported_unchanged() {
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        filter_exec(expressions::lit(true), parquet_exec(schema.clone())),
+        filter_exec(expressions::lit(true), parquet_exec(schema)),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(ordering.clone(), Some(10), union);
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+        -     UnionExec
+        -       FilterExec: true
+        -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+        -       FilterExec: true
+        -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 DESC NULLS LAST], fetch=10
+          -   SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+          -     UnionExec
+          -       FilterExec: true
+          -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+          -       FilterExec: true
+          -         DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_union_all_unsupported_standalone_topk_unchanged() {
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let union = union_exec(vec![
+        filter_exec(expressions::lit(true), parquet_exec(schema.clone())),
+        filter_exec(expressions::lit(true), parquet_exec(schema)),
+    ]);
+    let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
+    let plan = sort_exec_with_fetch_and_preserve_partitioning(ordering, Some(10), union);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+        -   UnionExec
+        -     FilterExec: true
+        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+        -     FilterExec: true
+        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+      output:
+        Ok:
+          - SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[true]
+          -   UnionExec
+          -     FilterExec: true
+          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+          -     FilterExec: true
+          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+    "
+    );
 }

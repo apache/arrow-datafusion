@@ -15,7 +15,8 @@ use std::task::{Context, Poll};
 
 use super::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties, RecordBatchStream, SendableRecordBatchStream, Statistics,
+    PlanProperties, RecordBatchStream, SendableRecordBatchStream,
+    SortOrderPushdownResult, Statistics,
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 use crate::execution_plan::LimitBehavior;
@@ -46,7 +47,7 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use datafusion_physical_expr::{
-    EquivalenceProperties, PhysicalExpr, calculate_union, conjunction,
+    EquivalenceProperties, PhysicalExpr, PhysicalSortExpr, calculate_union, conjunction,
 };
 
 use futures::Stream;
@@ -453,6 +454,70 @@ impl ExecutionPlan for UnionExec {
 
     fn limit_behavior(&self) -> LimitBehavior {
         LimitBehavior::CopyToChildren
+    }
+
+    /// Pushes `order` into every input. Each output partition is one input
+    /// partition, so the union is `Exact` only when every input is.
+    ///
+    /// A union with several partitions sits below a per-partition sort under a
+    /// [`SortPreservingMergeExec`], so the merge across partitions is already
+    /// in place, or below a [`CoalescePartitionsExec`], which keeps an `Exact`
+    /// input over several partitions as it was.
+    ///
+    /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
+    /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let results = self
+            .inputs
+            .iter()
+            .map(|input| input.try_pushdown_sort(order))
+            .collect::<Result<Vec<_>>>()?;
+
+        let exact_inputs = results
+            .iter()
+            .map(|result| match result {
+                SortOrderPushdownResult::Exact { inner } => Some(Arc::clone(inner)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(exact_inputs) = exact_inputs {
+            let inner = UnionExec::try_new(exact_inputs)?;
+            // The merge above checks the union's ordering, so claim `Exact`
+            // only when the union reports it.
+            if inner
+                .equivalence_properties()
+                .ordering_satisfy(order.iter().cloned())?
+            {
+                return Ok(SortOrderPushdownResult::Exact { inner });
+            }
+        }
+
+        // The sort stays, so keep only `Inexact` rewrites. An exact rewrite,
+        // such as a parquet scan that buffers a row group to read it back to
+        // front, only pays off when it replaces the sort (see
+        // `FileScanConfig::try_pushdown_sort`).
+        let mut any_inexact = false;
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(results)
+            .map(|(input, result)| match result {
+                SortOrderPushdownResult::Inexact { inner } => {
+                    any_inexact = true;
+                    inner
+                }
+                _ => Arc::clone(input),
+            })
+            .collect();
+        if !any_inexact {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: UnionExec::try_new(inputs)?,
+        })
     }
 
     /// Tries to push `projection` down through `union`. If possible, performs the

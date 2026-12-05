@@ -364,6 +364,15 @@ impl ExecutionPlan for CoalescePartitionsExec {
         let has_multiple_partitions =
             self.input.output_partitioning().partition_count() > 1;
 
+        // The sort above stays, so an exact rewrite does not pay off: it may
+        // buffer a row group to read it back to front (see
+        // `FileScanConfig::try_pushdown_sort`). Keep the input as it was.
+        if has_multiple_partitions
+            && matches!(result, SortOrderPushdownResult::Exact { .. })
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
         result
             .try_map(|new_input| {
                 Ok(
