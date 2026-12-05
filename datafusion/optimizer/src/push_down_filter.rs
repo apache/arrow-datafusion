@@ -1838,6 +1838,7 @@ fn expr_columns(exprs: &[Expr]) -> HashSet<Column> {
 mod tests {
     use std::cmp::Ordering;
     use std::fmt::{Debug, Formatter};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use arrow::datatypes::{Field, Metadata, Schema, SchemaRef};
     use async_trait::async_trait;
@@ -5204,62 +5205,114 @@ mod tests {
         )
     }
 
-    /// The fetch of a scan applies after its filters, so a predicate above a
-    /// pure extraction projection must not reach a scan with a fetch.
-    #[test]
-    fn predicate_above_pure_extraction_projection_skips_scan_with_fetch() -> Result<()> {
-        let LogicalPlan::TableScan(scan) = test_table_scan()? else {
-            unreachable!()
-        };
-        let scan_with_fetch = LogicalPlan::TableScan(TableScan {
-            fetch: Some(10),
-            ..scan
+    /// Applies every predicate exactly, advertises skip pushdown, and counts
+    /// the calls to `supports_filters_pushdown`.
+    #[derive(Debug, Default)]
+    struct CountingExactProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TableSource for CountingExactProvider {
+        fn schema(&self) -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Int64, true),
+            ]))
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+        }
+
+        fn supports_skip_pushdown(&self) -> bool {
+            true
+        }
+    }
+
+    /// A filter on a pass-through column above a pure extraction projection
+    /// over a scan of `source` with the given bounds.
+    fn filter_above_extraction_projection_over_bounded_scan(
+        source: &Arc<CountingExactProvider>,
+        fetch: Option<usize>,
+        skip: Option<usize>,
+    ) -> Result<LogicalPlan> {
+        let scan = LogicalPlan::TableScan(TableScan {
+            table_name: "test".into(),
+            filters: vec![],
+            projected_schema: Arc::new(DFSchema::try_from(source.schema())?),
+            projection: None,
+            source: Arc::clone(source) as _,
+            fetch,
+            skip,
+            statistics_requests: Box::default(),
         });
-        let proj = LogicalPlanBuilder::from(scan_with_fetch)
+        LogicalPlanBuilder::from(scan)
             .project(vec![
                 leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
                 col("b"),
             ])?
-            .build()?;
-        let plan = LogicalPlanBuilder::from(proj)
             .filter(col("b").gt(lit(5i64)))?
-            .build()?;
+            .build()
+    }
+
+    /// The fetch of a scan applies after its filters, so a predicate above a
+    /// pure extraction projection must not reach a scan with a fetch. The
+    /// source would apply the predicate exactly, and the rule does not ask it.
+    #[test]
+    fn predicate_above_pure_extraction_projection_skips_scan_with_fetch() -> Result<()> {
+        let source = Arc::new(CountingExactProvider::default());
+        let plan = filter_above_extraction_projection_over_bounded_scan(
+            &source,
+            Some(10),
+            None,
+        )?;
 
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Filter: test.b > Int64(5)
-          Projection: leaf_udf(test.a) AS __datafusion_extracted_1, test.b
+        Filter: b > Int64(5)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, b
             TableScan: test, fetch=10
         "
-        )
+        )?;
+        assert_eq!(source.calls.load(AtomicOrdering::Relaxed), 0);
+        Ok(())
     }
 
     /// The skip of a scan applies after its filters, so a predicate above a
-    /// pure extraction projection must not reach a scan with a skip.
+    /// pure extraction projection must not reach a scan with a skip. The
+    /// source would apply the predicate exactly, and the rule does not ask it.
     #[test]
     fn predicate_above_pure_extraction_projection_skips_scan_with_skip() -> Result<()> {
-        let LogicalPlan::TableScan(scan) = test_table_scan()? else {
-            unreachable!()
-        };
-        let scan_with_skip = LogicalPlan::TableScan(TableScan {
-            skip: Some(1),
-            ..scan
-        });
-        let proj = LogicalPlanBuilder::from(scan_with_skip)
-            .project(vec![
-                leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
-                col("b"),
-            ])?
-            .build()?;
-        let plan = LogicalPlanBuilder::from(proj)
-            .filter(col("b").gt(lit(5i64)))?
-            .build()?;
+        let source = Arc::new(CountingExactProvider::default());
+        let plan =
+            filter_above_extraction_projection_over_bounded_scan(&source, None, Some(1))?;
 
         assert_optimized_plan_equal!(plan, @"
-        Filter: test.b > Int64(5)
-          Projection: leaf_udf(test.a) AS __datafusion_extracted_1, test.b
+        Filter: b > Int64(5)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, b
             TableScan: test, skip=1
+        ")?;
+        assert_eq!(source.calls.load(AtomicOrdering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// A skip of zero drops no rows, so the predicate reaches the scan.
+    #[test]
+    fn predicate_above_pure_extraction_projection_reaches_scan_with_zero_skip()
+    -> Result<()> {
+        let source = Arc::new(CountingExactProvider::default());
+        let plan =
+            filter_above_extraction_projection_over_bounded_scan(&source, None, Some(0))?;
+
+        assert_optimized_plan_equal!(plan, @"
+        Projection: leaf_udf(a) AS __datafusion_extracted_1, b
+          TableScan: test, full_filters=[b > Int64(5)], skip=0
         ")
     }
 
