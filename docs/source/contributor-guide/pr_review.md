@@ -165,7 +165,9 @@ Check that:
 3. New APIs are consistent with existing public APIs and patterns; where a
    similar mechanism already exists, the PR should extend it rather than
    introduce a parallel one.
-4. Any changes to the public API follow the [API health policy].
+4. Any changes to the public API follow the [API health policy], and new or
+   revised upgrade guide entries follow its
+   [guidance on writing them](api-health.md#upgrade-guides).
 5. The change is appropriately scoped: unrelated refactoring, formatting
    churn, or drive-by changes make review longer and are better as separate
    PRs.
