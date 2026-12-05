@@ -526,15 +526,99 @@ CREATE TABLE t1(a INT) AS VALUES (1), (2), (-1);
 statement ok
 CREATE TABLE t2(a INT) AS VALUES (1);
 
+# A HAVING or filter above a correlated groupless aggregate that reads only
+# outer columns is rejected rather than given wrong results.
+
 # exists_over_groupless_count_with_outer_only_having
-# Wrong today. Expected (DuckDB):
+# Expected (DuckDB):
 # 1
 # 2
-query I
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
 SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING t1.a > 0) ORDER BY a;
+
+# exists_over_groupless_count_with_outer_only_filter_above
+# Expected (DuckDB):
+# 1
+# 2
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM t2 WHERE t2.a = t1.a) WHERE t1.a > 0) ORDER BY a;
+
+# not_exists_over_groupless_count_with_outer_only_having
+# Expected (DuckDB):
+# -1
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
+SELECT a FROM t1 WHERE NOT EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING t1.a > 0) ORDER BY a;
+
+# exists_over_groupless_count_with_aggregate_and_outer_only_having
+# Expected (DuckDB):
+# 1
+# 2
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
+SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) >= 0 AND t1.a > 0) ORDER BY a;
+
+# exists_in_disjunction_over_groupless_count_with_outer_only_having
+# Expected (DuckDB):
+# 1
+# 2
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
+SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING t1.a > 0) OR a = 5 ORDER BY a;
+
+# exists_over_nested_groupless_count_with_outer_only_filter_and_true_on_empty_having
+# Expected (DuckDB):
+# 1
+# 2
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM t2 WHERE t2.a = t1.a HAVING count(*) >= 0) AS s WHERE n >= 0 AND t1.a > 0) ORDER BY a;
+
+# exists_over_nested_groupless_count_with_outer_only_filter_and_volatile_having
+query error Unsupported correlated EXISTS subquery: a HAVING or filter above a groupless aggregate reads only outer columns
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM t2 WHERE t2.a = t1.a HAVING count(*) >= 0) AS s WHERE random() > 0.5 AND t1.a > 0) ORDER BY a;
+
+# The same subqueries without a condition on outer columns above the
+# aggregate keep decorrelating.
+
+# exists_over_groupless_count
+query I
+SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a) ORDER BY a;
 ----
 -1
 1
+2
+
+# exists_over_grouped_count_with_outer_only_having
+query I
+SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a GROUP BY t2.a HAVING t1.a > 0) ORDER BY a;
+----
+1
+
+# exists_over_groupless_count_with_aggregate_only_having
+query I
+SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) > 0) ORDER BY a;
+----
+1
+
+# not_exists_over_groupless_count_with_aggregate_only_having
+query I
+SELECT a FROM t1 WHERE NOT EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) > 0) ORDER BY a;
+----
+-1
+2
+
+# An outer-only condition is still allowed when the HAVING it is combined
+# with is false for an outer row with no matching inner row, since the
+# condition then cannot turn such a row into a match.
+
+# exists_over_nested_groupless_count_with_outer_only_filter_and_false_on_empty_having
+query I
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM t2 WHERE t2.a = t1.a HAVING count(*) >= 0) AS s WHERE n > 0 AND t1.a > 0) ORDER BY a;
+----
+1
+
+# not_exists_over_nested_groupless_count_with_outer_only_filter_and_false_on_empty_having
+query I
+SELECT a FROM t1 WHERE NOT EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM t2 WHERE t2.a = t1.a HAVING count(*) >= 0) AS s WHERE n > 0 AND t1.a > 0) ORDER BY a;
+----
+-1
 2
 
 statement ok

@@ -74,8 +74,9 @@ pub struct PullUpCorrelatedExpr {
     /// that filters the aggregate *output*. Unlike `join_filters`, these do
     /// not merely correlate the two sides: an unmatched LEFT JOIN row may
     /// mean one of them rejected the group rather than that no group
-    /// matched, and a scalar subquery must yield NULL for a rejected group.
-    /// `build_join` uses them to reject such queries up front.
+    /// matched: a scalar subquery must yield NULL and an `EXISTS` must be
+    /// false for a rejected group. The scalar and `EXISTS` rewrites use them
+    /// to reject such queries up front.
     pub having_like_join_filters: Vec<Expr>,
     /// whether we have converted a scalar aggregation into a group aggregation. When unnesting
     /// lateral joins, we need to produce a left outer join in such cases.
@@ -485,10 +486,10 @@ impl PullUpCorrelatedExpr {
                 // its outer-reference conditions filter the aggregate *output*,
                 // so a LEFT JOIN row can be unmatched either because the
                 // correlation matched no group or because one of them rejected
-                // the group. Record them so the scalar rewrite can tell the
-                // two apart; where the output needs count-bug compensation it
-                // rejects the query instead of guessing. A `Filter` below the
-                // aggregate only prunes input rows and is left out.
+                // the group. Record them so the scalar and `EXISTS` rewrites
+                // can tell the two apart; where count-bug compensation would
+                // apply they reject the query instead of guessing. A `Filter`
+                // below the aggregate only prunes input rows and is left out.
                 if self
                     .collected_count_expr_map
                     .contains_key(&*plan_filter.input)
