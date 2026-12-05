@@ -1621,6 +1621,106 @@ fn test_table_scan_with_empty_projection_and_filter_default_dialect() {
     );
 }
 
+fn filter_with_empty_projection_helper() -> LogicalPlan {
+    table_scan(Some("table"), &test_schema(), None)
+        .unwrap()
+        .filter(col("id").gt(lit(10)))
+        .unwrap()
+        .project(Vec::<Expr>::new())
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn test_empty_projection_with_filter_default_dialect() {
+    let plan = filter_with_empty_projection_helper();
+    let unparser = Unparser::new(&UnparserDefaultDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM "table" WHERE ("table".id > 10)"#
+    );
+}
+
+#[test]
+fn test_empty_projection_with_filter_postgres() {
+    let plan = filter_with_empty_projection_helper();
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT FROM "table" WHERE ("table"."id" > 10)"#
+    );
+}
+
+#[test]
+fn test_empty_projection_with_filter_bigquery() {
+    let plan = filter_with_empty_projection_helper();
+    let unparser = Unparser::new(&BigQueryDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @"SELECT 1 FROM `table` WHERE (`table`.`id` > 10)"
+    );
+}
+
+fn projection_over_aggregate_helper(
+    group_expr: Vec<Expr>,
+    projection: Vec<Expr>,
+) -> LogicalPlan {
+    table_scan(Some("table"), &test_schema(), None)
+        .unwrap()
+        .aggregate(group_expr, vec![max(col("id"))])
+        .unwrap()
+        .project(projection)
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn test_empty_projection_over_global_aggregate_default_dialect() {
+    let plan = projection_over_aggregate_helper(vec![], vec![]);
+    let unparser = Unparser::new(&UnparserDefaultDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM (SELECT max("table".id) FROM "table")"#
+    );
+}
+
+#[test]
+fn test_empty_projection_over_global_aggregate_postgres() {
+    let plan = projection_over_aggregate_helper(vec![], vec![]);
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT FROM (SELECT max("table"."id") FROM "table") AS "derived_projection""#
+    );
+}
+
+#[test]
+fn test_constant_projection_over_global_aggregate() {
+    let plan = projection_over_aggregate_helper(vec![], vec![lit(1)]);
+    let sql = plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM (SELECT max("table".id) FROM "table")"#
+    );
+}
+
+#[test]
+fn test_empty_projection_over_grouped_aggregate() {
+    let plan = projection_over_aggregate_helper(vec![col("value")], vec![]);
+    let sql = plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM "table" GROUP BY "table"."value""#
+    );
+}
+
 fn table_scan_with_empty_projection_and_none_projection_helper(
     table_name: &str,
     table_schema: Schema,
