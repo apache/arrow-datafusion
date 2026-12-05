@@ -1771,9 +1771,7 @@ impl RowGroupsPrunedParquetOpen {
                 prepared_access_plan.row_groups.len(),
             );
             // Move selections into the decoder, retaining only the metadata
-            // needed for pruning, filter toggles, and byte accounting. Only a
-            // pruning rebuild reads `RgPlanEntry::selection`, so a scan
-            // without a pruner does not hold a second copy of each selection.
+            // needed for filter toggles and byte accounting.
             let (selections, rg_plan): (Vec<_>, VecDeque<RgPlanEntry>) =
                 prepared_access_plan
                     .row_groups
@@ -1784,9 +1782,6 @@ impl RowGroupsPrunedParquetOpen {
                             rg_index,
                             bytes: row_group_bytes(&rg_metadata[rg_index]),
                             fully_matched: rg.fully_matched,
-                            selection: pruner_eligible
-                                .then(|| rg.selection.selection().cloned())
-                                .flatten(),
                         };
                         (rg.selection, entry)
                     })

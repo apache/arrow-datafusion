@@ -13,16 +13,15 @@
 //!   **single** [`ParquetPushDecoder`] plus an [`RgPlanEntry`] queue
 //!   (`rg_plan`) and uses arrow-rs's [`ParquetRecordBatchReader`] iterator
 //!   to pause at row-group boundaries. At each boundary the optional
-//!   [`RowGroupPruner`] is consulted; row groups it proves unwinnable are
-//!   dropped from the head of `rg_plan` and the decoder is rebuilt via
-//!   [`ParquetPushDecoder::into_builder`] +
-//!   [`ParquetPushDecoderBuilder::with_row_group_selections`] so the skipped RGs are
-//!   bypassed entirely — no decode, no row-filter eval.
+//!   [`RowGroupPruner`] is consulted, and
+//!   [`ParquetPushDecoder::retain_row_groups`] drops the row groups it proves
+//!   unwinnable from the decoder's queue, so they are bypassed entirely: no
+//!   fetch, no decode, no row-filter eval.
 //!
 //! The opener constructs both halves and hands the state off to
 //! [`PushDecoderStreamState::into_stream`] for consumption.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, UInt32Array};
@@ -35,8 +34,7 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelection,
-    RowSelectionPolicy,
+    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelectionPolicy,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
@@ -44,7 +42,7 @@ use parquet::arrow::push_decoder::{
 };
 use parquet::file::metadata::ParquetMetaData;
 
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -62,8 +60,8 @@ use crate::row_group_filter::RowGroupPruningStatistics;
 
 /// Shared options applied to the [`ParquetPushDecoderBuilder`] for a file
 /// scan, and to any later rebuilds performed via
-/// [`ParquetPushDecoder::into_builder`] at row-group boundaries (e.g. when
-/// the [`RowGroupPruner`] drops subsequent row groups).
+/// [`ParquetPushDecoder::into_builder`] at row-group boundaries (the
+/// `RowFilter` toggle for fully matched row groups).
 pub(crate) struct DecoderBuilderConfig<'a> {
     /// Projection mask installed on every decoder in the scan. Sourced from
     /// the file's [`DecoderProjection`].
@@ -111,11 +109,6 @@ pub(crate) struct RgPlanEntry {
     ///
     /// [`ParquetFileMetrics`]: crate::ParquetFileMetrics
     pub(crate) bytes: u64,
-    /// The row-group-local selection the decoder was built with for this RG.
-    /// A runtime-pruning rebuild passes it back, because the decoder does not
-    /// expose the selections of the row groups it has not started. `None`
-    /// when the scan has no runtime pruner, because nothing reads it then.
-    pub(crate) selection: Option<RowSelection>,
 }
 
 /// The initial per-file decoder state the opener builds and hands off to the
@@ -128,8 +121,7 @@ pub(crate) struct InitialDecoderState {
     pub(crate) decoder: ParquetPushDecoder,
     /// The per-row-group plan, in the physical scan order the decoder reads.
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    /// Whether the scan builds a runtime row-group pruner. When it does not,
-    /// the `rg_plan` entries hold no selections.
+    /// Whether the scan builds a runtime row-group pruner.
     pub(crate) pruner_eligible: bool,
     /// Whether the freshly built decoder carries a real (non-empty)
     /// [`RowFilter`]. `false` when the first row group is fully matched and
@@ -296,10 +288,8 @@ pub(crate) struct PushDecoderStreamState {
     /// (typically the threshold expression a `TopK` `SortExec` pushed down),
     /// we re-evaluate that predicate against the next pending RG's
     /// statistics and drop RGs the current threshold proves cannot
-    /// contribute. The decoder is rebuilt via
-    /// [`ParquetPushDecoder::into_builder`] +
-    /// [`ParquetPushDecoderBuilder::with_row_group_selections`] so the skipped RGs are
-    /// bypassed entirely. `None` when the scan has no watching dynamic
+    /// contribute, with [`ParquetPushDecoder::retain_row_groups`]. `None`
+    /// when the scan has no watching dynamic
     /// predicate or only one row group remains.
     pub(crate) row_group_pruner: Option<RowGroupPruner>,
     /// Count of row groups skipped at runtime by [`Self::row_group_pruner`].
@@ -492,53 +482,18 @@ impl PushDecoderStreamState {
                 }
             }
 
-            // Step 2: when the decoder is sitting on a row-group boundary,
-            // scan the entire `rg_plan` and drop every RG the pruner proves
-            // cannot contribute — head, interior, and tail alike. Evaluating
-            // per-RG stats against the cached `PruningPredicate` is cheap;
-            // the expensive part is the `into_builder` rebuild, so we do at
-            // most one rebuild per boundary regardless of how many RGs were
-            // dropped. Buffered bytes for already-fetched RGs carry across
-            // the rebuild.
-            //
-            // `into_builder` errors out mid-row-group, so we gate the prune
-            // pass on `is_at_row_group_boundary()`. When the decoder is
-            // mid-RG (e.g. byte ranges have been pushed but no reader has
-            // been handed back yet), step 3 drives it forward and we get
-            // another chance at the next boundary — the pruner is stateful
-            // and idempotent, so deferring loses nothing.
-            let at_boundary = self
-                .decoder
-                .as_ref()
-                .expect("decoder present")
-                .is_at_row_group_boundary();
-            // Keep `rg_plan.front()` aligned with the row group the decoder will
-            // actually emit next: arrow-rs silently finishes row groups whose
-            // post-predicate selection is empty without handing back a reader, so
-            // without this sync `rg_plan` trails the decoder by one and a rebuild
-            // either re-reads an already-delivered row group (#24352) or toggles
-            // the per-RG filter for the wrong row group. Both the runtime pruner
-            // and the per-RG `RowFilter` toggle consume `rg_plan`, so sync when
-            // either is active; gating avoids the O(remaining row groups) cost of
-            // `peek_next_row_group()` on ordinary scans that never rebuild.
-            if at_boundary
-                && (self.row_group_pruner.is_some() || self.row_filter_context.is_some())
-                && let Err(e) = self.sync_rg_plan_to_decoder_frontier()
-            {
-                return Some((Err(e), self));
-            }
-            if at_boundary && !self.rg_plan.is_empty() {
-                let pruned_count = self.prune_boundary_row_groups();
-                match self.rebuild_decoder_at_boundary(pruned_count) {
-                    Ok(true) => return None,
-                    Ok(false) => {}
-                    Err(e) => return Some((Err(e), self)),
-                }
+            // Step 2: row-group boundary work (pruning, filter toggle).
+            match self.handle_row_group_boundary() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => return Some((Err(e), self)),
             }
 
             // Step 3: drive the decoder.
             let decoder = self.decoder.as_mut().expect("decoder present");
-            match decoder.try_next_reader() {
+            let decoded = decoder.try_next_reader();
+            self.follow_decoder();
+            match decoded {
                 Ok(DecodeResult::NeedsData(ranges)) => {
                     // I/O, not compute.
                     timer.stop();
@@ -563,21 +518,12 @@ impl PushDecoderStreamState {
                     }
                 }
                 Ok(DecodeResult::Data(reader)) => {
-                    // Pop the RG this reader is for (we already filtered
-                    // pruned ones in step 2, so `rg_plan.front()` is the RG
-                    // the decoder is about to read).
-                    //
-                    // Its bytes are credited here rather than once the reader
-                    // is drained: the decoder has already fetched them, and a
-                    // reader that is abandoned mid-row-group (`LIMIT`, early
-                    // stop) would otherwise never credit them until the file
-                    // closes.
-                    if let Some(entry) = self.rg_plan.pop_front() {
-                        self.byte_progress.credit(entry.bytes);
-                    }
                     self.active_reader = Some(reader);
                 }
-                Ok(DecodeResult::Finished) => return None,
+                Ok(DecodeResult::Finished) => {
+                    self.finish_row_groups();
+                    return None;
+                }
                 Err(e) => {
                     return Some((Err(DataFusionError::from(e)), self));
                 }
@@ -585,153 +531,145 @@ impl PushDecoderStreamState {
         }
     }
 
-    /// Keep `rg_plan.front()` aligned with the row group the decoder will emit
-    /// next. `try_next_reader` silently finishes row groups whose post-predicate
-    /// selection is empty (no reader handed back) — e.g. page-index pruning
-    /// removed every page — which would otherwise leave `rg_plan` trailing the
-    /// decoder by one: a later prune/rebuild would then re-include an
-    /// already-delivered row group (#24352) or toggle the filter for the wrong RG.
-    /// Row-group-local selections keep selections and match status aligned when
-    /// preparing or reordering the plan, but do not prevent this decoder-side
-    /// advancement, so frontier synchronization is still required.
-    fn sync_rg_plan_to_decoder_frontier(&mut self) -> Result<()> {
-        match self
+    /// Row-group boundary work. Returns `Ok(true)` when the stream should
+    /// finish.
+    ///
+    /// At a row-group boundary, drop every queued row group that the pruner
+    /// proves cannot contribute, then toggle the per-row `RowFilter` for the
+    /// next row group. The toggle rebuilds the decoder, and
+    /// [`ParquetPushDecoder::into_builder`] errors mid-row-group. The pruner
+    /// is stateful and idempotent, so waiting for the next boundary loses
+    /// nothing.
+    fn handle_row_group_boundary(&mut self) -> Result<bool> {
+        let at_boundary = self
             .decoder
             .as_ref()
             .expect("decoder present")
-            .peek_next_row_group()
-            .map_err(DataFusionError::from)?
-        {
-            Some(actual) => Self::advance_rg_plan_to(
-                &mut self.rg_plan,
-                actual,
-                &mut self.byte_progress,
-            )?,
-            // Decoder has nothing left to emit — drain our plan so the stream
-            // finishes cleanly, crediting what it will now never read.
-            None => {
-                for entry in self.rg_plan.drain(..) {
-                    self.byte_progress.credit(entry.bytes);
-                }
-            }
+            .is_at_row_group_boundary();
+        if !at_boundary || self.rg_plan.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        self.prune_row_groups()?;
+        if self.rg_plan.is_empty() {
+            return Ok(true);
+        }
+        self.toggle_row_filter()?;
+        Ok(false)
     }
 
-    /// Pop entries off `rg_plan` until its front is `target`.
+    /// Credit the row groups that the decoder is done with, after each call
+    /// that can start a row group: the row groups before its active row group,
+    /// which it skipped without a reader, and the active one.
     ///
-    /// `target` is the RG the decoder will emit next and must still be in the
-    /// plan. A missing `target` means the decoder's frontier and `rg_plan` have
-    /// diverged; we surface that as an internal error rather than silently
-    /// draining the plan, which would truncate the scan. Kept free-standing on
-    /// `rg_plan` (rather than `&mut self`) so the pop/guard logic is
-    /// unit-testable without constructing a full stream state.
-    fn advance_rg_plan_to(
-        rg_plan: &mut VecDeque<RgPlanEntry>,
-        target: usize,
-        byte_progress: &mut ByteProgress,
-    ) -> Result<()> {
-        while let Some(front) = rg_plan.front() {
-            if front.rg_index == target {
-                return Ok(());
-            }
-            // Popped here means arrow-rs finished this row group without
-            // handing back a reader, so the scan is done with its bytes.
-            let popped = rg_plan.pop_front().expect("front present");
-            byte_progress.credit(popped.bytes);
-        }
-        internal_err!(
-            "push decoder frontier RG {target} is not in rg_plan; \
-             decoder and plan have diverged"
-        )
-    }
-
-    /// Drop every `rg_plan` entry the dynamic pruner proves cannot contribute,
-    /// returning how many were pruned. The single decoder rebuild that acts on
-    /// the survivors is left to the caller (at most one rebuild per boundary).
-    fn prune_boundary_row_groups(&mut self) -> usize {
-        let Some(pruner) = self.row_group_pruner.as_mut() else {
-            return 0;
+    /// `rg_plan` then holds only row groups that the decoder has not started:
+    /// the row groups that [`ParquetPushDecoder::retain_row_groups`] can drop.
+    fn follow_decoder(&mut self) {
+        let Some(active) = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .active_row_group()
+        else {
+            return;
         };
-        let mut pruned_count = 0usize;
-        let mut kept = VecDeque::with_capacity(self.rg_plan.len());
-        while let Some(entry) = self.rg_plan.pop_front() {
-            if pruner.should_prune(&[entry.rg_index]) {
-                pruned_count += 1;
-                self.row_groups_pruned_dynamic.add(1);
-                // The scan is done with this row group's bytes.
-                self.byte_progress.credit(entry.bytes);
-            } else {
-                kept.push_back(entry);
-            }
+        let Some(idx) = self.rg_plan.iter().position(|e| e.rg_index == active) else {
+            return;
+        };
+        for entry in self.rg_plan.drain(..=idx) {
+            self.byte_progress.credit(entry.bytes);
         }
-        self.rg_plan = kept;
-        pruned_count
     }
 
-    /// At a row-group boundary, rebuild the decoder so it reads only the
-    /// surviving `rg_plan` and toggle the per-row `RowFilter` for the upcoming
-    /// RG. Rebuilds only when something changed (`pruned_count > 0` or the
-    /// filter status flips), doing at most one `into_builder` rebuild per
-    /// boundary. Returns `Ok(true)` when the plan is now empty (the stream
-    /// should finish).
-    fn rebuild_decoder_at_boundary(
-        &mut self,
-        pruned_count: usize,
-    ) -> Result<bool, DataFusionError> {
+    /// Credit the row groups that the decoder will not read: it has finished.
+    fn finish_row_groups(&mut self) {
+        for entry in self.rg_plan.drain(..) {
+            self.byte_progress.credit(entry.bytes);
+        }
+    }
+
+    /// The row group the decoder reads next, if it has not started it.
+    fn next_row_group(&self) -> Result<Option<&RgPlanEntry>> {
+        let next = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .peek_next_row_group()?;
+        Ok(next.and_then(|next| self.rg_plan.iter().find(|e| e.rg_index == next)))
+    }
+
+    /// Drop the queued row groups that the dynamic pruner proves cannot
+    /// contribute, and return how many were dropped.
+    fn prune_row_groups(&mut self) -> Result<usize> {
+        let Some(pruner) = self.row_group_pruner.as_mut() else {
+            return Ok(0);
+        };
+        let mut pruned = HashSet::new();
+        let dropped = self
+            .decoder
+            .as_mut()
+            .expect("decoder present")
+            .retain_row_groups(|queued| {
+                let row_group = queued.row_group_index();
+                let prune = pruner.should_prune(&[row_group]);
+                if prune {
+                    pruned.insert(row_group);
+                }
+                !prune
+            })?;
+        if dropped == 0 {
+            return Ok(0);
+        }
+        self.row_groups_pruned_dynamic.add(dropped);
+        let byte_progress = &mut self.byte_progress;
+        self.rg_plan.retain(|entry| {
+            let keep = !pruned.contains(&entry.rg_index);
+            if !keep {
+                // The scan is done with this row group's bytes.
+                byte_progress.credit(entry.bytes);
+            }
+            keep
+        });
+        Ok(dropped)
+    }
+
+    /// Install the per-row `RowFilter` for the next row group, or suppress it
+    /// if the row group is fully matched, by rebuilding the decoder. Returns
+    /// whether it rebuilt the decoder.
+    fn toggle_row_filter(&mut self) -> Result<bool> {
         // `desired_filter` is `Some(true)` when the next RG needs a real
         // filter, `Some(false)` when it is fully-matched (filter is a no-op, so
         // we suppress it), and `None` when there is no pushdown predicate at
         // all (toggling is meaningless).
-        let desired_filter: Option<bool> = self
-            .row_filter_context
-            .as_ref()
-            .and_then(|_| self.rg_plan.front().map(|e| !e.fully_matched));
-        let filter_needs_toggle =
-            desired_filter.is_some_and(|want| want != self.filter_installed);
-
-        if pruned_count == 0 && !filter_needs_toggle {
+        let desired_filter: Option<bool> = match self.row_filter_context {
+            Some(_) => self.next_row_group()?.map(|e| !e.fully_matched),
+            None => None,
+        };
+        let Some(want_filter) =
+            desired_filter.filter(|&want| want != self.filter_installed)
+        else {
             return Ok(false);
-        }
-        if self.rg_plan.is_empty() {
-            return Ok(true);
-        }
+        };
 
         let decoder = self.decoder.take().expect("decoder present");
         let mut builder = decoder.into_builder().map_err(DataFusionError::from)?;
-        // Filter-only rebuilds preserve the decoder's remaining selections.
-        // A pruning rebuild replaces the row-group list, so it passes each
-        // survivor's selection back. Rebuilds happen only at a row-group
-        // boundary, so no survivor has started and each selection is intact.
-        if pruned_count > 0 {
-            let selections = self
-                .rg_plan
-                .iter()
-                .map(|e| RowGroupSelection::new(e.rg_index, e.selection.clone()))
-                .collect();
-            builder = builder.with_row_group_selections(selections);
-        }
-        if filter_needs_toggle {
-            let want_filter = desired_filter.expect("filter_needs_toggle ⇒ desired Some");
-            if want_filter {
-                let ctx = self
-                    .row_filter_context
-                    .as_ref()
-                    .expect("filter_needs_toggle ⇒ context set");
-                builder = builder.with_row_filter(ctx.build_row_filter());
-                if let Some(cap) = ctx.max_predicate_cache_size {
-                    builder = builder.with_max_predicate_cache_size(cap);
-                }
-                self.filter_installed = true;
-            } else {
-                // Skip per-row filtering for the upcoming fully-matched RG.
-                builder = builder.with_row_filter(RowFilter::new(vec![]));
-                self.filter_installed = false;
-                self.row_filter_skipped_fully_matched.add_one();
+        if want_filter {
+            let ctx = self
+                .row_filter_context
+                .as_ref()
+                .expect("a desired filter implies a context");
+            builder = builder.with_row_filter(ctx.build_row_filter());
+            if let Some(cap) = ctx.max_predicate_cache_size {
+                builder = builder.with_max_predicate_cache_size(cap);
             }
+            self.filter_installed = true;
+        } else {
+            // Skip per-row filtering for the upcoming fully-matched RG.
+            builder = builder.with_row_filter(RowFilter::new(vec![]));
+            self.filter_installed = false;
+            self.row_filter_skipped_fully_matched.add_one();
         }
         self.decoder = Some(builder.build().map_err(DataFusionError::from)?);
-        Ok(false)
+        Ok(true)
     }
 
     /// Copies metrics from ArrowReaderMetrics (the metrics collected by the
@@ -1037,53 +975,5 @@ mod tests {
         assert!(!pruner.should_prune(&[0]));
         assert!(!pruner.should_prune(&[1]));
         assert!(!pruner.should_prune(&[2]));
-    }
-
-    /// A plan whose row group `i` is `100 * (i + 1)` bytes.
-    fn rg_plan(indexes: impl IntoIterator<Item = usize>) -> VecDeque<RgPlanEntry> {
-        indexes
-            .into_iter()
-            .map(|rg_index| RgPlanEntry {
-                rg_index,
-                fully_matched: false,
-                bytes: 100 * (rg_index as u64 + 1),
-                selection: None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn advance_rg_plan_to_pops_up_to_target() {
-        let mut plan = rg_plan([0usize, 1, 2, 3]);
-        let bytes_processed = Count::new();
-        let mut byte_progress = ByteProgress::new(1_000, Count::clone(&bytes_processed));
-
-        PushDecoderStreamState::advance_rg_plan_to(&mut plan, 2, &mut byte_progress)
-            .unwrap();
-
-        assert_eq!(
-            plan.iter().map(|e| e.rg_index).collect::<Vec<_>>(),
-            vec![2, 3],
-            "must pop the entries before `target` and stop at it",
-        );
-        assert_eq!(
-            bytes_processed.value(),
-            300,
-            "row groups finished without a reader must still credit their bytes",
-        );
-    }
-
-    #[test]
-    fn advance_rg_plan_to_errors_when_target_absent() {
-        let mut plan = rg_plan([0usize, 1, 2]);
-        let mut byte_progress = ByteProgress::new(1_000, Count::new());
-
-        let err =
-            PushDecoderStreamState::advance_rg_plan_to(&mut plan, 5, &mut byte_progress)
-                .expect_err("a target absent from the plan must be an internal error");
-        assert!(
-            err.to_string().contains("diverged"),
-            "expected a divergence internal error, got: {err}",
-        );
     }
 }
