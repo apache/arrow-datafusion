@@ -204,6 +204,9 @@ fn compute_array_length(
         if current_dimension == dimension {
             return Ok(Some(value.len() as u64));
         }
+        if value.is_empty() {
+            return Ok(None);
+        }
 
         match value.data_type() {
             List(..) => {
