@@ -37,6 +37,7 @@ datafusion = { workspace = true, default-features = true }
 datafusion-common = { workspace = true, default-features = true }
 datafusion-common-runtime = { workspace = true }
 env_logger = { workspace = true }
+pprof = { version = "0.15", features = ["flamegraph"] }
 futures = { workspace = true }
 libmimalloc-sys = { version = "0.1", optional = true }
 log = { workspace = true }

@@ -274,6 +274,54 @@ pub struct HashTableLookupExpr {
     description: String,
     /// Shared pruning-only view of the build side's key range
     pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
+    /// Observed pass rate, shared by every copy of this expression
+    selectivity: Arc<LookupSelectivity>,
+}
+
+/// Tracks how many probe rows a [`HashTableLookupExpr`] keeps. A lookup that
+/// keeps nearly every row costs a hash and a probe per row without filtering
+/// anything, so after enough rows it stops looking up and keeps every row
+/// (as Impala disables ineffective runtime filters). The expression only ever
+/// appears in dynamic filters, which may keep extra rows.
+#[derive(Debug, Default)]
+struct LookupSelectivity {
+    rows: std::sync::atomic::AtomicU64,
+    kept: std::sync::atomic::AtomicU64,
+    disabled: std::sync::atomic::AtomicBool,
+}
+
+impl LookupSelectivity {
+    fn settings() -> (u64, f64) {
+        static S: std::sync::OnceLock<(u64, f64)> = std::sync::OnceLock::new();
+        *S.get_or_init(|| {
+            let min_rows = std::env::var("DF_LOOKUP_MIN_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1_000_000);
+            let max_kept = std::env::var("DF_LOOKUP_MAX_KEPT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.9);
+            (min_rows, max_kept)
+        })
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record(&self, rows: usize, kept: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (min_rows, max_kept) = Self::settings();
+        if min_rows == u64::MAX {
+            return;
+        }
+        let total = self.rows.fetch_add(rows as u64, Relaxed) + rows as u64;
+        let total_kept = self.kept.fetch_add(kept as u64, Relaxed) + kept as u64;
+        if total >= min_rows && total_kept as f64 > max_kept * total as f64 {
+            self.disabled.store(true, Relaxed);
+        }
+    }
 }
 
 /// The build side a [`HashTableLookupExpr`] checks probe keys against.
@@ -412,12 +460,41 @@ impl HashTableLookupExpr {
             lookup,
             description,
             pruning_bitmap,
+            selectivity: Arc::default(),
         })
     }
 
     /// Which parts of this build side's key range hold keys, for container pruning.
     pub fn pruning_bitmap(&self) -> Option<&Arc<KeyRangeBitmap>> {
         self.pruning_bitmap.as_ref()
+    }
+
+    fn evaluate_lookup(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let join_keys = evaluate_columns(&self.on_columns, batch)?;
+
+        match &self.lookup {
+            Lookup::Single(map) => {
+                let map: &Map = map;
+                match map {
+                    Map::HashMap(map) => with_hashes(
+                        &join_keys,
+                        self.random_state.random_state(),
+                        |hashes| {
+                            let array = map.contain_hashes(hashes);
+                            Ok(ColumnarValue::Array(Arc::new(array)))
+                        },
+                    ),
+                    Map::ArrayMap(map) => {
+                        let array = map.contain_keys(&join_keys)?;
+                        Ok(ColumnarValue::Array(Arc::new(array)))
+                    }
+                }
+            }
+            Lookup::Routed { router, maps } => {
+                let array = self.evaluate_routed(&join_keys, router, maps)?;
+                Ok(ColumnarValue::Array(Arc::new(array)))
+            }
+        }
     }
 
     /// Membership of each row of `keys` in the map of its routed partition.
@@ -605,6 +682,7 @@ impl PhysicalExpr for HashTableLookupExpr {
             lookup: self.lookup.clone(),
             description: self.description.clone(),
             pruning_bitmap: self.pruning_bitmap.clone(),
+            selectivity: Arc::clone(&self.selectivity),
         }))
     }
 
@@ -617,32 +695,20 @@ impl PhysicalExpr for HashTableLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        // Evaluate columns
-        let join_keys = evaluate_columns(&self.on_columns, batch)?;
-
-        match &self.lookup {
-            Lookup::Single(map) => {
-                let map: &Map = map;
-                match map {
-                    Map::HashMap(map) => with_hashes(
-                        &join_keys,
-                        self.random_state.random_state(),
-                        |hashes| {
-                            let array = map.contain_hashes(hashes);
-                            Ok(ColumnarValue::Array(Arc::new(array)))
-                        },
-                    ),
-                    Map::ArrayMap(map) => {
-                        let array = map.contain_keys(&join_keys)?;
-                        Ok(ColumnarValue::Array(Arc::new(array)))
-                    }
-                }
-            }
-            Lookup::Routed { router, maps } => {
-                let array = self.evaluate_routed(&join_keys, router, maps)?;
-                Ok(ColumnarValue::Array(Arc::new(array)))
-            }
+        if self.selectivity.is_disabled() {
+            return Ok(ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Boolean(Some(true)),
+            ));
         }
+        let result = self.evaluate_lookup(batch)?;
+        if let ColumnarValue::Array(array) = &result {
+            let kept = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .map_or_else(|| array.len(), |a| a.true_count());
+            self.selectivity.record(array.len(), kept);
+        }
+        Ok(result)
     }
     #[cfg(feature = "proto")]
     fn try_to_proto(
@@ -663,6 +729,7 @@ impl PhysicalExpr for HashTableLookupExpr {
             lookup: _,
             description: _,
             pruning_bitmap: _,
+            selectivity: _,
         } = self;
 
         // HashTableLookupExpr holds a runtime Arc<Map> (the build-side hash

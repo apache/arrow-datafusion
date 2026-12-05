@@ -398,3 +398,23 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+[patch.crates-io]
+arrow = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-arith = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-array = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-avro = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-buffer = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-cast = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-cmp = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-csv = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-data = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-flight = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-ipc = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-json = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-ord = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-row = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-schema = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-select = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+arrow-string = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }
+parquet = { git = "https://github.com/andygrove/arrow-rs", branch = "polars-gap" }

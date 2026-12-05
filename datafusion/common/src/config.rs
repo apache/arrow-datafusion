@@ -15,7 +15,7 @@ use crate::parquet_config::{
     DFTimeUnit, RowGroupRangeAssignment,
 };
 use crate::parsers::{CompressionTypeVariant, CsvQuoteStyle};
-use crate::utils::get_available_parallelism;
+use crate::utils::{get_available_parallelism, get_physical_parallelism};
 use crate::{DataFusionError, Result};
 #[cfg(feature = "parquet_encryption")]
 use hex;
@@ -889,7 +889,7 @@ config_namespace! {
         /// concurrency.
         ///
         /// Defaults to the number of CPU cores on the system
-        pub target_partitions: usize, transform = ExecutionOptions::normalized_parallelism, default = get_available_parallelism()
+        pub target_partitions: usize, transform = ExecutionOptions::normalized_parallelism, default = get_physical_parallelism()
 
         /// The default time zone
         ///
@@ -1323,7 +1323,7 @@ config_namespace! {
 
         /// (reading) If true, filter expressions are be applied during the parquet decoding operation to
         /// reduce the number of rows decoded. This optimization is sometimes called "late materialization".
-        pub pushdown_filters: bool, default = false
+        pub pushdown_filters: bool, default = true
 
         /// (reading) If true, filter expressions evaluated during the parquet decoding operation
         /// will be reordered heuristically to minimize the cost of evaluation. If false,

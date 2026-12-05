@@ -102,7 +102,33 @@ impl RunOpt {
 
         for query_id in query_range {
             benchmark_run.start_new_case(&format!("Query {query_id}"));
+            let guard = std::env::var("DF_PPROF").ok().map(|dir| {
+                let g = pprof::ProfilerGuardBuilder::default()
+                    .frequency(499)
+                    .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                    .build()
+                    .unwrap();
+                (dir, g)
+            });
             let query_run = self.benchmark_query(query_id, scale_factor, &ctx).await;
+            if let Some((dir, g)) = guard
+                && let Ok(report) = g.report().build()
+            {
+                let f = std::fs::File::create(format!("{dir}/q{query_id}.svg")).unwrap();
+                report.flamegraph(f).unwrap();
+                use std::io::Write;
+                let mut folded =
+                    std::fs::File::create(format!("{dir}/q{query_id}.folded")).unwrap();
+                for (frames, count) in report.data.iter() {
+                    let names: Vec<String> = frames
+                        .frames
+                        .iter()
+                        .rev()
+                        .map(|f| f.first().map(|s| s.name()).unwrap_or_default())
+                        .collect();
+                    writeln!(folded, "{} {count}", names.join(";")).unwrap();
+                }
+            }
             match query_run {
                 Ok(query_results) => {
                     for iter in query_results {
@@ -221,7 +247,9 @@ impl RunOpt {
         if debug {
             println!(
                 "=== Physical plan ===\n{}\n",
-                displayable(physical_plan.as_ref()).indent(true)
+                displayable(physical_plan.as_ref())
+                    .set_show_statistics(std::env::var("DF_SHOW_STATS").is_ok())
+                    .indent(true)
             );
         }
         let result = collect(physical_plan.clone(), state.task_ctx()).await?;

@@ -1082,6 +1082,10 @@ fn estimate_inner_join_cardinality(
         return Some(Precision::Inexact(0));
     }
 
+    if let Some(estimate) = estimate_composite_key_cardinality(left_stats, right_stats) {
+        return Some(estimate);
+    }
+
     // Follow Spark Catalyst's conservative NDV join estimate: for multi-key
     // joins, use the most selective key instead of multiplying all key denominators.
     let mut join_selectivity = Precision::Absent;
@@ -1129,6 +1133,35 @@ fn estimate_inner_join_cardinality(
         // overestimation using just the cartesian product).
         _ => None,
     }
+}
+
+/// For a join on several keys, estimates each side's number of distinct key
+/// tuples as the product of its keys' distinct counts, capped by its row count
+/// (so a side whose keys form a unique key, such as a composite primary key,
+/// gets one tuple per row), and divides the Cartesian product by the larger.
+fn estimate_composite_key_cardinality(
+    left_stats: &Statistics,
+    right_stats: &Statistics,
+) -> Option<Precision<usize>> {
+    if std::env::var("DF_JOIN_COMPOSITE_NDV").is_ok_and(|v| v == "0")
+        || left_stats.column_statistics.len() < 2
+    {
+        return None;
+    }
+    let tuples = |stats: &Statistics| -> Option<u128> {
+        let rows = *stats.num_rows.get_value()? as u128;
+        let mut product: u128 = 1;
+        for column in &stats.column_statistics {
+            let ndv = *max_distinct_count(&stats.num_rows, column).get_value()? as u128;
+            product = product.saturating_mul(ndv.max(1));
+        }
+        Some(product.min(rows).max(1))
+    };
+    let left_rows = *left_stats.num_rows.get_value()? as u128;
+    let right_rows = *right_stats.num_rows.get_value()? as u128;
+    let denominator = tuples(left_stats)?.max(tuples(right_stats)?);
+    let estimate = (left_rows * right_rows / denominator).min(usize::MAX as u128);
+    Some(Precision::Inexact(estimate as usize))
 }
 
 /// Estimates if inputs are non-overlapping, using input statistics.

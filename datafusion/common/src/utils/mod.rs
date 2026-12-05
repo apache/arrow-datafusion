@@ -1391,6 +1391,44 @@ pub fn get_available_parallelism() -> usize {
     *PARALLELISM
 }
 
+/// Returns [`get_available_parallelism`] divided by the number of hardware
+/// threads per physical core, when that is known (Linux with SMT active).
+///
+/// Running more partitions than physical cores makes the sibling hardware
+/// threads share one core's caches, which slows down cache-sensitive
+/// operators such as hash aggregation and hash joins.
+pub fn get_physical_parallelism() -> usize {
+    static PARALLELISM: LazyLock<usize> = LazyLock::new(|| {
+        let logical = get_available_parallelism();
+        if std::env::var("DF_PHYSICAL_PARTITIONS").is_ok_and(|v| v == "0") {
+            return logical;
+        }
+        (logical / threads_per_core().unwrap_or(1)).max(1)
+    });
+    *PARALLELISM
+}
+
+fn threads_per_core() -> Option<usize> {
+    let smt = std::fs::read_to_string("/sys/devices/system/cpu/smt/active").ok()?;
+    if smt.trim() != "1" {
+        return None;
+    }
+    let siblings = std::fs::read_to_string(
+        "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list",
+    )
+    .ok()?;
+    let mut count = 0;
+    for part in siblings.trim().split(',') {
+        count += match part.split_once('-') {
+            Some((start, end)) => {
+                end.parse::<usize>().ok()? - start.parse::<usize>().ok()? + 1
+            }
+            None => 1,
+        };
+    }
+    (count > 0).then_some(count)
+}
+
 /// Converts a collection of function arguments into a fixed-size array of length N
 /// producing a reasonable error message in case of unexpected number of arguments.
 ///

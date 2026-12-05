@@ -357,7 +357,8 @@ impl FilterExec {
     ///
     /// A contradictory predicate (e.g. `a = 1 AND a = 2`) yields zero rows and
     /// empty-column statistics.
-    pub(crate) fn statistics_helper(
+    #[doc(hidden)]
+    pub fn statistics_helper(
         schema: &SchemaRef,
         input_stats: Statistics,
         predicate: &Arc<dyn PhysicalExpr>,
@@ -1488,6 +1489,16 @@ fn collect_null_rejecting_columns(predicate: &Arc<dyn PhysicalExpr>) -> HashSet<
 }
 
 /// Returns the column index and selectivity for a string comparison with a literal.
+fn string_equality_default_selectivity() -> f64 {
+    static SEL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SEL.get_or_init(|| {
+        std::env::var("DF_STR_EQ_SEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.1)
+    })
+}
+
 fn string_selectivity(
     predicate: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
@@ -1532,11 +1543,19 @@ fn string_selectivity(
         return Some((index, 0.0));
     };
     let column_stats = input_stats.column_statistics.get(index)?;
+    // Without an NDV, a string equality is assumed to keep fewer rows than an
+    // arbitrary predicate: string columns compared to a literal are usually
+    // low-cardinality codes (a brand, a status, a container).
+    let unknown_ndv_selectivity = if like.is_none() {
+        string_equality_default_selectivity().min(default_selectivity)
+    } else {
+        default_selectivity
+    };
     let equality_selectivity = column_stats
         .distinct_count
         .get_value()
         .filter(|&&ndv| ndv > 0)
-        .map_or(default_selectivity, |&ndv| 1.0 / ndv as f64);
+        .map_or(unknown_ndv_selectivity, |&ndv| 1.0 / ndv as f64);
     let positive_selectivity = match like {
         Some(like) => like_selectivity(
             value,
@@ -1583,6 +1602,18 @@ fn scale_to_non_null_rows(
 /// fallback, halved for each anchored end. Thus prefix/suffix patterns are
 /// estimated to match fewer rows than an unanchored contains pattern. These are
 /// heuristics, not bounds on the number of matches.
+/// Each literal character of a pattern with wildcards makes a match rarer:
+/// `%green%` keeps fewer rows than `%g%`.
+fn like_char_selectivity() -> f64 {
+    static SEL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SEL.get_or_init(|| {
+        std::env::var("DF_LIKE_CHAR_SEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.8)
+    })
+}
+
 fn like_selectivity(
     pattern: &str,
     case_insensitive: bool,
@@ -1595,13 +1626,17 @@ fn like_selectivity(
     let mut starts_with_percent = false;
     let mut ends_with_percent = false;
     let mut first = true;
+    let mut literal_chars = 0i32;
     while let Some(ch) = chars.next() {
         let percent = ch == '%';
         if ch == '\\' {
             // Arrow treats a trailing backslash as a literal backslash too.
             chars.next();
+            literal_chars += 1;
         } else if matches!(ch, '%' | '_') {
             has_wildcard = true;
+        } else {
+            literal_chars += 1;
         }
         all_percent &= percent;
         if first {
@@ -1623,7 +1658,10 @@ fn like_selectivity(
     } else {
         let start_factor = if starts_with_percent { 1.0 } else { 0.5 };
         let end_factor = if ends_with_percent { 1.0 } else { 0.5 };
-        default_selectivity * start_factor * end_factor
+        default_selectivity
+            * start_factor
+            * end_factor
+            * like_char_selectivity().powi(literal_chars).max(0.01)
     }
 }
 

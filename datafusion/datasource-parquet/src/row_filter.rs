@@ -420,7 +420,8 @@ pub fn build_row_filter(
     // that splits conjuncts, orders candidates, and wires metrics — callers
     // that build once per file go through the same code as the per-row-group
     // rebuild path in `RowFilterContext`.
-    let Some(prebuilt) = prebuild_row_filter_candidates(expr, file_schema, metadata)?
+    let Some(prebuilt) =
+        prebuild_row_filter_candidates(expr, file_schema, metadata, true)?
     else {
         return Ok(None);
     };
@@ -476,12 +477,14 @@ pub(crate) fn prebuild_row_filter_candidates(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &SchemaRef,
     metadata: &ParquetMetaData,
+    push_static_filters: bool,
 ) -> Result<Option<Vec<PrebuiltRowFilterCandidate>>> {
     // Split into conjuncts:
     // `a = 1 AND b = 2 AND c = 3` -> [`a = 1`, `b = 2`, `c = 3`]
     let predicates = split_conjunction(expr);
     let candidates: Vec<FilterCandidate> = predicates
         .into_iter()
+        .filter(|expr| push_static_filters || is_dynamic(expr))
         .map(|expr| {
             FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
                 .build(metadata)
@@ -494,6 +497,8 @@ pub(crate) fn prebuild_row_filter_candidates(
     if candidates.is_empty() {
         return Ok(None);
     }
+
+    let candidates = merge_candidates(candidates, file_schema, metadata)?;
 
     let prebuilt: Vec<PrebuiltRowFilterCandidate> = candidates
         .into_iter()
@@ -511,6 +516,57 @@ pub(crate) fn prebuild_row_filter_candidates(
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Some(prebuilt))
+}
+
+pub(crate) fn is_dynamic(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    datafusion_physical_expr::expressions::DynamicFilterTracking::classify(expr)
+        .contains_dynamic_filter()
+}
+
+fn row_filter_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        std::env::var("DF_ROWFILTER_MODE").unwrap_or_else(|_| "single".to_string())
+    })
+}
+
+/// Merges conjunct candidates so that fewer predicates (and fewer decode
+/// passes) are needed: `group` merges conjuncts reading the same columns,
+/// `single` merges all of them into one predicate.
+fn merge_candidates(
+    candidates: Vec<FilterCandidate>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+) -> Result<Vec<FilterCandidate>> {
+    let mode = row_filter_mode();
+    if candidates.len() < 2 || mode == "split" {
+        return Ok(candidates);
+    }
+    let mut groups: Vec<(ProjectionMask, Vec<Arc<dyn PhysicalExpr>>)> = vec![];
+    for c in candidates {
+        let key = if mode == "single" {
+            None
+        } else {
+            Some(c.read_plan.projection_mask.clone())
+        };
+        match groups
+            .iter_mut()
+            .find(|(m, _)| key.as_ref().is_none_or(|k| k == m))
+        {
+            Some((_, exprs)) => exprs.push(c.expr),
+            None => groups.push((c.read_plan.projection_mask.clone(), vec![c.expr])),
+        }
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for (_, exprs) in groups {
+        let expr = datafusion_physical_expr::conjunction(exprs);
+        if let Some(c) =
+            FilterCandidateBuilder::new(expr, Arc::clone(file_schema)).build(metadata)?
+        {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 /// Wrap a list of prebuilt candidates into a fresh [`RowFilter`], assigning
