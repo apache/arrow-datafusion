@@ -3,10 +3,11 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::num::NonZeroI64;
 use std::ops::{Add, Sub};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::datetime::common::parse_tz;
 use crate::datetime::utc_offsets::{UtcOffsetSpan, UtcOffsetSpans};
@@ -562,10 +563,17 @@ impl ScalarUDFImpl for DateTruncFunc {
             // A timezone transition can reverse the order of timestamps
             // truncated in local time, but not of those truncated on the
             // epoch value.
-            Timestamp(_, Some(tz)) => {
-                match (constant_granularity(precision), parse_tz(Some(&tz))) {
+            Timestamp(_, Some(tz_name)) => {
+                match (constant_granularity(precision), parse_tz(Some(&tz_name))) {
                     (Some(granularity), Ok(tz)) => {
                         truncates_in_input_unit(granularity, tz.as_ref())
+                            || tz.is_some_and(|tz| {
+                                local_truncation_preserves_order(
+                                    &tz_name,
+                                    tz,
+                                    granularity,
+                                )
+                            })
                     }
                     _ => false,
                 }
@@ -1341,6 +1349,87 @@ fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
     })
 }
 
+/// Whether truncating to `granularity` in the local time of `tz` never reverses
+/// two instants. Computed once per timezone name that has transitions.
+fn local_truncation_preserves_order(
+    tz_name: &str,
+    tz: Tz,
+    granularity: DatePart,
+) -> bool {
+    static CACHE: LazyLock<Mutex<HashMap<String, LocalTruncationOrder>>> =
+        LazyLock::new(Default::default);
+    let lock = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(order) = lock().get(tz_name) {
+        return order.preserves(granularity);
+    }
+    let Some(spans) = UtcOffsetSpans::for_timezone(tz_name) else {
+        return false;
+    };
+    // Without transitions, as in `UTC` and fixed offsets, local time is the
+    // epoch value plus a constant, so truncating it is monotone.
+    if spans.transitions().is_empty() {
+        return true;
+    }
+    let order = LocalTruncationOrder::new(spans.transitions(), tz);
+    lock().insert(tz_name.to_owned(), order);
+    order.preserves(granularity)
+}
+
+/// Granularities coarser than minute whose local-time truncation keeps the order
+/// in one zone. Day and longer buckets outlast any offset change, so only the
+/// instants around each transition can go backwards; `hour` needs no transitions.
+#[derive(Clone, Copy)]
+struct LocalTruncationOrder {
+    hour: bool,
+    day: bool,
+    week: bool,
+    month: bool,
+    quarter: bool,
+    year: bool,
+}
+
+impl LocalTruncationOrder {
+    /// `transitions` are the UTC offset transitions of `tz`, in epoch seconds.
+    fn new(transitions: &[i64], tz: Tz) -> Self {
+        Self::from_fn(|granularity| match granularity {
+            DatePart::Hour => transitions.is_empty(),
+            _ => transitions.iter().all(|&transition| {
+                let at = transition * NANOS_PER_SECOND;
+                matches!(
+                    (
+                        date_trunc_coarse(granularity, at - 1, Some(tz)),
+                        date_trunc_coarse(granularity, at, Some(tz)),
+                    ),
+                    (Ok(before), Ok(after)) if before <= after
+                )
+            }),
+        })
+    }
+
+    fn from_fn(preserves: impl Fn(DatePart) -> bool) -> Self {
+        Self {
+            hour: preserves(DatePart::Hour),
+            day: preserves(DatePart::Day),
+            week: preserves(DatePart::Week),
+            month: preserves(DatePart::Month),
+            quarter: preserves(DatePart::Quarter),
+            year: preserves(DatePart::Year),
+        }
+    }
+
+    fn preserves(&self, granularity: DatePart) -> bool {
+        match granularity {
+            DatePart::Hour => self.hour,
+            DatePart::Day => self.day,
+            DatePart::Week => self.week,
+            DatePart::Month => self.month,
+            DatePart::Quarter => self.quarter,
+            DatePart::Year => self.year,
+            _ => false,
+        }
+    }
+}
+
 /// The length of `granularity` in `tu`, or `None` when `granularity` is no
 /// coarser than `tu`, so a value in `tu` is already truncated to it.
 fn fine_granularity_unit(tu: TimeUnit, granularity: DatePart) -> Option<NonZeroI64> {
@@ -1676,12 +1765,15 @@ mod tests {
         };
         let ordered = SortProperties::Ordered(SortOptions::default());
         let function = DateTruncFunc::new();
-        let output_ordering = |precision: ExprProperties, unit| {
-            let data_type = DataType::Timestamp(unit, Some("America/Goose_Bay".into()));
+        let output_ordering_in = |tz: &str, precision: ExprProperties, unit| {
+            let data_type = DataType::Timestamp(unit, Some(tz.into()));
             let timestamp = ExprProperties::new_unknown()
                 .with_order(ordered)
                 .with_range(Interval::make_unbounded(&data_type).unwrap());
             function.output_ordering(&[precision, timestamp]).unwrap()
+        };
+        let output_ordering = |precision: ExprProperties, unit| {
+            output_ordering_in("America/Goose_Bay", precision, unit)
         };
 
         for unit in [
@@ -1697,12 +1789,47 @@ mod tests {
                     "{granularity} {unit:?}"
                 );
             }
-            for granularity in ["hour", "day", "week", "month", "quarter", "year"] {
+            // Goose_Bay fell back from 00:01 to 23:01 the previous day.
+            for granularity in ["hour", "day"] {
                 assert_eq!(
                     output_ordering(constant(ScalarValue::from(granularity)), unit),
                     SortProperties::Unordered,
                     "{granularity} {unit:?}"
                 );
+            }
+            // New York changes its offset at 02:00, away from midnight.
+            for granularity in ["day", "week", "month", "quarter", "year"] {
+                assert_eq!(
+                    output_ordering_in(
+                        "America/New_York",
+                        constant(ScalarValue::from(granularity)),
+                        unit
+                    ),
+                    ordered,
+                    "{granularity} {unit:?}"
+                );
+            }
+            assert_eq!(
+                output_ordering_in(
+                    "America/New_York",
+                    constant(ScalarValue::from("hour")),
+                    unit
+                ),
+                SortProperties::Unordered,
+                "{unit:?}"
+            );
+            for tz in ["UTC", "+05:30"] {
+                for granularity in ["hour", "day", "year"] {
+                    assert_eq!(
+                        output_ordering_in(
+                            tz,
+                            constant(ScalarValue::from(granularity)),
+                            unit
+                        ),
+                        ordered,
+                        "{tz} {granularity} {unit:?}"
+                    );
+                }
             }
         }
 
