@@ -70,6 +70,15 @@ impl ObjectStoreUrl {
         Self::parse("file://").unwrap()
     }
 
+    /// Format the store URL for diagnostics, omitting the username and password.
+    pub fn to_string_without_credentials(&self) -> String {
+        format!(
+            "{}{}",
+            &self.url[..url::Position::BeforeUsername],
+            &self.url[url::Position::BeforeHost..]
+        )
+    }
+
     /// Returns this [`ObjectStoreUrl`] as a string
     pub fn as_str(&self) -> &str {
         self.as_ref()
@@ -274,6 +283,8 @@ mod tests {
 
         let url = ObjectStoreUrl::parse("s3://username:password@host:123").unwrap();
         assert_eq!(url.as_str(), "s3://username:password@host:123/");
+        assert_eq!(url.to_string_without_credentials(), "s3://host:123/");
+        assert_eq!(file.to_string_without_credentials(), "file:///");
 
         let err = ObjectStoreUrl::parse("s3://bucket:invalid").unwrap_err();
         assert_eq!(err.strip_backtrace(), "External error: invalid port number");

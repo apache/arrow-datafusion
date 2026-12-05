@@ -14,6 +14,48 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### File caches include the object store URL
+
+File listing, statistics, and Parquet metadata caches now include the registered
+object store URL in their keys. This prevents identical paths in different buckets
+from sharing cached results. Statistics and Parquet metadata validation requires matching size and
+modification time, plus strong ETags when both metadata values provide them,
+otherwise versions when both provide them. Weak HTTP ETags are treated
+as missing. ETags remain opaque: differences such as quoted versus unquoted values
+cause a cache miss.
+
+`RuntimeEnv::register_object_store` and `deregister_object_store` invalidate
+cached entries for that registry URL, including entries for named and anonymous
+tables. Other stores retain their entries. Before changing a registration, finish
+queries using that URL and discard plans or readers that retain the old store.
+They can repopulate the shared caches after the registration changes. Direct changes to `RuntimeEnv::object_store_registry` bypass invalidation.
+
+`FileFormat` inference signatures are unchanged. Formats can opt into a scoped
+metadata cache through the default `with_file_metadata_cache` method. Parquet
+inference without a configured scope reads fresh metadata.
+
+**Migration guide:**
+
+- `TableScopedPath` contains a `store_path: StoreScopedPath` field alongside its
+  optional `table`, replacing the previous `path` field. Use
+  `TableScopedPath::new(table, object_store_url, path)` to construct a key and
+  `path()` to access its relative path. Store URLs are shared through `Arc`.
+- `FileMetadataCache` uses `StoreScopedPath` instead of `object_store::path::Path`
+  as its key. Construct keys with
+  `datafusion_execution::cache::StoreScopedPath::new(object_store_url, path)`.
+- `CachedParquetFileReaderFactory::new` now takes
+  `(store, object_store_url, metadata_cache)`.
+- `DFParquetMetadata::with_file_metadata_cache` and
+  `ParquetFileReader::with_metadata_cache` take
+  `Option<(Arc<FileMetadataCache>, Arc<ObjectStoreUrl>)>`. Use `Some((cache, url))`
+  to enable scoped caching and `None` to disable it.
+
+The CLI's `metadata_cache()`, `statistics_cache()`, and `list_files_cache()`
+functions append an `object_store_url` column, preserving the existing column
+positions. Their `path` columns remain relative to that store.
+
+See [issue #25841](https://github.com/apache/datafusion/issues/25841) for details.
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary
