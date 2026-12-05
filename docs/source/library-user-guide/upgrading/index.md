@@ -271,6 +271,11 @@ The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
 
 `MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
 
+A plan decoder uses `MaterializedCteScan::try_from_encoded` and
+`MaterializedCte::try_from_encoded`. They take the id of the serialized plan,
+give each CTE a new id, and bind its scans to it. A decoded plan therefore
+has different ids than the plan that was encoded.
+
 Build a node with
 `MaterializedCteBuilder`, which allocates the id that binds the scans to the
 node:

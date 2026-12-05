@@ -23,6 +23,7 @@ use datafusion_common::parquet_config::{
     DFParquetWriterVersion, RowGroupRangeAssignment,
 };
 use datafusion_common::parsers::CompressionTypeVariant;
+use datafusion_expr::logical_plan::MaterializedCtePlan;
 use datafusion_functions_aggregate::sum::sum_distinct;
 use prost::Message;
 use std::any::Any;
@@ -3665,6 +3666,156 @@ async fn roundtrip_recursive_query() {
         format!("{}", pretty_format_batches(&output).unwrap()),
         format!("{}", pretty_format_batches(&output_round_trip).unwrap())
     );
+}
+
+/// Replace each `MaterializedCteId(n)` in `debug` with the index of the first
+/// occurrence of `n`.
+fn normalize_materialized_cte_ids(debug: &str) -> String {
+    const PREFIX: &str = "MaterializedCteId(";
+    let mut ids: Vec<&str> = vec![];
+    let mut output = String::new();
+    let mut rest = debug;
+    while let Some(start) = rest.find(PREFIX) {
+        let (before, after) = rest.split_at(start + PREFIX.len());
+        let end = after.find(')').expect("the id is closed");
+        let id = &after[..end];
+        let index = ids.iter().position(|seen| *seen == id).unwrap_or_else(|| {
+            ids.push(id);
+            ids.len() - 1
+        });
+        output.push_str(before);
+        output.push_str(&index.to_string());
+        rest = &after[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Round trip the plan of `sql`, which uses a materialized CTE, before and
+/// after the optimizer. The decoded plans must return the rows of `sql`.
+async fn roundtrip_materialized_cte(sql: &str, scans: usize) -> Result<()> {
+    // sqlparser only parses `MATERIALIZED` for the PostgreSQL dialect.
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config.clone());
+    let dataframe = ctx.sql(sql).await?;
+    let plans = [
+        dataframe.logical_plan().clone(),
+        dataframe.clone().into_optimized_plan()?,
+    ];
+    let output = dataframe.collect().await?;
+
+    for plan in plans {
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let ctx = SessionContext::new_with_config(config.clone());
+        let logical_round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        // The decoder gives each CTE a new id, so the plans are compared with
+        // the ids numbered in the order of their first occurrence. The scans
+        // must still have the id of their CTE.
+        assert_ne!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
+        assert_eq!(
+            normalize_materialized_cte_ids(&format!("{plan:?}")),
+            normalize_materialized_cte_ids(&format!("{logical_round_trip:?}"))
+        );
+
+        let mut cte_scans = vec![];
+        logical_round_trip.apply_with_subqueries(|node| {
+            if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node {
+                cte_scans.push(cte.scans()?.len());
+            }
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(cte_scans, vec![scans]);
+
+        let dataframe = ctx.execute_logical_plan(logical_round_trip).await?;
+        let output_round_trip = dataframe.collect().await?;
+        assert_eq!(
+            format!("{}", pretty_format_batches(&output)?),
+            format!("{}", pretty_format_batches(&output_round_trip)?)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_materialized_cte_with_two_scans() -> Result<()> {
+    roundtrip_materialized_cte(
+        "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1), (2), (3), (4), (5)) AS t(v))
+        SELECT a.v, b.v FROM c AS a JOIN c AS b ON a.v + 1 = b.v ORDER BY a.v",
+        2,
+    )
+    .await
+}
+
+/// After the optimizer, each scan reads a different subset of the columns of
+/// the body.
+#[tokio::test]
+async fn roundtrip_materialized_cte_scans_with_projections() -> Result<()> {
+    let sql = "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1, 10, 100), (2, 20, 200)) AS t(v, w, x))
+        SELECT a.w, b.x FROM c AS a JOIN c AS b ON a.v = b.v ORDER BY a.w";
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let mut projections = vec![];
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) = node {
+            projections.push(scan.projection().map(<[usize]>::to_vec));
+        }
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    })?;
+    // The round trip below checks that the decoded plan is equal to `plan`
+    // except for the ids, so it covers these projections.
+    assert_eq!(projections.len(), 2);
+    assert!(projections.iter().all(Option::is_some), "{projections:?}");
+    assert_ne!(projections[0], projections[1]);
+
+    roundtrip_materialized_cte(sql, 2).await
+}
+
+#[tokio::test]
+async fn roundtrip_materialized_cte_scan_in_scalar_subquery() -> Result<()> {
+    roundtrip_materialized_cte(
+        "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1), (2), (3), (4), (5)) AS t(v))
+        SELECT v FROM c WHERE v < (SELECT max(v) FROM c) ORDER BY v",
+        2,
+    )
+    .await
+}
+
+/// The body groups by `v`, so the schema of each scan has the functional
+/// dependency `v -> n`. The round trip must keep it: the decoder cannot
+/// compute it again, because a scan is a leaf.
+#[tokio::test]
+async fn roundtrip_materialized_cte_scan_with_functional_dependencies() -> Result<()> {
+    let sql = "WITH c AS MATERIALIZED (
+            SELECT v, count(*) AS n FROM (VALUES (1), (2), (2)) AS t(v) GROUP BY v)
+        SELECT v, n FROM c GROUP BY v ORDER BY v";
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    use datafusion_common::{Dependency, FunctionalDependence, NullEquality};
+
+    let plan = ctx.sql(sql).await?.into_unoptimized_plan();
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let mut dependencies = vec![];
+    decoded.apply_with_subqueries(|node| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) = node {
+            dependencies.extend(scan.schema().functional_dependencies().iter().cloned());
+        }
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(
+        dependencies,
+        vec![
+            FunctionalDependence::new(vec![0], vec![0, 1], false)
+                .with_null_equality(NullEquality::NullEqualsNull)
+                .with_mode(Dependency::Single)
+        ]
+    );
+
+    roundtrip_materialized_cte(sql, 1).await
 }
 
 #[tokio::test]

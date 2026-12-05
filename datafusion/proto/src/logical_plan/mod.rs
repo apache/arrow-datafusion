@@ -28,8 +28,9 @@ use datafusion_common::format::{
 };
 use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{
-    NullEquality, Result, TableReference, assert_or_internal_err, context,
-    internal_datafusion_err, internal_err, not_impl_err, plan_err,
+    DFSchema, Dependency, FunctionalDependence, FunctionalDependencies, NullEquality,
+    Result, TableReference, assert_or_internal_err, context, internal_datafusion_err,
+    internal_err, not_impl_err, plan_err,
 };
 use datafusion_datasource::file_format::FileFormat;
 use datafusion_datasource::file_format::{
@@ -46,7 +47,8 @@ use datafusion_datasource_json::file_format::{
 use datafusion_datasource_parquet::file_format::{ParquetFormat, ParquetFormatFactory};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::{
-    AggregateUDF, DmlStatement, FetchType, HigherOrderUDF, Operator, RangePartitioning,
+    AggregateUDF, DmlStatement, FetchType, HigherOrderUDF, MaterializedCte,
+    MaterializedCtePlan, MaterializedCteScan, Operator, RangePartitioning,
     RecursiveQuery, SkipType, TableSource, Unnest, WriteOp,
 };
 use datafusion_expr::{
@@ -463,6 +465,69 @@ fn explain_analyze_categories_to_proto(
             }
         }
     }
+}
+
+fn functional_dependencies_to_proto(
+    dependencies: &FunctionalDependencies,
+) -> Vec<protobuf::FunctionalDependence> {
+    let indices = |indices: &[usize]| indices.iter().map(|i| *i as u64).collect();
+    dependencies
+        .iter()
+        .map(|dependence| protobuf::FunctionalDependence {
+            source_indices: indices(&dependence.source_indices),
+            target_indices: indices(&dependence.target_indices),
+            nullable: dependence.nullable,
+            null_equality: protobuf::NullEquality::from(dependence.null_equality).into(),
+            mode: match dependence.mode {
+                Dependency::Single => protobuf::DependencyMode::Single,
+                Dependency::Multi => protobuf::DependencyMode::Multi,
+            }
+            .into(),
+        })
+        .collect()
+}
+
+fn functional_dependencies_from_proto(
+    dependencies: &[protobuf::FunctionalDependence],
+) -> Result<FunctionalDependencies> {
+    let indices = |indices: &[u64], field: &str| {
+        indices
+            .iter()
+            .map(|i| usize_from_wire(*i, "FunctionalDependence", field))
+            .collect::<Result<Vec<_>>>()
+    };
+    dependencies
+        .iter()
+        .map(|dependence| {
+            let null_equality = protobuf::NullEquality::try_from(
+                dependence.null_equality,
+            )
+            .map_err(|_| {
+                proto_error(format!(
+                    "Received a FunctionalDependence message with unknown NullEquality {}",
+                    dependence.null_equality
+                ))
+            })?;
+            let mode = match protobuf::DependencyMode::try_from(dependence.mode) {
+                Ok(protobuf::DependencyMode::Single) => Dependency::Single,
+                Ok(protobuf::DependencyMode::Multi) => Dependency::Multi,
+                Err(_) => {
+                    return Err(proto_error(format!(
+                        "Received a FunctionalDependence message with unknown DependencyMode {}",
+                        dependence.mode
+                    )));
+                }
+            };
+            Ok(FunctionalDependence::new(
+                indices(&dependence.source_indices, "source_indices")?,
+                indices(&dependence.target_indices, "target_indices")?,
+                dependence.nullable,
+            )
+            .with_null_equality(null_equality.into())
+            .with_mode(mode))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(FunctionalDependencies::new)
 }
 
 impl AsLogicalPlan for LogicalPlanNode {
@@ -1341,6 +1406,65 @@ impl AsLogicalPlan for LogicalPlanNode {
                     recursive_query_node.is_distinct,
                 )
                 .map(LogicalPlan::RecursiveQuery)
+            }
+            LogicalPlanType::MaterializedCte(cte_node) => {
+                let body = cte_node
+                    .cte
+                    .as_ref()
+                    .ok_or_else(|| internal_datafusion_err!(
+                        "Protobuf deserialization error, MaterializedCteNode was missing required field cte."
+                    ))?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                let continuation = cte_node
+                    .continuation
+                    .as_ref()
+                    .ok_or_else(|| internal_datafusion_err!(
+                        "Protobuf deserialization error, MaterializedCteNode was missing required field continuation."
+                    ))?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+
+                // The scans in the continuation are decoded before this node.
+                // `try_from_encoded` gives this node a new id, binds those
+                // scans to it, and checks their schemas.
+                MaterializedCte::try_from_encoded(
+                    cte_node.id,
+                    cte_node.name.clone(),
+                    Arc::new(body),
+                    Arc::new(continuation),
+                )
+                .map(|cte| LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)))
+            }
+            LogicalPlanType::MaterializedCteScan(scan) => {
+                let schema: DFSchema = convert_required!(scan.schema)?;
+                // `with_functional_dependencies` checks the indexes.
+                let schema = schema.with_functional_dependencies(
+                    functional_dependencies_from_proto(&scan.functional_dependencies)?,
+                )?;
+                let projection = scan
+                    .projection
+                    .as_ref()
+                    .map(|projection| {
+                        projection
+                            .indices
+                            .iter()
+                            .map(|i| {
+                                usize_from_wire(
+                                    *i,
+                                    "MaterializedCteScanNode",
+                                    "projection",
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?;
+                Ok(LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(
+                    MaterializedCteScan::try_from_encoded(
+                        scan.id,
+                        scan.name.clone(),
+                        Arc::new(schema),
+                        projection,
+                    )?,
+                )))
             }
             LogicalPlanType::CteWorkTableScan(cte_work_table_scan_node) => {
                 let CteWorkTableScanNode { name, schema } = cte_work_table_scan_node;
@@ -2398,11 +2522,43 @@ impl AsLogicalPlan for LogicalPlanNode {
             LogicalPlan::Show(_) => Err(proto_error(
                 "LogicalPlan serde is not yet implemented for Show",
             )),
-            LogicalPlan::MaterializedCte(_) => {
-                not_impl_err!(
-                    "LogicalPlan serde is not yet implemented for MATERIALIZED CTEs"
-                )
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                let body = LogicalPlanNode::try_from_logical_plan(
+                    cte.body().as_ref(),
+                    extension_codec,
+                )?;
+                let continuation = LogicalPlanNode::try_from_logical_plan(
+                    cte.continuation().as_ref(),
+                    extension_codec,
+                )?;
+                Ok(LogicalPlanNode {
+                    logical_plan_type: Some(LogicalPlanType::MaterializedCte(Box::new(
+                        protobuf::MaterializedCteNode {
+                            id: cte.id().as_u64(),
+                            name: cte.name().to_string(),
+                            cte: Some(Box::new(body)),
+                            continuation: Some(Box::new(continuation)),
+                        },
+                    ))),
+                })
             }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => Ok(LogicalPlanNode {
+                logical_plan_type: Some(LogicalPlanType::MaterializedCteScan(
+                    protobuf::MaterializedCteScanNode {
+                        id: scan.id().as_u64(),
+                        name: scan.name().to_string(),
+                        schema: Some(scan.schema().try_into()?),
+                        projection: scan.projection().map(|indices| {
+                            protobuf::MaterializedCteScanProjection {
+                                indices: indices.iter().map(|i| *i as u64).collect(),
+                            }
+                        }),
+                        functional_dependencies: functional_dependencies_to_proto(
+                            scan.schema().functional_dependencies(),
+                        ),
+                    },
+                )),
+            }),
             LogicalPlan::RecursiveQuery(recursive) => {
                 let static_term = LogicalPlanNode::try_from_logical_plan(
                     recursive.static_term.as_ref(),
