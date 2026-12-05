@@ -161,3 +161,134 @@ statement error Not valid JSON
 CREATE EXTERNAL TABLE json_array_as_ndjson
 STORED AS JSON
 LOCATION '../core/tests/data/json_array.json';
+
+##########
+## MAP values that are NULL must survive a write/read round trip
+## (https://github.com/apache/datafusion/issues/26493)
+##########
+
+statement ok
+CREATE TABLE map_null_values_src AS
+SELECT 1 AS id, MAP(['color', 'size', 'note'], ['red', NULL, NULL]) AS attrs
+UNION ALL
+SELECT 2, MAP(['flag'], [NULL]);
+
+query I
+COPY map_null_values_src TO 'test_files/scratch/json/map_null_values.json' STORED AS JSON;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE map_null_values_back (id BIGINT, attrs MAP(VARCHAR, VARCHAR))
+STORED AS JSON
+LOCATION 'test_files/scratch/json/map_null_values.json';
+
+query I?I
+SELECT id, attrs, cardinality(attrs) FROM map_null_values_back ORDER BY id;
+----
+1 {color: red, size: NULL, note: NULL} 3
+2 {flag: NULL} 1
+
+statement ok
+DROP TABLE map_null_values_back;
+
+statement ok
+DROP TABLE map_null_values_src;
+
+##########
+## STRUCT and LIST values that contain NULLs must also survive a write/read
+## round trip. Unlike MAP entries these are recoverable from the schema, so
+## this guards against regressions rather than a known bug.
+##########
+
+statement ok
+CREATE TABLE nested_null_values_src AS
+SELECT
+  1 AS id,
+  named_struct('a', 1, 'b', CAST(NULL AS VARCHAR)) AS s,
+  make_array(1, NULL, 3) AS l
+UNION ALL
+SELECT
+  2,
+  named_struct('a', CAST(NULL AS INT), 'b', 'x'),
+  make_array(CAST(NULL AS INT))
+UNION ALL
+SELECT
+  3,
+  named_struct('a', CAST(NULL AS INT), 'b', CAST(NULL AS VARCHAR)),
+  make_array(4, 5)
+UNION ALL
+SELECT
+  4,
+  CAST(NULL AS STRUCT<a INT, b VARCHAR>),
+  CAST(NULL AS INT[]);
+
+query I
+COPY nested_null_values_src TO 'test_files/scratch/json/nested_null_values.json' STORED AS JSON;
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE nested_null_values_back (id BIGINT, s STRUCT<a INT, b VARCHAR>, l INT[])
+STORED AS JSON
+LOCATION 'test_files/scratch/json/nested_null_values.json';
+
+query I??
+SELECT id, s, l FROM nested_null_values_src ORDER BY id;
+----
+1 {a: 1, b: NULL} [1, NULL, 3]
+2 {a: NULL, b: x} [NULL]
+3 {a: NULL, b: NULL} [4, 5]
+4 NULL NULL
+
+query I??
+SELECT id, s, l FROM nested_null_values_back ORDER BY id;
+----
+1 {a: 1, b: NULL} [1, NULL, 3]
+2 {a: NULL, b: x} [NULL]
+3 {a: NULL, b: NULL} [4, 5]
+4 NULL NULL
+
+statement ok
+DROP TABLE nested_null_values_back;
+
+statement ok
+DROP TABLE nested_null_values_src;
+
+# A MAP, a STRUCT and a LIST in the same file: the explicit NULLs written
+# because of the MAP must not change what the other columns read back as.
+statement ok
+CREATE TABLE mixed_null_values_src AS
+SELECT
+  1 AS id,
+  MAP(['k1', 'k2'], [10, NULL]) AS m,
+  named_struct('a', 1, 'b', CAST(NULL AS VARCHAR)) AS s,
+  make_array(1, NULL) AS l
+UNION ALL
+SELECT
+  2,
+  MAP(['k3'], [NULL]),
+  named_struct('a', CAST(NULL AS INT), 'b', 'y'),
+  CAST(NULL AS INT[]);
+
+query I
+COPY mixed_null_values_src TO 'test_files/scratch/json/mixed_null_values.json' STORED AS JSON;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE mixed_null_values_back (id BIGINT, m MAP(VARCHAR, INT), s STRUCT<a INT, b VARCHAR>, l INT[])
+STORED AS JSON
+LOCATION 'test_files/scratch/json/mixed_null_values.json';
+
+query I?I??
+SELECT id, m, cardinality(m), s, l FROM mixed_null_values_back ORDER BY id;
+----
+1 {k1: 10, k2: NULL} 2 {a: 1, b: NULL} [1, NULL]
+2 {k3: NULL} 1 {a: NULL, b: y} NULL
+
+statement ok
+DROP TABLE mixed_null_values_back;
+
+statement ok
+DROP TABLE mixed_null_values_src;
