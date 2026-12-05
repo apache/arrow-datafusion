@@ -772,6 +772,9 @@ fn prune_pages_in_one_row_group(
 }
 
 /// Implement [`PruningStatistics`] for one column's [`PageIndexProvider`]
+///
+/// The per-column methods return `None` for any column other than the one
+/// that `converter` describes.
 #[derive(Debug)]
 struct PagesPruningStatistics<'a> {
     row_group_index: usize,
@@ -854,9 +857,16 @@ impl<'a> PagesPruningStatistics<'a> {
         vec.push(num_rows_in_row_group - page_offsets.last()?.first_row_index as usize);
         Some(vec)
     }
+
+    fn is_own_column(&self, column: &datafusion_common::Column) -> bool {
+        column.name() == self.converter.arrow_field().name()
+    }
 }
 impl PruningStatistics for PagesPruningStatistics<'_> {
-    fn min_values(&self, _column: &datafusion_common::Column) -> Option<ArrayRef> {
+    fn min_values(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        if !self.is_own_column(column) {
+            return None;
+        }
         if !self.trusted_min_max {
             return None;
         }
@@ -872,7 +882,10 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
         }
     }
 
-    fn max_values(&self, _column: &datafusion_common::Column) -> Option<ArrayRef> {
+    fn max_values(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        if !self.is_own_column(column) {
+            return None;
+        }
         if !self.trusted_min_max {
             return None;
         }
@@ -892,7 +905,10 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
         self.page_offsets.len()
     }
 
-    fn null_counts(&self, _column: &datafusion_common::Column) -> Option<ArrayRef> {
+    fn null_counts(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        if !self.is_own_column(column) {
+            return None;
+        }
         match self
             .converter
             .data_page_null_counts(self.page_index, [&self.row_group_index])
@@ -946,6 +962,54 @@ mod tests {
     use parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy};
     use parquet::file::properties::WriterProperties;
     use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
+
+    #[test]
+    fn pages_pruning_statistics_answer_only_for_own_column() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props)).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(4)])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        let options =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(writer.into_inner().unwrap()),
+            options,
+        )
+        .unwrap();
+        let metadata = reader.metadata();
+        let converter =
+            StatisticsConverter::try_new("a", &schema, reader.parquet_schema()).unwrap();
+        let stats = PagesPruningStatistics::try_new(0, converter, metadata).unwrap();
+
+        let a = datafusion_common::Column::from_name("a");
+        let b = datafusion_common::Column::from_name("b");
+        let ints = |v: Vec<Option<i32>>| Arc::new(Int32Array::from(v)) as ArrayRef;
+        assert_eq!(stats.num_containers(), 2);
+        assert_eq!(stats.min_values(&a), Some(ints(vec![Some(1), Some(4)])));
+        assert_eq!(stats.max_values(&a), Some(ints(vec![Some(2), Some(4)])));
+        assert_eq!(
+            stats.null_counts(&a),
+            Some(Arc::new(arrow::array::UInt64Array::from(vec![0, 1])) as ArrayRef)
+        );
+        assert_eq!(stats.min_values(&b), None);
+        assert_eq!(stats.max_values(&b), None);
+        assert_eq!(stats.null_counts(&b), None);
+    }
 
     thread_local! {
         pub(super) static PAGE_PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
