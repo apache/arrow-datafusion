@@ -46,25 +46,25 @@ Create / download all datasets
 ./bench.sh data
 ```
 
-Create / download a specific dataset (TPCH)
+Create / download a specific dataset (TPCH with SF=1)
 
 ```shell
 ./bench.sh data tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh data tpch10
 ```
 
 Data is placed in the `data` subdirectory.
 
 ## Running benchmarks
 
-Run benchmark for TPC-H dataset
+Run benchmark for TPC-H dataset (SF=1)
 
 ```shell
 ./bench.sh run tpch
-```
 
-or for TPC-H dataset scale 10
-
-```shell
+# or with a custom scale, e.g. SF=10
 ./bench.sh run tpch10
 ```
 
@@ -645,6 +645,9 @@ See [`sort_tpch.rs`](src/sort_tpch.rs) for more details.
 
 ```bash
 ./bench.sh run sort_tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh run sort_tpch10
 ```
 
 ### TopK TPCH
@@ -747,15 +750,18 @@ Generate the SF1 parquet data with [`tpcgen-cli`](https://github.com/datafusion-
 
 ```shell
 ./benchmarks/bench.sh data tpcds
+
+# or with a custom scale, e.g. SF=10
+./benchmarks/bench.sh data tpcds10
 ```
 
-Then run the benchmark with the following command:
+Then run the benchmark with the following command (SF=1):
 
 ```shell
 ./benchmarks/bench.sh run tpcds
 ```
 
-Alternatively benchmark the specific query
+Alternatively benchmark the specific query (Q30, SF=1):
 
 ```shell
 ./benchmarks/bench.sh run tpcds 30
