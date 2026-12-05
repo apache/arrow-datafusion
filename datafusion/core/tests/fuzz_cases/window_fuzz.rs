@@ -24,8 +24,9 @@ use datafusion_common::{Result, ScalarValue};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+    Operator, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
 };
+use datafusion_functions_aggregate::average::avg_udaf;
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion_functions_aggregate::sum::sum_udaf;
@@ -34,7 +35,7 @@ use datafusion_functions_window::nth_value::{
     first_value_udwf, last_value_udwf, nth_value_udwf,
 };
 use datafusion_functions_window::rank::{dense_rank_udwf, rank_udwf};
-use datafusion_physical_expr::expressions::{cast, col, lit};
+use datafusion_physical_expr::expressions::{binary, cast, col, lit};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 
@@ -746,6 +747,197 @@ async fn run_window_test(
         }
     }
     Ok(())
+}
+
+/// Window aggregates whose frame ends at `UNBOUNDED FOLLOWING`, such as
+/// `max(x) OVER (PARTITION BY a)`, run only in `WindowAggExec`, so
+/// [`window_bounded_window_random_comparison`] never reaches them. At
+/// `batch_size = 1`, `WindowAggExec` evaluates every partition on its own, and
+/// at larger batch sizes it evaluates runs of partitions in one call. Both must
+/// give the same result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn window_unbounded_following_batch_size_comparison() -> Result<()> {
+    let mut handles = Vec::new();
+    for i in 0..300 {
+        let null_pct = NULL_PCTS[i % NULL_PCTS.len()];
+        // From about one row to a few hundred rows per partition
+        let n_distinct = [3, 10, 30][(i / NULL_PCTS.len()) % 3];
+        let sort_options = random_sort_options(i as u64);
+        let input = make_staggered_batches::<true>(
+            1000,
+            n_distinct,
+            null_pct,
+            sort_options,
+            i as u64,
+        );
+        handles.push(SpawnedTask::spawn(run_unbounded_following_test(
+            input,
+            sort_options,
+            i as u64,
+        )));
+    }
+    for job in handles {
+        job.join().await.unwrap()?;
+    }
+    Ok(())
+}
+
+async fn run_unbounded_following_test(
+    input: Vec<RecordBatch>,
+    sort_options: [SortOptions; 3],
+    random_seed: u64,
+) -> Result<()> {
+    let mut rng = StdRng::seed_from_u64(random_seed);
+    let schema = input[0].schema();
+    // The input is sorted on 'a', 'b', 'c', so it is also sorted on a prefix of
+    // them as PARTITION BY and the next one as ORDER BY
+    let columns = ["a", "b", "c"];
+    let n_partition_by = rng.random_range(1..=3);
+    let partition_by = columns[..n_partition_by]
+        .iter()
+        .map(|c| col(c, &schema))
+        .collect::<Result<Vec<_>>>()?;
+    let order_by = if n_partition_by < 3 && rng.random_bool(0.5) {
+        vec![PhysicalSortExpr {
+            expr: col(columns[n_partition_by], &schema)?,
+            options: sort_options[n_partition_by],
+        }]
+    } else {
+        vec![]
+    };
+    let window_frame = Arc::new(get_random_unbounded_following_frame(
+        &mut rng,
+        !order_by.is_empty(),
+    ));
+
+    let aggregates = [
+        ("sum", sum_udaf()),
+        ("count", count_udaf()),
+        ("min", min_udaf()),
+        ("max", max_udaf()),
+        ("avg", avg_udaf()),
+    ];
+    let mut window_exprs = vec![];
+    let mut descriptions = vec![];
+    for idx in 0..rng.random_range(1..=3) {
+        let (fn_name, udaf) = &aggregates[rng.random_range(0..aggregates.len())];
+        let x = col("x", &schema)?;
+        let coerced = fields_with_udf(&[x.return_field(&schema)?], udaf.as_ref())?;
+        let arg = cast(x, &schema, coerced[0].data_type().clone())?;
+        let filter = if rng.random_bool(0.5) {
+            let threshold = lit(ScalarValue::Int32(Some(rng.random())));
+            Some(binary(
+                col("x", &schema)?,
+                Operator::Gt,
+                threshold,
+                &schema,
+            )?)
+        } else {
+            None
+        };
+        descriptions.push(match &filter {
+            Some(filter) => format!("{fn_name}(x) FILTER (WHERE {filter})"),
+            None => format!("{fn_name}(x)"),
+        });
+        window_exprs.push(create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(Arc::clone(udaf)),
+            format!("{fn_name}_{idx}"),
+            &[arg],
+            &partition_by,
+            &order_by,
+            Arc::clone(&window_frame),
+            Arc::clone(&schema),
+            false,
+            false,
+            filter,
+        )?);
+    }
+
+    let source_ordering = LexOrdering::new(
+        columns
+            .iter()
+            .zip(sort_options)
+            .map(|(c, options)| {
+                Ok(PhysicalSortExpr {
+                    expr: col(c, &schema)?,
+                    options,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+    )
+    .unwrap();
+    let batch_sizes = [1, [2, 7, 50, 1024][rng.random_range(0..4)]];
+    let mut results = vec![];
+    for batch_size in batch_sizes {
+        let source = DataSourceExec::from_data_source(
+            MemorySourceConfig::try_new(
+                std::slice::from_ref(&input),
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![source_ordering.clone()])?,
+        );
+        let exec = Arc::new(WindowAggExec::try_new(window_exprs.clone(), source, false)?);
+        let config = SessionConfig::new().with_batch_size(batch_size);
+        let task_ctx = SessionContext::new_with_config(config).task_ctx();
+        let batches = collect(exec, task_ctx).await?;
+        results.push(pretty_format_batches(&batches)?.to_string());
+    }
+    let order_by = order_by
+        .first()
+        .map(|e| format!("ORDER BY {e}"))
+        .unwrap_or_default();
+    if let Some((line, (expected, actual))) = results[0]
+        .lines()
+        .zip(results[1].lines())
+        .enumerate()
+        .find(|(_, (expected, actual))| expected != actual)
+    {
+        panic!(
+            "Inconsistent result at line {line} for {descriptions:?} OVER (PARTITION BY \
+            {:?} {order_by} {window_frame}), batch_sizes: {batch_sizes:?}, \
+            random_seed: {random_seed}, sort_options: {sort_options:?}\n\
+            expected: {expected}\nactual:   {actual}",
+            &columns[..n_partition_by],
+        );
+    }
+    assert_eq!(results[0].lines().count(), results[1].lines().count());
+    Ok(())
+}
+
+/// Return a random window frame that ends at `UNBOUNDED FOLLOWING`. Without
+/// ORDER BY, only ROWS frames, and RANGE frames without an offset, are valid.
+fn get_random_unbounded_following_frame(
+    rng: &mut StdRng,
+    has_order_by: bool,
+) -> WindowFrame {
+    let units = match rng.random_range(0..if has_order_by { 3 } else { 2 }) {
+        0 => WindowFrameUnits::Rows,
+        1 => WindowFrameUnits::Range,
+        _ => WindowFrameUnits::Groups,
+    };
+    // A RANGE offset has the type of the ORDER BY column, 'a', 'b' or 'c'
+    let offset = |value: Option<u64>| match units {
+        WindowFrameUnits::Range => ScalarValue::Int32(value.map(|v| v as i32)),
+        _ => ScalarValue::UInt64(value),
+    };
+    let start_kinds = if units == WindowFrameUnits::Range && !has_order_by {
+        &[0, 2][..]
+    } else {
+        &[0, 1, 2, 3][..]
+    };
+    let n = rng.random_range(0..10);
+    let start_bound = match start_kinds[rng.random_range(0..start_kinds.len())] {
+        0 => WindowFrameBound::Preceding(offset(None)),
+        1 => WindowFrameBound::Preceding(offset(Some(n))),
+        2 => WindowFrameBound::CurrentRow,
+        _ => WindowFrameBound::Following(offset(Some(n))),
+    };
+    WindowFrame::new_bounds(
+        units,
+        start_bound,
+        WindowFrameBound::Following(offset(None)),
+    )
 }
 
 /// NULL rates for the random window tests
