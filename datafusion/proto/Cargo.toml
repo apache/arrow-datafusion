@@ -53,7 +53,7 @@ datafusion-datasource-avro = { workspace = true, optional = true, features = ["p
 datafusion-datasource-csv = { workspace = true, features = ["proto"] }
 datafusion-datasource-json = { workspace = true, features = ["proto"] }
 datafusion-datasource-parquet = { workspace = true, optional = true, features = ["proto"] }
-datafusion-execution = { workspace = true }
+datafusion-execution = { workspace = true, features = ["proto"] }
 datafusion-expr = { workspace = true, features = ["proto"] }
 datafusion-functions-table = { workspace = true, features = ["proto"] }
 datafusion-physical-expr = { workspace = true, features = ["proto"] }

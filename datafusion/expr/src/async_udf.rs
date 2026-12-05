@@ -93,6 +93,10 @@ impl ScalarUDFImpl for AsyncScalarUDF {
         self.inner.name()
     }
 
+    fn try_encode_state(&self) -> Result<Option<crate::UDFState>> {
+        self.inner.try_encode_state()
+    }
+
     fn signature(&self) -> &Signature {
         self.inner.signature()
     }

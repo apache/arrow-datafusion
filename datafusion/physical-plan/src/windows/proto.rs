@@ -36,7 +36,10 @@ pub fn encode_physical_window_expr(
     let window_frame = window_expr.get_window_frame();
     let (
         window_function,
-        fun_definition,
+        crate::proto::EncodedFunction {
+            payload: fun_definition,
+            type_name: fun_type_name,
+        },
         ignore_nulls,
         distinct,
         is_reversed,
@@ -48,7 +51,7 @@ pub fn encode_physical_window_expr(
             physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
                 aggregate_expr.fun().name().to_string(),
             ),
-            ctx.encode_udaf(aggregate_expr.fun())?,
+            ctx.encode_udaf_definition(aggregate_expr.fun())?,
             aggregate_expr.ignore_nulls(),
             aggregate_expr.is_distinct(),
             aggregate_expr.is_reversed(),
@@ -61,7 +64,7 @@ pub fn encode_physical_window_expr(
             physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
                 aggregate_expr.fun().name().to_string(),
             ),
-            ctx.encode_udaf(aggregate_expr.fun())?,
+            ctx.encode_udaf_definition(aggregate_expr.fun())?,
             aggregate_expr.ignore_nulls(),
             aggregate_expr.is_distinct(),
             aggregate_expr.is_reversed(),
@@ -81,7 +84,7 @@ pub fn encode_physical_window_expr(
                 physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(
                     window_udf.fun().name().to_string(),
                 ),
-                ctx.encode_udwf(window_udf.fun().as_ref())?,
+                ctx.encode_udwf_definition(window_udf.fun().as_ref())?,
                 window_udf.ignore_nulls(),
                 false,
                 window_udf.is_reversed(),
@@ -118,6 +121,7 @@ pub fn encode_physical_window_expr(
         filter,
         is_reversed,
         ordering_req,
+        fun_type_name,
     })
 }
 
@@ -150,14 +154,18 @@ pub fn decode_physical_window_expr(
     let function = match proto.window_function.as_ref() {
         Some(physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
             name,
-        )) => WindowFunctionDefinition::AggregateUDF(
-            ctx.decode_udaf(name, proto.fun_definition.as_deref())?,
-        ),
+        )) => WindowFunctionDefinition::AggregateUDF(ctx.decode_udaf_definition(
+            name,
+            proto.fun_definition.as_deref(),
+            proto.fun_type_name.as_deref(),
+        )?),
         Some(physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(
             name,
-        )) => WindowFunctionDefinition::WindowUDF(
-            ctx.decode_udwf(name, proto.fun_definition.as_deref())?,
-        ),
+        )) => WindowFunctionDefinition::WindowUDF(ctx.decode_udwf_definition(
+            name,
+            proto.fun_definition.as_deref(),
+            proto.fun_type_name.as_deref(),
+        )?),
         None => {
             return internal_err!("Missing required field 'window_function' in protobuf");
         }

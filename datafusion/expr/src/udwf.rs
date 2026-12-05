@@ -18,7 +18,7 @@ use arrow::datatypes::{DataType, FieldRef};
 use crate::expr::WindowFunction;
 use crate::udf_eq::UdfEq;
 use crate::{
-    Expr, PartitionEvaluator, Signature, function::WindowFunctionSimplification,
+    Expr, PartitionEvaluator, Signature, UDFState, function::WindowFunctionSimplification,
 };
 use datafusion_common::{Result, not_impl_err};
 use datafusion_doc::Documentation;
@@ -130,6 +130,11 @@ impl WindowUDF {
     /// See [`WindowUDFImpl::name`] for more details.
     pub fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    /// See [`WindowUDFImpl::try_encode_state`].
+    pub fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
     }
 
     /// Returns the aliases for this function.
@@ -302,6 +307,18 @@ where
 pub trait WindowUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
+
+    /// The state of this function instance, for serialization.
+    ///
+    /// `Ok(None)` (the default) means the function carries no state and the
+    /// decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// means the decoding session rebuilds the instance from
+    /// `state.payload` with the decoder registered under `state.type_name`
+    /// (see `datafusion_execution::proto::WindowUdfFromProto`, behind the
+    /// `proto` feature).
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        Ok(None)
+    }
 
     /// Returns any aliases (alternate names) for this function.
     ///
@@ -505,6 +522,10 @@ impl AliasedWindowUDFImpl {
 impl WindowUDFImpl for AliasedWindowUDFImpl {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
     }
 
     fn signature(&self) -> &Signature {

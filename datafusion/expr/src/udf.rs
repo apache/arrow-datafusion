@@ -383,6 +383,11 @@ impl ScalarUDF {
         self.inner.documentation()
     }
 
+    /// See [`ScalarUDFImpl::try_encode_state`].
+    pub fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
+    }
+
     /// Return true if this function is an async function
     pub fn as_async(&self) -> Option<&AsyncScalarUDF> {
         self.inner().downcast_ref::<AsyncScalarUDF>()
@@ -606,6 +611,18 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// * `None` - If this function does not change with new configuration settings (the default)
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
         None
+    }
+
+    /// The state of this function instance, for serialization.
+    ///
+    /// `Ok(None)` (the default) means the function carries no state and the
+    /// decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// means the decoding session rebuilds the instance from
+    /// `state.payload` with the decoder registered under `state.type_name`
+    /// (see `datafusion_execution::proto::ScalarUdfFromProto`, behind the
+    /// `proto` feature).
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        Ok(None)
     }
 
     /// What type will be returned by this function, given the arguments?
@@ -1118,6 +1135,20 @@ impl dyn ScalarUDFImpl {
     }
 }
 
+/// The serialized state of a stateful function, returned by
+/// [`ScalarUDFImpl::try_encode_state`],
+/// [`AggregateUDFImpl::try_encode_state`](crate::AggregateUDFImpl::try_encode_state),
+/// [`WindowUDFImpl::try_encode_state`](crate::WindowUDFImpl::try_encode_state)
+/// and [`HigherOrderUDFImpl::try_encode_state`](crate::HigherOrderUDFImpl::try_encode_state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UDFState {
+    /// The key of the decoder that rebuilds the function. It names the
+    /// implementing type, not the SQL name of one instance.
+    pub type_name: &'static str,
+    /// The instance's state. An empty payload is still a payload.
+    pub payload: Vec<u8>,
+}
+
 /// ScalarUDF that adds an alias to the underlying function. It is better to
 /// implement [`ScalarUDFImpl`], which supports aliases, directly if possible.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -1176,6 +1207,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
         None
+    }
+
+    fn try_encode_state(&self) -> Result<Option<UDFState>> {
+        self.inner.try_encode_state()
     }
 
     fn aliases(&self) -> &[String] {

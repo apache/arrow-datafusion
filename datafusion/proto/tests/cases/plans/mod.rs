@@ -30,6 +30,7 @@ mod expr_registry;
 mod exprs;
 mod extensions;
 mod filters;
+mod hof_registry;
 mod joins;
 mod lazy_memory;
 mod leaves;
@@ -40,7 +41,10 @@ mod sinks;
 mod sorts;
 mod sources;
 mod tpch;
+mod udaf_registry;
+mod udf_registry;
 mod udfs;
+mod udwf_registry;
 mod windows;
 
 /// Perform a serde roundtrip and assert that the string representation of the before and after plans

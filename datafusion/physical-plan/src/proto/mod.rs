@@ -61,10 +61,10 @@ pub mod registry;
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
-use datafusion_expr::{AggregateUDF, ScalarUDF, WindowUDF};
+use datafusion_expr::{AggregateUDF, ScalarUDF, UDFState, WindowUDF};
 use datafusion_physical_expr::PhysicalExpr;
 pub use datafusion_physical_expr::proto::{
     ExtensionExprFromProto, decode_physical_expr, extension_expr_node,
@@ -117,6 +117,61 @@ pub trait ExecutionPlanEncode {
     /// Serialize a window UDF to an opaque payload. `None` means "decodable by
     /// name alone".
     fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>>;
+
+    /// Serialize an aggregate UDF to its payload and, when the function wrote
+    /// its own state, the decoder type name.
+    ///
+    /// The state from [`AggregateUDF::try_encode_state`] wins over
+    /// [`Self::encode_udaf`], so no encoder can drop it.
+    fn encode_udaf_definition(&self, udaf: &AggregateUDF) -> Result<EncodedFunction> {
+        match udaf.try_encode_state()? {
+            Some(state) => Ok(state.into()),
+            None => Ok(EncodedFunction {
+                payload: self.encode_udaf(udaf)?,
+                type_name: None,
+            }),
+        }
+    }
+
+    /// Serialize a window UDF to its payload and, when the function wrote
+    /// its own state, the decoder type name.
+    ///
+    /// The state from [`WindowUDF::try_encode_state`] wins over
+    /// [`Self::encode_udwf`], so no encoder can drop it.
+    fn encode_udwf_definition(&self, udwf: &WindowUDF) -> Result<EncodedFunction> {
+        match udwf.try_encode_state()? {
+            Some(state) => Ok(state.into()),
+            None => Ok(EncodedFunction {
+                payload: self.encode_udwf(udwf)?,
+                type_name: None,
+            }),
+        }
+    }
+}
+
+/// A function definition as a plan node writes it: the `fun_definition` and
+/// `fun_type_name` fields of the function's proto node.
+///
+/// A `type_name` means the function wrote `payload` itself. The decoding
+/// session then rebuilds it with the registry decoder for that name. Both
+/// `None` means the function is decodable by name alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodedFunction {
+    /// The function's serialized definition.
+    pub payload: Option<Vec<u8>>,
+    /// The registry key of the decoder for a self-encoded function.
+    pub type_name: Option<String>,
+}
+
+impl From<UDFState> for EncodedFunction {
+    /// The payload is kept even when empty, because `type_name` says the
+    /// function wrote it.
+    fn from(state: UDFState) -> Self {
+        Self {
+            payload: Some(state.payload),
+            type_name: Some(state.type_name.to_string()),
+        }
+    }
 }
 
 /// Internal dispatch trait backing [`ExecutionPlanDecodeCtx`].
@@ -168,6 +223,40 @@ pub trait ExecutionPlanDecode {
 
     /// Reconstruct a window UDF from its name and optional payload.
     fn decode_udwf(&self, name: &str, payload: Option<&[u8]>) -> Result<Arc<WindowUDF>>;
+
+    /// Reconstruct an aggregate UDF from its name, optional payload and
+    /// optional self-encoded type name.
+    fn decode_udaf_definition(
+        &self,
+        name: &str,
+        payload: Option<&[u8]>,
+        type_name: Option<&str>,
+    ) -> Result<Arc<AggregateUDF>> {
+        match type_name {
+            Some(type_name) => not_impl_err!(
+                "This decoder cannot decode the self-encoded aggregate function \
+                 '{name}' (type '{type_name}')"
+            ),
+            None => self.decode_udaf(name, payload),
+        }
+    }
+
+    /// Reconstruct a window UDF from its name, optional payload and optional
+    /// self-encoded type name.
+    fn decode_udwf_definition(
+        &self,
+        name: &str,
+        payload: Option<&[u8]>,
+        type_name: Option<&str>,
+    ) -> Result<Arc<WindowUDF>> {
+        match type_name {
+            Some(type_name) => not_impl_err!(
+                "This decoder cannot decode the self-encoded window function \
+                 '{name}' (type '{type_name}')"
+            ),
+            None => self.decode_udwf(name, payload),
+        }
+    }
 }
 
 /// Context handed to [`ExecutionPlan::try_to_proto`].
@@ -262,9 +351,22 @@ impl<'a> ExecutionPlanEncodeCtx<'a> {
         self.encoder.encode_udaf(udaf)
     }
 
+    /// Serialize an aggregate UDF to its payload and decoder type name. Plan
+    /// nodes with a `fun_type_name` field use this over [`Self::encode_udaf`],
+    /// so a self-encoded function keeps its state.
+    pub fn encode_udaf_definition(&self, udaf: &AggregateUDF) -> Result<EncodedFunction> {
+        self.encoder.encode_udaf_definition(udaf)
+    }
+
     /// Serialize a window UDF to an opaque payload (`None` = decodable by name).
     pub fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>> {
         self.encoder.encode_udwf(udwf)
+    }
+
+    /// Serialize a window UDF to its payload and decoder type name. See
+    /// [`Self::encode_udaf_definition`].
+    pub fn encode_udwf_definition(&self, udwf: &WindowUDF) -> Result<EncodedFunction> {
+        self.encoder.encode_udwf_definition(udwf)
     }
 
     /// An expression-level encode context backed by this plan context.
@@ -392,6 +494,18 @@ impl<'a> ExecutionPlanDecodeCtx<'a> {
         self.decoder.decode_udaf(name, payload)
     }
 
+    /// Reconstruct an aggregate UDF from its name, optional payload and the
+    /// type name of an [`EncodedFunction`].
+    pub fn decode_udaf_definition(
+        &self,
+        name: &str,
+        payload: Option<&[u8]>,
+        type_name: Option<&str>,
+    ) -> Result<Arc<AggregateUDF>> {
+        self.decoder
+            .decode_udaf_definition(name, payload, type_name)
+    }
+
     /// Reconstruct a window UDF from its name and optional payload.
     pub fn decode_udwf(
         &self,
@@ -399,6 +513,18 @@ impl<'a> ExecutionPlanDecodeCtx<'a> {
         payload: Option<&[u8]>,
     ) -> Result<Arc<WindowUDF>> {
         self.decoder.decode_udwf(name, payload)
+    }
+
+    /// Reconstruct a window UDF from its name, optional payload and the type
+    /// name of an [`EncodedFunction`].
+    pub fn decode_udwf_definition(
+        &self,
+        name: &str,
+        payload: Option<&[u8]>,
+        type_name: Option<&str>,
+    ) -> Result<Arc<WindowUDF>> {
+        self.decoder
+            .decode_udwf_definition(name, payload, type_name)
     }
 
     /// An expression-level decode context backed by this plan context, bound to
@@ -454,8 +580,123 @@ mod tests {
     use crate::proto_test_util::{
         StubPlanDecoder, StubPlanEncoder, encoded_child_node, stub_child,
     };
+    use arrow::datatypes::{DataType, Field, FieldRef};
+    use datafusion_expr::function::AccumulatorArgs;
+    use datafusion_expr::{
+        Accumulator, AggregateUDFImpl, PartitionEvaluator, Signature, Volatility,
+        WindowUDFImpl,
+    };
+    use datafusion_functions_window_common::field::WindowUDFFieldArgs;
+    use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
     use datafusion_proto_models::protobuf::PhysicalExtensionNode;
     use datafusion_proto_models::protobuf::physical_plan_node::PhysicalPlanType;
+
+    /// An aggregate and window function that writes its own state.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SelfEncoded(Signature);
+
+    impl SelfEncoded {
+        const NAME: &'static str = "test.SelfEncoded";
+
+        fn new() -> Self {
+            Self(Signature::exact(
+                vec![DataType::Int64],
+                Volatility::Immutable,
+            ))
+        }
+
+        fn state() -> EncodedFunction {
+            EncodedFunction {
+                payload: Some(b"state".to_vec()),
+                type_name: Some(Self::NAME.to_string()),
+            }
+        }
+    }
+
+    impl AggregateUDFImpl for SelfEncoded {
+        fn name(&self) -> &str {
+            "self_encoded"
+        }
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+        fn accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+            not_impl_err!("test only")
+        }
+        fn try_encode_state(&self) -> Result<Option<UDFState>> {
+            Ok(Some(UDFState {
+                type_name: Self::NAME,
+                payload: b"state".to_vec(),
+            }))
+        }
+    }
+
+    impl WindowUDFImpl for SelfEncoded {
+        fn name(&self) -> &str {
+            "self_encoded"
+        }
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+        fn partition_evaluator(
+            &self,
+            _args: PartitionEvaluatorArgs,
+        ) -> Result<Box<dyn PartitionEvaluator>> {
+            not_impl_err!("test only")
+        }
+        fn field(&self, field_args: WindowUDFFieldArgs) -> Result<FieldRef> {
+            Ok(Field::new(field_args.name(), DataType::Int64, true).into())
+        }
+        fn try_encode_state(&self) -> Result<Option<UDFState>> {
+            Ok(Some(UDFState {
+                type_name: Self::NAME,
+                payload: b"state".to_vec(),
+            }))
+        }
+    }
+
+    /// `StubPlanEncoder` implements the bytes-only methods alone, and they
+    /// return `None`. The provided definition methods must still carry the
+    /// state of a self-encoded function.
+    #[test]
+    fn provided_definition_encoders_keep_self_encoded_state() -> Result<()> {
+        let encoder = StubPlanEncoder::ok();
+        let ctx = ExecutionPlanEncodeCtx::new(&encoder);
+        assert_eq!(
+            ctx.encode_udaf_definition(&AggregateUDF::new_from_impl(SelfEncoded::new()))?,
+            SelfEncoded::state()
+        );
+        assert_eq!(
+            ctx.encode_udwf_definition(&WindowUDF::new_from_impl(SelfEncoded::new()))?,
+            SelfEncoded::state()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provided_definition_decoders_reject_a_type_name() {
+        let decoder = StubPlanDecoder::ok();
+        let ctx = ExecutionPlanDecodeCtx::new(&decoder);
+        let err = ctx
+            .decode_udaf_definition("f", Some(b"state"), Some(SelfEncoded::NAME))
+            .unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "This feature is not implemented: This decoder cannot decode the \
+             self-encoded aggregate function 'f' (type 'test.SelfEncoded')"
+        );
+        let err = ctx
+            .decode_udwf_definition("f", Some(b"state"), Some(SelfEncoded::NAME))
+            .unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "This feature is not implemented: This decoder cannot decode the \
+             self-encoded window function 'f' (type 'test.SelfEncoded')"
+        );
+    }
 
     /// The wire node a `RegisteredExec` with one child encodes to.
     fn encode(plan: &RegisteredExec, encoder: &StubPlanEncoder) -> PhysicalExtensionNode {

@@ -35,6 +35,7 @@ tokio_coop_fallback = []
 proto = [
     "dep:datafusion-proto-models",
     "dep:datafusion-proto-common",
+    "datafusion-execution/proto",
     "datafusion-physical-expr/proto",
     "datafusion-physical-expr-common/proto",
 ]

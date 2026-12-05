@@ -19085,6 +19085,9 @@ impl serde::Serialize for PhysicalAggregateExprNode {
         if self.is_reversed {
             len += 1;
         }
+        if self.fun_type_name.is_some() {
+            len += 1;
+        }
         if self.aggregate_function.is_some() {
             len += 1;
         }
@@ -19111,6 +19114,9 @@ impl serde::Serialize for PhysicalAggregateExprNode {
         }
         if self.is_reversed {
             struct_ser.serialize_field("isReversed", &self.is_reversed)?;
+        }
+        if let Some(v) = self.fun_type_name.as_ref() {
+            struct_ser.serialize_field("funTypeName", v)?;
         }
         if let Some(v) = self.aggregate_function.as_ref() {
             match v {
@@ -19141,6 +19147,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
             "humanDisplay",
             "is_reversed",
             "isReversed",
+            "fun_type_name",
+            "funTypeName",
             "user_defined_aggr_function",
             "userDefinedAggrFunction",
         ];
@@ -19154,6 +19162,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
             FunDefinition,
             HumanDisplay,
             IsReversed,
+            FunTypeName,
             UserDefinedAggrFunction,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -19183,6 +19192,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
                             "humanDisplay" | "human_display" => Ok(GeneratedField::HumanDisplay),
                             "isReversed" | "is_reversed" => Ok(GeneratedField::IsReversed),
+                            "funTypeName" | "fun_type_name" => Ok(GeneratedField::FunTypeName),
                             "userDefinedAggrFunction" | "user_defined_aggr_function" => Ok(GeneratedField::UserDefinedAggrFunction),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
@@ -19210,6 +19220,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
                 let mut fun_definition__ = None;
                 let mut human_display__ = None;
                 let mut is_reversed__ = None;
+                let mut fun_type_name__ = None;
                 let mut aggregate_function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -19257,6 +19268,12 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
                             }
                             is_reversed__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::FunTypeName => {
+                            if fun_type_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funTypeName"));
+                            }
+                            fun_type_name__ = map_.next_value()?;
+                        }
                         GeneratedField::UserDefinedAggrFunction => {
                             if aggregate_function__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("userDefinedAggrFunction"));
@@ -19273,6 +19290,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
                     fun_definition: fun_definition__,
                     human_display: human_display__.unwrap_or_default(),
                     is_reversed: is_reversed__.unwrap_or_default(),
+                    fun_type_name: fun_type_name__,
                     aggregate_function: aggregate_function__,
                 })
             }
@@ -21652,6 +21670,9 @@ impl serde::Serialize for PhysicalHigherOrderUdfNode {
         if self.fun_definition.is_some() {
             len += 1;
         }
+        if self.fun_type_name.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalHigherOrderUdfNode", len)?;
         if !self.name.is_empty() {
             struct_ser.serialize_field("name", &self.name)?;
@@ -21663,6 +21684,9 @@ impl serde::Serialize for PhysicalHigherOrderUdfNode {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("funDefinition", pbjson::private::base64::encode(&v).as_str())?;
+        }
+        if let Some(v) = self.fun_type_name.as_ref() {
+            struct_ser.serialize_field("funTypeName", v)?;
         }
         struct_ser.end()
     }
@@ -21678,6 +21702,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
             "args",
             "fun_definition",
             "funDefinition",
+            "fun_type_name",
+            "funTypeName",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -21685,6 +21711,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
             Name,
             Args,
             FunDefinition,
+            FunTypeName,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -21709,6 +21736,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
                             "name" => Ok(GeneratedField::Name),
                             "args" => Ok(GeneratedField::Args),
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
+                            "funTypeName" | "fun_type_name" => Ok(GeneratedField::FunTypeName),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -21731,6 +21759,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
                 let mut name__ = None;
                 let mut args__ = None;
                 let mut fun_definition__ = None;
+                let mut fun_type_name__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Name => {
@@ -21753,12 +21782,19 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::FunTypeName => {
+                            if fun_type_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funTypeName"));
+                            }
+                            fun_type_name__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(PhysicalHigherOrderUdfNode {
                     name: name__.unwrap_or_default(),
                     args: args__.unwrap_or_default(),
                     fun_definition: fun_definition__,
+                    fun_type_name: fun_type_name__,
                 })
             }
         }
@@ -23781,6 +23817,9 @@ impl serde::Serialize for PhysicalScalarUdfNode {
         if !self.return_field_metadata.is_empty() {
             len += 1;
         }
+        if self.fun_type_name.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalScalarUdfNode", len)?;
         if !self.name.is_empty() {
             struct_ser.serialize_field("name", &self.name)?;
@@ -23805,6 +23844,9 @@ impl serde::Serialize for PhysicalScalarUdfNode {
         if !self.return_field_metadata.is_empty() {
             struct_ser.serialize_field("returnFieldMetadata", &self.return_field_metadata)?;
         }
+        if let Some(v) = self.fun_type_name.as_ref() {
+            struct_ser.serialize_field("funTypeName", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -23826,6 +23868,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
             "returnFieldName",
             "return_field_metadata",
             "returnFieldMetadata",
+            "fun_type_name",
+            "funTypeName",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -23837,6 +23881,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
             Nullable,
             ReturnFieldName,
             ReturnFieldMetadata,
+            FunTypeName,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -23865,6 +23910,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                             "nullable" => Ok(GeneratedField::Nullable),
                             "returnFieldName" | "return_field_name" => Ok(GeneratedField::ReturnFieldName),
                             "returnFieldMetadata" | "return_field_metadata" => Ok(GeneratedField::ReturnFieldMetadata),
+                            "funTypeName" | "fun_type_name" => Ok(GeneratedField::FunTypeName),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -23891,6 +23937,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                 let mut nullable__ = None;
                 let mut return_field_name__ = None;
                 let mut return_field_metadata__ = None;
+                let mut fun_type_name__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Name => {
@@ -23939,6 +23986,12 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                                 map_.next_value::<std::collections::HashMap<_, _>>()?
                             );
                         }
+                        GeneratedField::FunTypeName => {
+                            if fun_type_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funTypeName"));
+                            }
+                            fun_type_name__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(PhysicalScalarUdfNode {
@@ -23949,6 +24002,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                     nullable: nullable__.unwrap_or_default(),
                     return_field_name: return_field_name__.unwrap_or_default(),
                     return_field_metadata: return_field_metadata__.unwrap_or_default(),
+                    fun_type_name: fun_type_name__,
                 })
             }
         }
@@ -24542,6 +24596,9 @@ impl serde::Serialize for PhysicalWindowExprNode {
         if !self.ordering_req.is_empty() {
             len += 1;
         }
+        if self.fun_type_name.is_some() {
+            len += 1;
+        }
         if self.window_function.is_some() {
             len += 1;
         }
@@ -24581,6 +24638,9 @@ impl serde::Serialize for PhysicalWindowExprNode {
         if !self.ordering_req.is_empty() {
             struct_ser.serialize_field("orderingReq", &self.ordering_req)?;
         }
+        if let Some(v) = self.fun_type_name.as_ref() {
+            struct_ser.serialize_field("funTypeName", v)?;
+        }
         if let Some(v) = self.window_function.as_ref() {
             match v {
                 physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(v) => {
@@ -24619,6 +24679,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
             "isReversed",
             "ordering_req",
             "orderingReq",
+            "fun_type_name",
+            "funTypeName",
             "user_defined_aggr_function",
             "userDefinedAggrFunction",
             "user_defined_window_function",
@@ -24638,6 +24700,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
             Filter,
             IsReversed,
             OrderingReq,
+            FunTypeName,
             UserDefinedAggrFunction,
             UserDefinedWindowFunction,
         }
@@ -24672,6 +24735,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
                             "filter" => Ok(GeneratedField::Filter),
                             "isReversed" | "is_reversed" => Ok(GeneratedField::IsReversed),
                             "orderingReq" | "ordering_req" => Ok(GeneratedField::OrderingReq),
+                            "funTypeName" | "fun_type_name" => Ok(GeneratedField::FunTypeName),
                             "userDefinedAggrFunction" | "user_defined_aggr_function" => Ok(GeneratedField::UserDefinedAggrFunction),
                             "userDefinedWindowFunction" | "user_defined_window_function" => Ok(GeneratedField::UserDefinedWindowFunction),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
@@ -24704,6 +24768,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
                 let mut filter__ = None;
                 let mut is_reversed__ = None;
                 let mut ordering_req__ = None;
+                let mut fun_type_name__ = None;
                 let mut window_function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -24775,6 +24840,12 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
                             }
                             ordering_req__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::FunTypeName => {
+                            if fun_type_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funTypeName"));
+                            }
+                            fun_type_name__ = map_.next_value()?;
+                        }
                         GeneratedField::UserDefinedAggrFunction => {
                             if window_function__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("userDefinedAggrFunction"));
@@ -24801,6 +24872,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
                     filter: filter__,
                     is_reversed: is_reversed__.unwrap_or_default(),
                     ordering_req: ordering_req__.unwrap_or_default(),
+                    fun_type_name: fun_type_name__,
                     window_function: window_function__,
                 })
             }
