@@ -6,6 +6,7 @@ mod tests {
     use arrow::array::{Array, AsArray, record_batch};
     use arrow::datatypes::DataType;
     use arrow_schema::SortOptions;
+    use datafusion::common::ScalarValue;
     use datafusion::common::assert_contains;
     use datafusion::common::config::ConfigOptions;
     use datafusion::error::Result;
@@ -123,6 +124,11 @@ mod tests {
             err.to_string(),
             "output_ordering requires exactly one input"
         );
+
+        assert!(foreign_func.should_evaluate_const(&[&ScalarValue::Int64(Some(1))]));
+        assert!(!foreign_func.should_evaluate_const(&[&ScalarValue::Int64(Some(100))]));
+        assert!(!foreign_func.should_evaluate_const(&[&ScalarValue::Int64(None)]));
+        assert!(!foreign_func.should_evaluate_const(&[]));
 
         Ok(())
     }
