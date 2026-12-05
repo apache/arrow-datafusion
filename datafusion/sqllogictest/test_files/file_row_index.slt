@@ -152,7 +152,7 @@ statement ok
 DROP TABLE parquet_two_files;
 
 # A leaf expression must still reach the scan when its projection also holds a
-# `KeepInPlace` one; see `try_split_leaf_projection` in
+# `KeepInPlace` one; see `try_split_projection` in
 # `datafusion/physical-optimizer/src/projection_pushdown.rs`. These need a
 # repartition, so `batch_size` is below the row count: do not raise it and do
 # not add a bare `LIMIT`, or the queries pass against broken code.
