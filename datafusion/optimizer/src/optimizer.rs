@@ -8,6 +8,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::{InvariantLevel, assert_expected_schema};
 use log::{debug, warn};
@@ -137,6 +138,11 @@ pub trait OptimizerConfig {
     fn options(&self) -> Arc<ConfigOptions>;
 
     fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
+        None
+    }
+
+    /// Execution properties used to resolve scalar variables during field inference.
+    fn execution_props(&self) -> Option<&ExecutionProps> {
         None
     }
 }
@@ -635,6 +641,13 @@ impl Optimizer {
         // verify LP is valid, before the first LP optimizer pass.
         plan.check_invariants(InvariantLevel::Executable)
             .map_err(|e| e.context("Invalid input plan before LP Optimizers"))?;
+
+        // EXPLAIN PREPARE must also defer parameter-dependent fields until EXECUTE.
+        if let LogicalPlan::Statement(Statement::Prepare(prepare)) = &plan
+            && !prepare.input.get_parameter_names()?.is_empty()
+        {
+            return Ok(plan);
+        }
 
         let start_time = Instant::now();
         let options = config.options();

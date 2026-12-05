@@ -98,6 +98,59 @@ fn roundtrip_scalar_udf() -> Result<()> {
     roundtrip_test_with_context(Arc::new(project), &ctx)
 }
 
+#[tokio::test]
+async fn roundtrip_scalar_udf_preserves_argument_fields_after_projection_merge()
+-> Result<()> {
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion_common::assert_batches_eq;
+    use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rules(vec![])
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.sql("CREATE TABLE t(id BIGINT NOT NULL, x TEXT NOT NULL) AS VALUES (1, 'ab'), (2, 'Cd')")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT arrow_field(y)['name'] AS name, id + 1 AS n FROM (SELECT upper(x) AS y, id FROM t)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let display = displayable(plan.as_ref()).indent(true).to_string();
+    assert_eq!(
+        display.trim(),
+        "ProjectionExec: expr=[get_field(arrow_field(upper(x@1)), name) as name, id@0 + 1 as n]\n  DataSourceExec: partitions=1, partition_sizes=[1]"
+    );
+
+    let decoded = roundtrip_test_and_return(
+        Arc::clone(&plan),
+        &ctx,
+        &DefaultPhysicalExtensionCodec {},
+        &DefaultPhysicalProtoConverter {},
+    )?;
+    for plan in [plan, decoded] {
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_batches_eq!(
+            [
+                "+------+---+",
+                "| name | n |",
+                "+------+---+",
+                "| y    | 2 |",
+                "| y    | 3 |",
+                "+------+---+",
+            ],
+            &batches
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn roundtrip_scalar_udf_return_field_metadata() -> Result<()> {
     use datafusion_proto::physical_plan::{

@@ -5912,6 +5912,21 @@ async fn use_var_provider() -> Result<()> {
         .sql("SELECT foo FROM csv_table WHERE bar > @var")
         .await?;
     dataframe.collect().await?;
+    let batches = ctx
+        .sql("SELECT arrow_field(abs(@var))['name'] AS name, abs(@var) AS value")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        [
+            "+------+-------+",
+            "| name | value |",
+            "+------+-------+",
+            "| abs  | 1234  |",
+            "+------+-------+",
+        ],
+        &batches
+    );
     Ok(())
 }
 

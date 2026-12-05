@@ -489,13 +489,26 @@ pub fn parse_expr(
             fun_name,
             args,
             fun_definition,
+            argument_fields,
         }) => {
-            let scalar_fn = match fun_definition {
+            let mut scalar_fn = match fun_definition {
                 Some(buf) => codec.try_decode_udf(fun_name, buf)?,
                 None => ctx
                     .udf(fun_name.as_str())
                     .or_else(|_| codec.try_decode_udf(fun_name, &[]))?,
             };
+            if let Some(fields) = argument_fields {
+                let schema: arrow::datatypes::Schema = fields.try_into()?;
+                if schema.fields().len() != args.len() {
+                    return Err(proto_error("Scalar UDF argument field count mismatch"));
+                }
+                scalar_fn = Arc::new(
+                    scalar_fn
+                        .as_ref()
+                        .clone()
+                        .with_argument_fields(Some(schema.fields().to_vec().into())),
+                );
+            }
             Ok(Expr::ScalarFunction(expr::ScalarFunction::new_udf(
                 scalar_fn,
                 parse_exprs(args, ctx, codec)?,

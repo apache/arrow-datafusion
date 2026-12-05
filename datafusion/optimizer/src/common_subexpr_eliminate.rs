@@ -11,12 +11,13 @@ use std::sync::Arc;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use crate::optimizer::ApplyOrder;
-use crate::utils::NamePreserver;
+use crate::utils::{NamePreserver, bind_scalar_function_fields};
 use datafusion_common::alias::AliasGenerator;
 
 use datafusion_common::cse::{CSE, CSEController, FoundCommonNodes};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, qualified_name};
+use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{
     AggregateFunction, AggregateFunctionParams, Alias, HigherOrderFunction,
     ScalarFunction, WindowFunction, WindowFunctionParams,
@@ -159,6 +160,8 @@ impl CommonSubexprEliminate {
         match CSE::new(ExprCSEController::new(
             config.alias_generator().as_ref(),
             ExprMask::Normal,
+            input.schema(),
+            config.execution_props(),
         ))
         .extract_common_nodes(window_expr_list)?
         {
@@ -251,6 +254,8 @@ impl CommonSubexprEliminate {
         match CSE::new(ExprCSEController::new(
             config.alias_generator().as_ref(),
             ExprMask::Normal,
+            input.schema(),
+            config.execution_props(),
         ))
         .extract_common_nodes(vec![group_expr, aggr_expr])?
         {
@@ -309,6 +314,8 @@ impl CommonSubexprEliminate {
                 match CSE::new(ExprCSEController::new(
                     config.alias_generator().as_ref(),
                     ExprMask::NormalAndAggregates,
+                    new_input.schema(),
+                    config.execution_props(),
                 ))
                 .extract_common_nodes(vec![new_aggr_expr])?
                 {
@@ -463,6 +470,8 @@ impl CommonSubexprEliminate {
         match CSE::new(ExprCSEController::new(
             config.alias_generator().as_ref(),
             ExprMask::Normal,
+            input.schema(),
+            config.execution_props(),
         ))
         .extract_common_nodes(vec![exprs])?
         {
@@ -631,16 +640,25 @@ enum ExprMask {
 struct ExprCSEController<'a> {
     alias_generator: &'a AliasGenerator,
     mask: ExprMask,
+    input_schema: &'a DFSchema,
+    execution_props: Option<&'a ExecutionProps>,
 
     // how many aliases have we seen so far
     alias_counter: usize,
 }
 
 impl<'a> ExprCSEController<'a> {
-    fn new(alias_generator: &'a AliasGenerator, mask: ExprMask) -> Self {
+    fn new(
+        alias_generator: &'a AliasGenerator,
+        mask: ExprMask,
+        input_schema: &'a DFSchema,
+        execution_props: Option<&'a ExecutionProps>,
+    ) -> Self {
         Self {
             alias_generator,
             mask,
+            input_schema,
+            execution_props,
             alias_counter: 0,
         }
     }
@@ -798,6 +816,10 @@ impl CSEController for ExprCSEController<'_> {
 
     fn generate_alias(&self) -> String {
         self.alias_generator.next(CSE_PREFIX)
+    }
+
+    fn prepare_rewrite(&mut self, node: Expr) -> Result<Expr> {
+        bind_scalar_function_fields(node, self.input_schema, self.execution_props)
     }
 
     fn rewrite(&mut self, node: &Self::Node, alias: &str) -> Self::Node {
@@ -1879,7 +1901,7 @@ mod test {
         "
         )?;
 
-        // function call with argument <=> function call with argument
+        // Share the addition, but retain calls whose argument fields can differ.
         let udf = ScalarUDF::from(TestUdf::new());
         let table_scan = test_table_scan()?;
         let expr1 = udf.call(vec![col("a") + col("b")]);
@@ -1890,8 +1912,8 @@ mod test {
         assert_optimized_plan_equal!(
             plan,
             @ r"
-        Projection: __common_expr_1 AS my_udf(test.a + test.b), __common_expr_1 AS my_udf(test.b + test.a)
-          Projection: my_udf(test.a + test.b) AS __common_expr_1, test.a, test.b, test.c
+        Projection: my_udf(__common_expr_1 AS test.a + test.b), my_udf(__common_expr_1 AS test.b + test.a)
+          Projection: test.a + test.b AS __common_expr_1, test.a, test.b, test.c
             TableScan: test
         "
         )

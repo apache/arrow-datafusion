@@ -682,6 +682,7 @@ message ScalarUDFExprNode {
   string fun_name = 1;
   repeated LogicalExprNode args = 2;
   optional bytes fun_definition = 3;
+  datafusion_common.Schema argument_fields = 4;
 }
 
 message HigherOrderUDFExprNode {
@@ -1104,6 +1105,7 @@ message PhysicalScalarUdfNode {
   bool nullable = 5;
   string return_field_name = 6;
   map<string, string> return_field_metadata = 7;
+  datafusion_common.Schema arg_fields = 8;
 }
 
 message PhysicalHigherOrderUdfNode {

@@ -137,3 +137,153 @@ query I
 SELECT count(*) FROM table_with_metadata WHERE arrow_field(id)['nullable']
 ----
 3
+
+# CSE must not expose its temporary column names to a parent function.
+statement ok
+CREATE TABLE arrow_field_cse(x TEXT, y TEXT) AS VALUES ('ab', 'pq'), ('Cd', 'Rs'), (NULL, 'Tu');
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query T rowsort
+SELECT arrow_field(upper(x))['name'] FROM arrow_field_cse;
+----
+upper
+upper
+upper
+
+query TTTT rowsort
+SELECT arrow_field(upper(x))['name'], upper(x), arrow_field(upper(y))['name'], upper(y) FROM arrow_field_cse;
+----
+upper AB upper PQ
+upper CD upper RS
+upper NULL upper TU
+
+# Extracting the repeated predicate must not change the CASE field observed by a UDF.
+query B rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'] FROM arrow_field_cse;
+----
+false
+false
+false
+
+query BB rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'], x IS NOT NULL FROM arrow_field_cse;
+----
+false false
+false true
+false true
+
+statement ok
+DROP TABLE arrow_field_cse;
+
+# Commutative values can have different fields. Only the addition may be shared.
+query TTI rowsort
+SELECT arrow_field(x + y)['name'], arrow_field(y + x)['name'], x + y
+FROM (VALUES (1, 3), (2, 5)) AS t(x, y);
+----
+x@0 + y@1 y@1 + x@0 4
+x@0 + y@1 y@1 + x@0 7
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = true;
+
+# Two extracted leaves share a field name but carry different values.
+statement ok
+CREATE TABLE arrow_field_leaves AS
+SELECT column1 AS id, column2 AS s, column3 AS q, column4 AS value
+FROM VALUES (1, {value: 100}, {value: 700}, 11), (2, {value: 200}, {value: NULL}, 22), (3, {value: 300}, {value: 900}, 33);
+
+query IIII rowsort
+SELECT id, s['value'], q['value'], value FROM arrow_field_leaves
+WHERE arrow_field(s['value'])['name'] = 'value'
+  AND arrow_field(q['value'])['name'] = 'value' AND s['value'] < 250;
+----
+1 100 700 11
+2 200 NULL 22
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query IIII rowsort
+SELECT id, s['value'], q['value'], value FROM arrow_field_leaves
+WHERE arrow_field(s['value'])['name'] = 'value'
+  AND arrow_field(q['value'])['name'] = 'value' AND s['value'] < 250;
+----
+1 100 700 11
+2 200 NULL 22
+
+statement ok
+DROP TABLE arrow_field_leaves;
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = true;
+
+# Merging projections must preserve the fields of the replaced column references.
+statement ok
+CREATE TABLE arrow_field_merge(id INT NOT NULL, x TEXT) AS VALUES (1, 'ab'), (2, 'Cd'), (3, NULL);
+
+query ITT rowsort
+SELECT id, arrow_field(y)['name'], arrow_field(z)['name']
+FROM (SELECT id, upper(x) AS y, lower(x) AS z FROM arrow_field_merge);
+----
+1 y z
+2 y z
+3 y z
+
+# Join-based and physical scalar subqueries expose the same argument fields.
+statement ok
+SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+query ITITI rowsort
+SELECT id, arrow_field((SELECT max(id) FROM arrow_field_merge))['name'],
+       (SELECT max(id) FROM arrow_field_merge),
+       arrow_field((SELECT min(id) FROM arrow_field_merge))['name'],
+       (SELECT min(id) FROM arrow_field_merge)
+FROM arrow_field_merge;
+----
+1 scalar_subquery 3 scalar_subquery 1
+2 scalar_subquery 3 scalar_subquery 1
+3 scalar_subquery 3 scalar_subquery 1
+
+statement ok
+SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = true;
+
+query ITITI rowsort
+SELECT id, arrow_field((SELECT max(id) FROM arrow_field_merge))['name'],
+       (SELECT max(id) FROM arrow_field_merge),
+       arrow_field((SELECT min(id) FROM arrow_field_merge))['name'],
+       (SELECT min(id) FROM arrow_field_merge)
+FROM arrow_field_merge;
+----
+1 scalar_subquery 3 scalar_subquery 1
+2 scalar_subquery 3 scalar_subquery 1
+3 scalar_subquery 3 scalar_subquery 1
+
+# The empty correlated aggregate result still has its original argument field.
+query ITI rowsort
+SELECT t.id, arrow_field((SELECT max(u.id) FROM arrow_field_merge u WHERE u.id = t.id AND u.id > 1))['name'],
+       (SELECT max(u.id) FROM arrow_field_merge u WHERE u.id = t.id AND u.id > 1)
+FROM arrow_field_merge t;
+----
+1 scalar_subquery NULL
+2 scalar_subquery 2
+3 scalar_subquery 3
+
+query I rowsort
+SELECT t.id FROM arrow_field_merge t
+WHERE arrow_field((SELECT max(u.id) FROM arrow_field_merge u WHERE u.id = t.id AND u.id > 1))['name'] = 'scalar_subquery';
+----
+1
+2
+3
+
+statement ok
+DROP TABLE arrow_field_merge;
+
+# Boolean lowering clones expressions and changes the physical tree shape.
+query TT
+SELECT concat(CAST((arrow_field(upper(x))['name'] = 'upper') IS TRUE AS TEXT), '!'), upper(x)
+FROM (VALUES ('Ab')) AS t(x);
+----
+true! AB

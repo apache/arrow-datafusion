@@ -737,29 +737,31 @@ impl SessionContext {
                 fields,
             })) => {
                 // The number of parameters must match the specified data types length.
-                if !fields.is_empty() {
-                    let param_names = input.get_parameter_names()?;
-                    if param_names.len() != fields.len() {
-                        return plan_err!(
-                            "Prepare specifies {} data types but query has {} parameters",
-                            fields.len(),
-                            param_names.len()
-                        );
-                    }
+                let param_names = input.get_parameter_names()?;
+                if !fields.is_empty() && param_names.len() != fields.len() {
+                    return plan_err!(
+                        "Prepare specifies {} data types but query has {} parameters",
+                        fields.len(),
+                        param_names.len()
+                    );
                 }
-                // Optimize the plan without evaluating expressions like now()
-                let optimizer_context = OptimizerContext::new_with_config_options(
-                    Arc::clone(self.state().config().options()),
-                )
-                .without_query_execution_start_time();
-                let plan = self.state().optimizer().optimize(
-                    Arc::unwrap_or_clone(input),
-                    &optimizer_context,
-                    |_1, _2| {},
-                )?;
-                self.state
-                    .write()
-                    .store_prepared(name, fields, Arc::new(plan))?;
+                // Parameter values determine argument fields. EXECUTE substitutes
+                // them before the normal analyzer and optimizer run.
+                let input = if param_names.is_empty() {
+                    // Optimize without evaluating expressions like now().
+                    let optimizer_context = OptimizerContext::new_with_config_options(
+                        Arc::clone(self.state().config().options()),
+                    )
+                    .without_query_execution_start_time();
+                    Arc::new(self.state().optimizer().optimize(
+                        Arc::unwrap_or_clone(input),
+                        &optimizer_context,
+                        |_1, _2| {},
+                    )?)
+                } else {
+                    input
+                };
+                self.state.write().store_prepared(name, fields, input)?;
                 self.return_empty_dataframe()
             }
             LogicalPlan::Statement(Statement::Execute(execute)) => {

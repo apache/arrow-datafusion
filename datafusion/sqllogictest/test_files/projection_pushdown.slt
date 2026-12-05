@@ -2693,13 +2693,14 @@ DROP TABLE duplicate_alias;
 # appended after `s` so the `get_field(s@1, ...)` indices below do not move.
 statement ok
 COPY (
-    SELECT column1 AS id, column2 AS s, column3 AS arr, column4 AS tags
+    SELECT column1 AS id, column2 AS s, column3 AS arr, column4 AS tags,
+           column5 AS t, column6 AS value
     FROM VALUES
-        (1, {value: 100, label: 'alpha'},   [1, 2, 3], ['a', 'b']),
-        (2, {value: 200, label: 'beta'},    [4, 5],    ['c']),
-        (3, {value: 150, label: 'gamma'},   [6],       ['d', 'e', 'f']),
-        (4, {value: 300, label: 'delta'},   [7, 8, 9], ['g']),
-        (5, {value: 250, label: 'epsilon'}, [10],      ['h', 'i'])
+        (1, {value: 100, label: 'alpha'},   [1, 2, 3], ['a', 'b'],      {value: -10}, 1000),
+        (2, {value: 200, label: 'beta'},    [4, 5],    ['c'],           {value: -20}, 2000),
+        (3, {value: 150, label: 'gamma'},   [6],       ['d', 'e', 'f'], {value: -30}, 3000),
+        (4, {value: 300, label: 'delta'},   [7, 8, 9], ['g'],           {value: -40}, 4000),
+        (5, {value: 250, label: 'epsilon'}, [10],      ['h', 'i'],      {value: -50}, 5000)
 ) TO 'test_files/scratch/projection_pushdown/leaf_split.parquet'
 STORED AS PARQUET;
 
@@ -2713,6 +2714,32 @@ SET datafusion.execution.target_partitions = 4;
 statement ok
 SET datafusion.execution.batch_size = 2;
 
+# Field-aware functions must see the same argument field with and without a
+# leaf split, not the alias used to materialize the extracted expression.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+query TI rowsort
+SELECT arrow_field(s['value'])['name'], id + 1 FROM leaf_split;
+----
+value 2
+value 3
+value 4
+value 5
+value 6
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+query TI rowsort
+SELECT arrow_field(s['value'])['name'], id + 1 FROM leaf_split;
+----
+value 2
+value 3
+value 4
+value 5
+value 6
+
 # The scan must read only the `value` leaf. A plan holding a bare `s` in the
 # `DataSourceExec` projection means the whole struct is being read.
 query TT
@@ -2722,9 +2749,9 @@ logical_plan
 01)Projection: get_field(leaf_split.s, Utf8("value")) + Int64(1) AS v
 02)--TableScan: leaf_split projection=[s]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@0 + 1 as v]
+01)ProjectionExec: expr=[value@0 + 1 as v]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[get_field(s@1, value) as value], file_type=parquet
 
 # The leaf is bare here: the unrelated computed column is what triggers it.
 query TT
@@ -2734,9 +2761,9 @@ logical_plan
 01)Projection: get_field(leaf_split.s, Utf8("value")) AS v, leaf_split.id + Int64(1) AS w
 02)--TableScan: leaf_split projection=[id, s]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
+01)ProjectionExec: expr=[value@1 as v, id@0 + 1 as w]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[id, get_field(s@1, value) as value], file_type=parquet
 
 # `s` is genuinely needed by the outer projection here, so it must stay.
 query TT
@@ -2746,9 +2773,9 @@ logical_plan
 01)Projection: get_field(leaf_split.s, Utf8("value")) + Int64(1) AS v, leaf_split.s AS whole
 02)--TableScan: leaf_split projection=[s]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@1 + 1 as v, s@0 as whole]
+01)ProjectionExec: expr=[value@1 + 1 as v, s@0 as whole]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[s, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[s, get_field(s@1, value) as value], file_type=parquet
 
 # Two distinct leaves plus a computed sibling: both leaves must reach the scan
 # and the struct must not be read whole.
@@ -2759,9 +2786,9 @@ logical_plan
 01)Projection: get_field(leaf_split.s, Utf8("value")) AS v, get_field(leaf_split.s, Utf8("label")) AS l, leaf_split.id + Int64(1) AS w
 02)--TableScan: leaf_split projection=[id, s]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@1 as v, __datafusion_leaf_1@2 as l, id@0 + 1 as w]
+01)ProjectionExec: expr=[value@1 as v, label@2 as l, id@0 + 1 as w]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0, get_field(s@1, label) as __datafusion_leaf_1], file_type=parquet
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[id, get_field(s@1, value) as value, get_field(s@1, label) as label], file_type=parquet
 
 query ITI
 SELECT s['value'] AS v, s['label'] AS l, id + 1 AS w FROM leaf_split ORDER BY v;
@@ -2780,6 +2807,32 @@ SELECT s['value'] + 1 AS v FROM leaf_split ORDER BY v;
 201
 251
 301
+
+# Both extracted fields and the passthrough column are named `value`, but
+# their values differ. Repeated uses of a leaf must retain the same index.
+query TTTIII rowsort
+SELECT arrow_field(s['value'])['name'], arrow_field(t['value'])['name'],
+       arrow_field(value)['name'], s['value'] - t['value'],
+       t['value'] - s['value'], value + 1
+FROM leaf_split;
+----
+value value value 110 -110 1001
+value value value 180 -180 3001
+value value value 220 -220 2001
+value value value 300 -300 5001
+value value value 340 -340 4001
+
+query TT
+EXPLAIN SELECT s['value'] + t['value'] AS total, value + 1 AS outer_value
+FROM leaf_split;
+----
+logical_plan
+01)Projection: get_field(leaf_split.s, Utf8("value")) + get_field(leaf_split.t, Utf8("value")) AS total, leaf_split.value + Int64(1) AS outer_value
+02)--TableScan: leaf_split projection=[s, t, value]
+physical_plan
+01)ProjectionExec: expr=[value@1 + value@2 as total, value@0 + 1 as outer_value]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_split.parquet]]}, projection=[value, get_field(s@1, value) as value, get_field(t@4, value) as value], file_type=parquet
 
 # A lambda parameter is indexed after the input columns, so the split moves it;
 # see `rewrite_outer_expr`. These are value queries because an index left behind
@@ -2813,9 +2866,9 @@ FROM leaf_split ORDER BY v;
 
 # Naming the parameter after the column a stale index would land on makes
 # `LambdaVariable`'s field check match, so the wrong column is read with no
-# error at all. The name has to track `leaf_column_name` to stay adversarial.
+# error at all. The name must match the extracted `label` field.
 query ?ITI
-SELECT array_transform(tags, __datafusion_leaf_1 -> concat(__datafusion_leaf_1, '!')) AS a,
+SELECT array_transform(tags, label -> concat(label, '!')) AS a,
        s['value'] AS v, s['label'] AS l, id
 FROM leaf_split ORDER BY v;
 ----
@@ -2824,6 +2877,18 @@ FROM leaf_split ORDER BY v;
 [c!] 200 beta 2
 [h!, i!] 250 epsilon 5
 [g!] 300 delta 4
+
+# A field-sensitive function inside a lambda retains the original leaf field.
+query ?ITI
+SELECT array_transform(tags, label -> concat(label, arrow_field(s['value'])['name'], arrow_field(s['label'])['name'])) AS a,
+       s['value'] AS v, s['label'] AS l, id
+FROM leaf_split ORDER BY v;
+----
+[avaluelabel, bvaluelabel] 100 alpha 1
+[dvaluelabel, evaluelabel, fvaluelabel] 150 gamma 3
+[cvaluelabel] 200 beta 2
+[hvaluelabel, ivaluelabel] 250 epsilon 5
+[gvaluelabel] 300 delta 4
 
 # A leaf expression inside the lambda body, rather than beside it: the split has
 # to find it through `LambdaExpr` before the parameter rebase even applies.

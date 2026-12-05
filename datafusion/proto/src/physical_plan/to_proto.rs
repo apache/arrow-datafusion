@@ -206,6 +206,10 @@ pub fn serialize_physical_expr_with_converter(
                     nullable: return_field.is_nullable(),
                     return_field_name: return_field.name().to_string(),
                     return_field_metadata: return_field.metadata().into(),
+                    arg_fields: expr
+                        .arg_fields()
+                        .map(|fields| (&Schema::new(fields.to_vec())).try_into())
+                        .transpose()?,
                 },
             )),
         })

@@ -6,7 +6,11 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use datafusion_common::{HashMap, Result, ScalarValue, TableReference, internal_err};
+use arrow::datatypes::FieldRef;
+use datafusion_common::datatype::FieldExt;
+use datafusion_common::{
+    DFSchema, HashMap, Result, ScalarValue, TableReference, internal_err,
+};
 
 /// Context used while converting a logical plan subtree into a physical plan.
 ///
@@ -91,6 +95,46 @@ impl PhysicalPlanningContext {
     /// Returns the qualifier of the lambda variable `name`, if it is in scope.
     pub fn lambda_variable_qualifier(&self, name: &str) -> Option<&TableReference> {
         self.lambda_variable_qualifier.get(name)
+    }
+
+    /// Builds the schema and variable bindings used to plan a lambda body.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_lambda_scope(
+        &self,
+        schema: &DFSchema,
+        variables: &[String],
+        fields: Vec<FieldRef>,
+    ) -> Result<(DFSchema, Self)> {
+        let number = 1 + schema
+            .iter()
+            .filter_map(|(qualifier, _)| {
+                qualifier.and_then(|table| {
+                    table.table().strip_prefix("lambda_")?.parse::<usize>().ok()
+                })
+            })
+            .max()
+            .unwrap_or_default();
+        let qualifier = TableReference::bare(format!("lambda_{number}"));
+        let parameters = fields
+            .into_iter()
+            .zip(variables)
+            .map(|(field, name)| (Some(qualifier.clone()), field.renamed(name.as_str())));
+        let fields = schema
+            .iter()
+            .map(|(table, field)| (table.cloned(), Arc::clone(field)))
+            .chain(parameters)
+            .collect();
+        let schema = DFSchema::new_with_metadata(fields, schema.metadata().clone())?;
+        let context = self
+            .clone()
+            .with_qualified_lambda_variables(&qualifier, variables);
+        Ok((schema, context))
     }
 }
 

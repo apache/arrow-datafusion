@@ -243,6 +243,7 @@ pub fn parse_physical_expr_with_converter(
                 nullable,
                 return_field_name,
                 return_field_metadata,
+                arg_fields,
             } = e;
             let udf = match fun_definition {
                 Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
@@ -264,13 +265,18 @@ pub fn parse_physical_expr_with_converter(
             )
             .with_metadata(return_field_metadata.clone());
 
-            Arc::new(ScalarFunctionExpr::new(
+            let mut expr = ScalarFunctionExpr::new(
                 name.as_str(),
                 scalar_fun_def,
                 args,
                 Arc::new(return_field),
                 config_options,
-            ))
+            );
+            if let Some(fields) = arg_fields {
+                let schema: Schema = fields.try_into()?;
+                expr = expr.with_arg_fields(schema.fields().to_vec())?;
+            }
+            Arc::new(expr)
         }
         ExprType::HigherOrderUdf(e) => {
             let func = match &e.fun_definition {

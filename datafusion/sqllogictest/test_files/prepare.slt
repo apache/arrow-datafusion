@@ -6,6 +6,44 @@
 ## Prepare Statement Tests
 ##########
 
+# Capture argument fields after parameter substitution, independently for each EXECUTE.
+statement ok
+PREPARE field_args AS
+SELECT arrow_field(upper(CAST(x AS TEXT)))['name'], upper(CAST(x AS TEXT)), arrow_typeof(x), arrow_field(x)['nullable']
+FROM (VALUES ($1), ($2)) AS t(x);
+
+query TTTB rowsort
+EXECUTE field_args(7, 31);
+----
+upper 31 Int64 false
+upper 7 Int64 false
+
+query TTTB rowsort
+EXECUTE field_args('ab', 'Cd');
+----
+upper AB Utf8 false
+upper CD Utf8 false
+
+query TTTB rowsort
+EXECUTE field_args(NULL, 'Ef');
+----
+upper EF Utf8 true
+upper NULL Utf8 true
+
+statement ok
+DEALLOCATE field_args;
+
+statement ok
+PREPARE named_field(BIGINT) AS SELECT arrow_field(y)['name'], y FROM (SELECT $1 AS y) AS t;
+
+query TI
+EXECUTE named_field(83);
+----
+y 83
+
+statement ok
+DEALLOCATE named_field;
+
 statement ok
 PREPARE page AS SELECT value FROM (VALUES (10), (20), (30)) AS t(value) ORDER BY value LIMIT $1 OFFSET $2;
 
@@ -570,14 +608,14 @@ DROP TABLE test;
 statement ok
 SET datafusion.explain.logical_plan_only=true;
 
-# OptimizeProjections rule works with PREPARE and pushes down the `id` projection to TableScan
+# Parameterized plans are optimized after EXECUTE substitutes the parameter values.
 query TT
-EXPLAIN PREPARE my_plan(INT) AS SELECT id + $1 FROM person;
+EXPLAIN PREPARE my_plan(INT) AS SELECT coalesce(id + $1, id), id + $1 FROM person;
 ----
 logical_plan
 01)Prepare: "my_plan" [Int32]
-02)--Projection: person.id + $1
-03)----TableScan: person projection=[id]
+02)--Projection: coalesce(person.id + $1, person.id), person.id + $1
+03)----TableScan: person
 
 # test creating logical plan for EXECUTE statements
 query TT
@@ -605,7 +643,7 @@ SET datafusion.explain.logical_plan_only=true;
 statement count 0
 PREPARE my_plan(STRING, STRING) AS SELECT * FROM (VALUES(1, $1), (2, $2)) AS t (num, letter);
 
-statement count 5
+statement count 6
 explain PREPARE my_plan(STRING, STRING) AS SELECT * FROM (VALUES(1, $1), (2, $2)) AS t (num, letter);
 
 query IT

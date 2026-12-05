@@ -34,7 +34,7 @@ use datafusion_expr::{
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
-use crate::utils::NamePreserver;
+use crate::utils::{NamePreserver, bind_scalar_function_fields};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeContainer};
 
 /// Optimizer rule to prune unnecessary columns from intermediate schemas
@@ -129,7 +129,7 @@ fn optimize_projections(
     // their parents' required indices.
     match plan {
         LogicalPlan::Projection(proj) => {
-            return merge_consecutive_projections(proj)?
+            return merge_consecutive_projections(proj, config)?
                 .transform_data(|proj| {
                     rewrite_projection_given_requirements(proj, config, &indices)
                 })?
@@ -583,7 +583,10 @@ fn optimize_subqueries(
 ///   merged projection.
 /// - `Ok(None)`: Signals that merge is not beneficial (and has not taken place).
 /// - `Err(error)`: An error occurred during the function call.
-fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Projection>> {
+fn merge_consecutive_projections(
+    proj: Projection,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<Projection>> {
     // Collapse the whole chain in one pass; otherwise an N-deep chain needs
     // N outer optimizer passes to fully fold.
     let mut current = proj;
@@ -591,7 +594,7 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
     loop {
         let Transformed {
             data, transformed, ..
-        } = merge_consecutive_projections_one_level(current)?;
+        } = merge_consecutive_projections_one_level(current, config)?;
         current = data;
         if !transformed {
             break;
@@ -607,6 +610,7 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
 
 fn merge_consecutive_projections_one_level(
     proj: Projection,
+    config: &dyn OptimizerConfig,
 ) -> Result<Transformed<Projection>> {
     let Projection {
         expr,
@@ -656,7 +660,7 @@ fn merge_consecutive_projections_one_level(
                 relation,
                 name,
                 metadata,
-            }) => rewrite_expr(*expr, &prev_projection).map(|result| {
+            }) => rewrite_expr(*expr, &prev_projection, config).map(|result| {
                 result.update_data(|expr| {
                     // After substitution, the inner expression may now have the
                     // same schema_name as the alias (e.g. when an extraction
@@ -676,7 +680,7 @@ fn merge_consecutive_projections_one_level(
                     }
                 })
             }),
-            e => rewrite_expr(e, &prev_projection),
+            e => rewrite_expr(e, &prev_projection, config),
         }
     })?;
 
@@ -744,9 +748,20 @@ fn merge_consecutive_projections_one_level(
 /// Projection((a as a1 + b as b1) as sum1)
 /// --Source(a, b)
 /// ```
-fn rewrite_expr(expr: Expr, input: &Projection) -> Result<Transformed<Expr>> {
-    expr.transform_up(|expr| {
-        match expr {
+fn rewrite_expr(
+    expr: Expr,
+    input: &Projection,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<Expr>> {
+    expr.transform_down_up(
+        |expr| {
+            Ok(Transformed::no(bind_scalar_function_fields(
+                expr,
+                &input.schema,
+                config.execution_props(),
+            )?))
+        },
+        |expr| match expr {
             //  remove any intermediate aliases if they do not carry metadata
             Expr::Alias(alias) => {
                 match alias
@@ -774,8 +789,8 @@ fn rewrite_expr(expr: Expr, input: &Projection) -> Result<Transformed<Expr>> {
             }
             // Unsupported type for consecutive projection merge analysis.
             _ => Ok(Transformed::no(expr)),
-        }
-    })
+        },
+    )
 }
 
 /// Splits requirement indices for a join into left and right children based on

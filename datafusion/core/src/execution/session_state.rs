@@ -2587,6 +2587,10 @@ impl OptimizerConfig for SessionState {
     fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
         Some(self)
     }
+
+    fn execution_props(&self) -> Option<&ExecutionProps> {
+        Some(&self.execution_props)
+    }
 }
 
 /// Create a new task context instance from SessionState

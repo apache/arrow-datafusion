@@ -189,6 +189,12 @@ pub trait CSEController {
     // rewriting traversal of CSE.
     fn rewrite_f_down(&mut self, _node: &Self::Node) {}
 
+    /// Retain node-local information before rewriting its children. This runs
+    /// only during the rewriting traversal, after common nodes were found.
+    fn prepare_rewrite(&mut self, node: Self::Node) -> Result<Self::Node> {
+        Ok(node)
+    }
+
     // A helper method called on each node during bottom-up traversal during the second,
     // rewriting traversal of CSE.
     fn rewrite_f_up(&mut self, _node: &Self::Node) {}
@@ -496,6 +502,7 @@ where
             }
         }
 
+        let node = self.controller.prepare_rewrite(node)?;
         Ok(Transformed::no(node))
     }
 

@@ -11,23 +11,276 @@ use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::replace_col;
-use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::physical_planning_context::{
+    PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
+};
 use datafusion_expr::{
     ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
     logical_plan::LogicalPlan,
 };
-use datafusion_physical_expr::create_physical_expr;
+use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physical_expr};
 use log::{debug, trace};
 use std::sync::Arc;
 
 /// Re-export of `NamesPreserver` for backwards compatibility,
 /// as it was initially placed here and then moved elsewhere.
 pub use datafusion_expr::expr_rewriter::NamePreserver;
+
+/// Bind the argument fields before a value-preserving rewrite changes the
+/// expressions used to compute them. Physical planning supplies the same fields
+/// that execution would observe.
+pub(crate) fn bind_scalar_function_fields(
+    expr: Expr,
+    schema: &DFSchema,
+    execution_props: Option<&ExecutionProps>,
+) -> Result<Expr> {
+    match &expr {
+        Expr::ScalarFunction(function) if function.func.argument_fields().is_none() => {}
+        Expr::HigherOrderFunction(_) => {}
+        _ => return Ok(expr),
+    }
+    let mut indexes = datafusion_common::HashMap::new();
+    let mut unbound_functions = 0;
+    expr.apply(|node| {
+        if let Expr::ScalarSubquery(subquery) = node {
+            let index = SubqueryIndex::new(indexes.len());
+            indexes.entry(subquery.clone()).or_insert(index);
+        } else if let Expr::ScalarFunction(function) = node
+            && function.func.argument_fields().is_none()
+        {
+            unbound_functions += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let results = ScalarSubqueryResults::new(indexes.len());
+    let planning_ctx = PhysicalPlanningContext::new(indexes, results);
+    let default_props;
+    let execution_props = match execution_props {
+        Some(props) => props,
+        None => {
+            default_props = ExecutionProps::new();
+            &default_props
+        }
+    };
+    // With at most one nested call, there is no repeated scalar inference to save.
+    bind_scalar_function_fields_in_scope(
+        expr,
+        schema,
+        execution_props,
+        &planning_ctx,
+        unbound_functions > 2,
+    )
+}
+
+fn bind_scalar_function_fields_in_scope(
+    expr: Expr,
+    schema: &DFSchema,
+    execution_props: &ExecutionProps,
+    planning_ctx: &PhysicalPlanningContext,
+    capture_nested: bool,
+) -> Result<Expr> {
+    if let Expr::HigherOrderFunction(mut function) = expr {
+        let mut parameters = function.lambda_parameters(schema)?.into_iter();
+        let num_lambdas = function
+            .args
+            .iter()
+            .filter(|arg| matches!(arg, Expr::Lambda(_)))
+            .count();
+        if num_lambdas > parameters.len() {
+            return datafusion_common::plan_err!(
+                "{} lambda_parameters returned only {} values for {num_lambdas} lambdas",
+                function.func.name(),
+                parameters.len()
+            );
+        }
+        function.args = function
+            .args
+            .into_iter()
+            .map(|arg| {
+                let (schema, context) = if let Expr::Lambda(lambda) = &arg {
+                    planning_ctx.with_lambda_scope(
+                        schema,
+                        &lambda.params,
+                        parameters.next().unwrap(),
+                    )?
+                } else {
+                    (schema.clone(), planning_ctx.clone())
+                };
+                arg.transform_down(|expr| {
+                    let recursion = if matches!(expr, Expr::HigherOrderFunction(_)) {
+                        TreeNodeRecursion::Jump
+                    } else {
+                        TreeNodeRecursion::Continue
+                    };
+                    Ok(Transformed::new(
+                        bind_scalar_function_fields_in_scope(
+                            expr,
+                            &schema,
+                            execution_props,
+                            &context,
+                            capture_nested,
+                        )?,
+                        false,
+                        recursion,
+                    ))
+                })
+                .data()
+            })
+            .collect::<Result<_>>()?;
+        return Ok(Expr::HigherOrderFunction(function));
+    }
+    let Expr::ScalarFunction(mut function) = expr else {
+        return Ok(expr);
+    };
+    if function.func.argument_fields().is_some() {
+        return Ok(Expr::ScalarFunction(function));
+    }
+    if !capture_nested {
+        let fields = function
+            .args
+            .iter()
+            .map(|arg| {
+                create_physical_expr(arg, schema, execution_props, planning_ctx)?
+                    .return_field(schema.as_arrow())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        function.func = Arc::new(
+            Arc::unwrap_or_clone(function.func).with_argument_fields(Some(fields.into())),
+        );
+        return Ok(Expr::ScalarFunction(function));
+    }
+
+    // Functions and aliases retain their child positions during lowering. Other
+    // subtrees need distinct call identities to survive shape changes and avoid
+    // equating identical expressions from different lambda scopes.
+    let mut has_nested_functions = false;
+    function.args = function
+        .args
+        .into_iter()
+        .map(|arg| {
+            arg.transform_down(|expr| {
+                match &expr {
+                    Expr::ScalarFunction(function) => {
+                        has_nested_functions |= function.func.argument_fields().is_none();
+                    }
+                    Expr::Alias(_) => {}
+                    _ => {
+                        let expr = expr
+                            .transform_down(|mut expr| {
+                                if let Expr::ScalarFunction(function) = &mut expr
+                                    && function.func.argument_fields().is_none()
+                                {
+                                    has_nested_functions = true;
+                                    function.func =
+                                        Arc::new(function.func.as_ref().clone());
+                                }
+                                Ok(Transformed::no(expr))
+                            })?
+                            .data;
+                        return Ok(Transformed::new(
+                            expr,
+                            false,
+                            TreeNodeRecursion::Jump,
+                        ));
+                    }
+                }
+                Ok(Transformed::no(expr))
+            })
+            .data()
+        })
+        .collect::<Result<_>>()?;
+    let mut fields = Vec::with_capacity(function.args.len());
+    function.args = function
+        .args
+        .into_iter()
+        .map(|arg| {
+            let physical =
+                create_physical_expr(&arg, schema, execution_props, planning_ctx)?;
+            fields.push(physical.return_field(schema.as_arrow())?);
+            if has_nested_functions {
+                bind_planned_function_fields(arg, &physical)
+            } else {
+                Ok(arg)
+            }
+        })
+        .collect::<Result<_>>()?;
+    function.func = Arc::new(
+        Arc::unwrap_or_clone(function.func).with_argument_fields(Some(fields.into())),
+    );
+    Ok(Expr::ScalarFunction(function))
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn bind_planned_function_fields(
+    expr: Expr,
+    physical: &Arc<dyn PhysicalExpr>,
+) -> Result<Expr> {
+    match expr {
+        Expr::ScalarFunction(mut function) => {
+            let planned = physical.downcast_ref::<ScalarFunctionExpr>().unwrap();
+            if function.func.argument_fields().is_none() {
+                function.func = Arc::new(
+                    Arc::unwrap_or_clone(function.func)
+                        .with_argument_fields(Some(planned.arg_fields().unwrap().into())),
+                );
+            }
+            function.args = function
+                .args
+                .into_iter()
+                .zip(planned.args())
+                .map(|(arg, physical)| bind_planned_function_fields(arg, physical))
+                .collect::<Result<_>>()?;
+            return Ok(Expr::ScalarFunction(function));
+        }
+        Expr::Alias(mut alias) => {
+            alias.expr = Box::new(bind_planned_function_fields(*alias.expr, physical)?);
+            return Ok(Expr::Alias(alias));
+        }
+        _ => {}
+    }
+    if !expr.exists(|node| {
+        Ok(matches!(node, Expr::ScalarFunction(function) if function.func.argument_fields().is_none()))
+    })? {
+        return Ok(expr);
+    }
+
+    // Only function arguments and aliases have matching logical/physical child
+    // positions. Other nodes can change shape or introduce lambda scopes.
+    let mut captured = datafusion_common::HashMap::new();
+    let mut visited = datafusion_common::HashSet::new();
+    physical.apply(|node| {
+        if !visited.insert(Arc::as_ptr(node).cast::<()>() as usize) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let Some(function) = node.downcast_ref::<ScalarFunctionExpr>()
+            && let Some(fields) = function.arg_fields()
+        {
+            captured.insert(std::ptr::from_ref(function.fun()) as usize, fields.into());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    expr.transform_down(|expr| {
+        let Expr::ScalarFunction(mut function) = expr else {
+            return Ok(Transformed::no(expr));
+        };
+        if function.func.argument_fields().is_none()
+            && let Some(fields) = captured.remove(&(Arc::as_ptr(&function.func) as usize))
+        {
+            function.func = Arc::new(
+                Arc::unwrap_or_clone(function.func).with_argument_fields(Some(fields)),
+            );
+        }
+        Ok(Transformed::no(Expr::ScalarFunction(function)))
+    })
+    .data()
+}
 
 /// Whether an expression is free of volatile functions and subqueries.
 /// Subqueries are conservative barriers because their plans may contain

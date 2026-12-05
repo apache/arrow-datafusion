@@ -69,11 +69,13 @@ pub struct StructFieldMapping {
 #[derive(Debug, Clone)]
 pub struct ScalarUDF {
     inner: Arc<dyn ScalarUDFImpl>,
+    argument_fields: Option<Arc<[FieldRef]>>,
 }
 
 impl PartialEq for ScalarUDF {
     fn eq(&self, other: &Self) -> bool {
         self.inner.as_ref().dyn_eq(other.inner.as_ref() as &dyn Any)
+            && self.argument_fields == other.argument_fields
     }
 }
 
@@ -110,7 +112,8 @@ impl Eq for ScalarUDF {}
 
 impl Hash for ScalarUDF {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner.dyn_hash(state)
+        self.inner.dyn_hash(state);
+        self.argument_fields.hash(state);
     }
 }
 
@@ -127,7 +130,37 @@ impl ScalarUDF {
 
     /// Create a new `ScalarUDF` from a `[ScalarUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn ScalarUDFImpl>) -> ScalarUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            argument_fields: None,
+        }
+    }
+
+    /// Argument fields retained for this invocation across logical rewrites.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn argument_fields(&self) -> Option<&Arc<[FieldRef]>> {
+        self.argument_fields.as_ref()
+    }
+
+    /// Bind argument fields to an invocation, or clear them when transferring
+    /// the binding to a physical expression. The binding must describe exactly
+    /// the arguments passed to this invocation, after type coercion.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_argument_fields(mut self, fields: Option<Arc<[FieldRef]>>) -> Self {
+        self.argument_fields = fields;
+        self
     }
 
     /// Return the underlying [`ScalarUDFImpl`] trait object for this function
@@ -139,8 +172,13 @@ impl ScalarUDF {
     /// addition to `name`
     ///
     /// If you implement [`ScalarUDFImpl`] directly you should return aliases directly.
-    pub fn with_aliases(self, aliases: impl IntoIterator<Item = &'static str>) -> Self {
-        Self::new_from_impl(AliasedScalarUDFImpl::new(Arc::clone(&self.inner), aliases))
+    pub fn with_aliases(
+        mut self,
+        aliases: impl IntoIterator<Item = &'static str>,
+    ) -> Self {
+        self.inner =
+            Arc::new(AliasedScalarUDFImpl::new(Arc::clone(&self.inner), aliases));
+        self
     }
 
     /// Returns a [`Expr`] logical expression to call this UDF with specified
@@ -216,7 +254,13 @@ impl ScalarUDF {
     ///
     /// See [`ScalarUDFImpl::return_field_from_args`] for more details.
     pub fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+        match self.argument_fields.as_deref() {
+            Some(fields) => self.inner.return_field_from_args(ReturnFieldArgs {
+                arg_fields: fields,
+                ..args
+            }),
+            None => self.inner.return_field_from_args(args),
+        }
     }
 
     /// Returns whether this scalar function should be evaluated during
@@ -251,7 +295,13 @@ impl ScalarUDF {
     /// Invoke the function on `args`, returning the appropriate result.
     ///
     /// See [`ScalarUDFImpl::invoke_with_args`] for details.
-    pub fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    pub fn invoke_with_args(
+        &self,
+        mut args: ScalarFunctionArgs,
+    ) -> Result<ColumnarValue> {
+        if let Some(fields) = &self.argument_fields {
+            args.arg_fields = fields.to_vec();
+        }
         #[cfg(debug_assertions)]
         let return_field = Arc::clone(&args.return_field);
         let result = self.inner.invoke_with_args(args)?;
