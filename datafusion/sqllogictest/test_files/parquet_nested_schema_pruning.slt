@@ -663,11 +663,12 @@ explain analyze select s from struct_field;
 ----
 Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=236.0 B<slt:ignore>]
 
-# `s['inner']` returns a struct.
+# `s['inner']` returns a struct. The read includes `inner.a` and `inner.b`
+# but not `pad`.
 query TT
 explain analyze select s['inner'] from struct_field;
 ----
-Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=236.0 B<slt:ignore>]
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=156.0 B<slt:ignore>]
 
 # A primitive leaf reads only `inner.a`.
 query TT
@@ -714,13 +715,13 @@ Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignor
 query TT
 explain analyze select s['inner'] from struct_field_nested;
 ----
-Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=401.0 B<slt:ignore>]
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=321.0 B<slt:ignore>]
 
 # A struct result two levels down.
 query TT
 explain analyze select s['inner']['deep'] from struct_field_nested;
 ----
-Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=401.0 B<slt:ignore>]
+Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=156.0 B<slt:ignore>]
 
 # A list result.
 query TT
