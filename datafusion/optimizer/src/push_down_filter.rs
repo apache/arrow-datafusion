@@ -1322,17 +1322,25 @@ impl OptimizerRule for PushDownFilter {
                 result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
             }
             LogicalPlan::TableScan(scan) => {
-                let predicates = split_conjunction_owned(filter.predicate);
-                match push_down_into_table_scan(&scan, predicates.iter().enumerate())? {
+                let pushed = push_down_into_table_scan(
+                    &scan,
+                    split_conjunction(&filter.predicate).into_iter().enumerate(),
+                )?;
+                match pushed {
                     Some((scan, exact)) => Ok(Transformed::yes(with_filters(
-                        without_exact(predicates, &exact),
+                        without_exact(split_conjunction_owned(filter.predicate), &exact),
                         LogicalPlan::TableScan(scan),
                     ))),
-                    None => Ok(Transformed::new(
-                        with_filters(predicates, LogicalPlan::TableScan(scan)),
-                        predicates_changed || reorder_changed,
-                        TreeNodeRecursion::Continue,
-                    )),
+                    // The filter keeps its predicate as it is. A predicate
+                    // rebuilt from its conjuncts can associate differently.
+                    None => {
+                        filter.input = Arc::new(LogicalPlan::TableScan(scan));
+                        Ok(Transformed::new(
+                            LogicalPlan::Filter(filter),
+                            predicates_changed || reorder_changed,
+                            TreeNodeRecursion::Continue,
+                        ))
+                    }
                 }
             }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(mut cte)) => {
@@ -3676,6 +3684,29 @@ mod tests {
         let twice = rule.rewrite(once.data.clone(), &config)?;
         assert!(!twice.transformed);
         assert_eq!(twice.data, once.data);
+        Ok(())
+    }
+
+    /// A rewrite that pushes nothing down returns the filter as it is, with
+    /// the association of its conjuncts.
+    #[test]
+    fn direct_scan_without_pushdown_keeps_right_associated_predicate() -> Result<()> {
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .filter(
+            col("a")
+                .eq(lit(1i64))
+                .and(col("b").eq(lit(2i64)).and(col("a").is_not_null())),
+        )?
+        .build()?;
+
+        let rewritten =
+            PushDownFilter::new().rewrite(plan.clone(), &OptimizerContext::new())?;
+        assert!(!rewritten.transformed);
+        assert_eq!(rewritten.data, plan);
         Ok(())
     }
 
