@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod bytes_groups;
+use bytes_groups::BytesDistinctGroupsAccumulator;
+
 use arrow::{
     array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, PrimitiveArray},
     buffer::BooleanBuffer,
@@ -378,6 +381,12 @@ impl AggregateUDFImpl for Count {
                 | DataType::UInt16
                 | DataType::UInt32
                 | DataType::UInt64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
         ))
     }
 
@@ -476,6 +485,14 @@ fn create_distinct_count_groups_accumulator(
 ) -> Result<Box<dyn GroupsAccumulator>> {
     let data_type = args.expr_fields[0].data_type();
     match data_type {
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => Ok(Box::new(BytesDistinctGroupsAccumulator::new(
+            data_type.clone(),
+        ))),
         DataType::Int8 => Ok(Box::new(
             PrimitiveDistinctCountGroupsAccumulator::<Int8Type>::new(),
         )),
