@@ -53,6 +53,7 @@ pub mod optimizer;
 pub mod propagate_empty_relation;
 pub mod push_down_filter;
 pub mod push_down_limit;
+pub mod push_down_materialized_cte_filter;
 pub mod replace_distinct_aggregate;
 pub mod replace_filter_top1;
 pub mod rewrite_set_comparison;
