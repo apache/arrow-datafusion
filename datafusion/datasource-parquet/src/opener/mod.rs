@@ -2789,6 +2789,7 @@ mod test {
             total_byte_size: Precision::Absent,
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(0),
                     max_value: Precision::Exact(ScalarValue::from(5i32)),
                     min_value: Precision::Exact(ScalarValue::from(5i32)),
@@ -2818,6 +2819,7 @@ mod test {
             num_rows: Precision::Exact(2),
             total_byte_size: Precision::Absent,
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(2),
                 max_value: Precision::Absent,
                 min_value: Precision::Absent,

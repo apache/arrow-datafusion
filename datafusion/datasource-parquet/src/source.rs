@@ -2153,6 +2153,7 @@ mod tests {
                 num_rows: Precision::Absent,
                 total_byte_size: Precision::Absent,
                 column_statistics: vec![ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Absent,
                     max_value: Precision::Absent,
                     min_value,
@@ -2268,6 +2269,7 @@ mod tests {
         ) -> PartitionedFile {
             let mut pf = PartitionedFile::new(name.to_string(), 0);
             let col = |min: Option<i32>| ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Absent,
                 max_value: Precision::Absent,
                 min_value: min

@@ -6159,6 +6159,7 @@ mod tests {
             Field::new("value", DataType::Int64, false),
         ]);
         let column_stats = |min: i64, max: i64, distinct_count: usize| ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(0),
             max_value: Precision::Exact(ScalarValue::Int64(Some(max))),
             min_value: Precision::Exact(ScalarValue::Int64(Some(min))),

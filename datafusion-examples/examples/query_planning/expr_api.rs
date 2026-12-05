@@ -291,6 +291,7 @@ fn boundary_analysis_and_selectivity_demo() -> Result<()> {
     // properties such as the maximum and minimum value, the number of distinct
     // values and the number of null values.
     let column_stats = ColumnStatistics {
+        distinct_count_upper_bound: None,
         null_count: Precision::Exact(0),
         max_value: Precision::Exact(ScalarValue::Int64(Some(10000))),
         min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
@@ -361,6 +362,7 @@ fn boundary_analysis_in_conjunctions_demo() -> Result<()> {
     // can establish column statistics that can be used to describe certain
     // column properties.
     let column_stats = ColumnStatistics {
+        distinct_count_upper_bound: None,
         null_count: Precision::Exact(0),
         max_value: Precision::Exact(ScalarValue::Int64(Some(79))),
         min_value: Precision::Exact(ScalarValue::Int64(Some(14))),

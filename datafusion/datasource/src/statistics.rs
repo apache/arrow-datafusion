@@ -416,6 +416,7 @@ mod tests {
             num_rows: Precision::Exact(1),
             total_byte_size: Precision::Exact(16),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Utf8(Some(max.to_string()))),
                 min_value: Precision::Exact(ScalarValue::Utf8(Some(min.to_string()))),

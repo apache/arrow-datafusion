@@ -1583,7 +1583,7 @@ impl AggregateExec {
     /// - Per-set products are summed across all grouping sets
     /// - Requires NDV stats for ALL active group-by columns; if any lacks stats,
     ///   falls back to `input_rows` (or `Absent` if that is also unknown)
-    /// - A plain `GROUP BY` with final output also accepts integer bounds for
+    /// - A plain `GROUP BY` with final output also accepts domain bounds for
     ///   a key without NDV (see [`Self::final_group_key_count`])
     fn statistics_inner(
         &self,
@@ -1639,6 +1639,8 @@ impl AggregateExec {
                 column_statistics[idx].max_value = key_stats.max_value;
                 column_statistics[idx].min_value = key_stats.min_value;
                 column_statistics[idx].distinct_count = key_stats.distinct_count;
+                column_statistics[idx].distinct_count_upper_bound =
+                    key_stats.distinct_count_upper_bound;
             }
 
             column_statistics
@@ -1886,8 +1888,8 @@ impl AggregateExec {
     }
 
     /// Estimates the contribution of one key to a plain `GROUP BY` with final
-    /// output. The number of values between integer bounds limits the NDV of
-    /// a key. A key without NDV uses that number, plus one NULL group unless
+    /// output. A domain bound limits the NDV of a key.
+    /// A key without NDV uses that bound, plus one NULL group unless
     /// the key has no NULLs.
     ///
     /// **Example:** `GROUP BY date_part('year', d)` where `d` is in
@@ -1898,9 +1900,12 @@ impl AggregateExec {
         stats: &ColumnStatistics,
         input_schema: &Schema,
     ) -> Option<FinalGroupCount> {
-        let range_size = integer_range_size(stats);
+        let upper_bound = integer_range_size(stats)
+            .into_iter()
+            .chain(stats.distinct_count_upper_bound)
+            .min();
         if let Some(&ndv) = stats.distinct_count.get_value() {
-            let ndv = range_size.map_or(ndv, |size| ndv.min(size));
+            let ndv = upper_bound.map_or(ndv, |bound| ndv.min(bound));
             let has_nulls = stats.null_count.get_value().is_some_and(|&n| n > 0);
             return Some(FinalGroupCount {
                 groups: ndv.saturating_add(usize::from(has_nulls)).max(1),
@@ -1910,7 +1915,7 @@ impl AggregateExec {
         let no_nulls = stats.null_count == Precision::Exact(0)
             || !expr.nullable(input_schema).unwrap_or(true);
         Some(FinalGroupCount {
-            groups: range_size?.saturating_add(usize::from(!no_nulls)),
+            groups: upper_bound?.saturating_add(usize::from(!no_nulls)),
             upper_bound_only: true,
         })
     }
@@ -8367,6 +8372,7 @@ mod tests {
         let schema = empty_grouping_sets_test_schema();
         let mut input_statistics = empty_input_statistics();
         input_statistics.column_statistics[0] = ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(0),
             max_value: Precision::Exact(ScalarValue::Int32(Some(5))),
             min_value: Precision::Exact(ScalarValue::Int32(Some(5))),
@@ -9060,6 +9066,18 @@ mod tests {
         let a = int_bounds(1, 7).with_distinct_count(Precision::Inexact(1_000));
         let stats = group_by_a_statistics(AggregateMode::Final, Precision::Absent, a)?;
         assert_eq!(stats.num_rows, Precision::Inexact(7));
+        Ok(())
+    }
+
+    #[test]
+    fn test_aggregate_stats_uses_tighter_bound() -> Result<()> {
+        for (max, bound) in [(1_000, 2), (2, 1_000)] {
+            let mut a = int_bounds(1, max).with_null_count(Precision::Exact(0));
+            a.distinct_count_upper_bound = Some(bound);
+            let stats =
+                group_by_a_statistics(AggregateMode::Final, Precision::Exact(2_000), a)?;
+            assert_eq!(stats.num_rows, Precision::Inexact(2));
+        }
         Ok(())
     }
 

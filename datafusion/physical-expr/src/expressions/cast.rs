@@ -365,6 +365,7 @@ impl CastExpr {
                 | (Int8 | Int16 | UInt8 | UInt16, Float32)
                 | (Int8 | Int16 | Int32 | UInt8 | UInt16 | UInt32, Float64)
                 | (Utf8, LargeUtf8 | Utf8View)
+                | (Utf8View, LargeUtf8)
                 | (Binary, LargeBinary | BinaryView)
         )
     }

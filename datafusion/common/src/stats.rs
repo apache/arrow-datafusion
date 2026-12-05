@@ -773,6 +773,10 @@ impl Statistics {
                     ),
                     _ => Precision::Absent,
                 };
+                col_stats.distinct_count_upper_bound = col_stats
+                    .distinct_count_upper_bound
+                    .zip(item_cs.distinct_count_upper_bound)
+                    .map(|(left, right)| left.saturating_add(right));
                 precision_min(&mut col_stats.min_value, &item_cs.min_value);
                 precision_max(&mut col_stats.max_value, &item_cs.max_value);
                 precision_add_for_sum_in_place(
@@ -1083,6 +1087,8 @@ pub struct ColumnStatistics {
     pub sum_value: Precision<ScalarValue>,
     /// Number of distinct values
     pub distinct_count: Precision<usize>,
+    /// Proven upper bound on the number of distinct non-null values.
+    pub distinct_count_upper_bound: Option<usize>,
     /// Estimated size of this column's data in bytes for the output.
     ///
     /// Note that this is not the same as the total bytes that may be scanned,
@@ -1120,6 +1126,7 @@ impl ColumnStatistics {
             min_value: Precision::Absent,
             sum_value: Precision::Absent,
             distinct_count: Precision::Absent,
+            distinct_count_upper_bound: None,
             byte_size: Precision::Absent,
         }
     }
@@ -1546,6 +1553,7 @@ mod tests {
 
     fn col_stats_i64(null_count: usize) -> ColumnStatistics {
         ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(null_count),
             max_value: Precision::Exact(ScalarValue::Int64(Some(42))),
             min_value: Precision::Exact(ScalarValue::Int64(Some(64))),
@@ -1607,6 +1615,7 @@ mod tests {
             total_byte_size: Precision::Exact(100),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: Some(9),
                     null_count: Precision::Exact(1),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -1615,6 +1624,7 @@ mod tests {
                     byte_size: Precision::Exact(40),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: Some(8),
                     null_count: Precision::Exact(2),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(200))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(10))),
@@ -1630,6 +1640,7 @@ mod tests {
             total_byte_size: Precision::Exact(150),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: Some(13),
                     null_count: Precision::Exact(2),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(120))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(-10))),
@@ -1638,6 +1649,7 @@ mod tests {
                     byte_size: Precision::Exact(60),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(3),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(180))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(5))),
@@ -1658,6 +1670,7 @@ mod tests {
 
         // Verify column statistics
         let col1_stats = &summary_stats.column_statistics[0];
+        assert_eq!(col1_stats.distinct_count_upper_bound, Some(22));
         assert_eq!(col1_stats.null_count, Precision::Exact(3)); // 1 + 2
         assert_eq!(
             col1_stats.max_value,
@@ -1673,6 +1686,7 @@ mod tests {
         ); // 500 + 600
 
         let col2_stats = &summary_stats.column_statistics[1];
+        assert_eq!(col2_stats.distinct_count_upper_bound, None);
         assert_eq!(col2_stats.null_count, Precision::Exact(5)); // 2 + 3
         assert_eq!(
             col2_stats.max_value,
@@ -1702,6 +1716,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Inexact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(1),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
@@ -1715,6 +1730,7 @@ mod tests {
             num_rows: Precision::Inexact(15),
             total_byte_size: Precision::Exact(150),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Inexact(2),
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(120))),
                 min_value: Precision::Exact(ScalarValue::Int32(Some(-10))),
@@ -2265,6 +2281,7 @@ mod tests {
             total_byte_size: Precision::Exact(8000),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(10),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(0))),
@@ -2273,6 +2290,7 @@ mod tests {
                     byte_size: Precision::Exact(4000),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(20),
                     max_value: Precision::Exact(ScalarValue::Int64(Some(200))),
                     min_value: Precision::Exact(ScalarValue::Int64(Some(10))),
@@ -2348,6 +2366,7 @@ mod tests {
             num_rows: Precision::Inexact(1000),
             total_byte_size: Precision::Inexact(8000),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Inexact(10),
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(0))),
@@ -2497,6 +2516,7 @@ mod tests {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Absent,
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Absent,
                 max_value: Precision::Absent,
                 min_value: Precision::Absent,
@@ -2536,6 +2556,7 @@ mod tests {
     fn test_with_fetch_preserves_all_column_stats() {
         // Comprehensive test that all column statistic fields are preserved
         let original_col_stats = ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(42),
             max_value: Precision::Exact(ScalarValue::Int32(Some(999))),
             min_value: Precision::Exact(ScalarValue::Int32(Some(-100))),
@@ -2575,6 +2596,7 @@ mod tests {
     #[test]
     fn test_byte_size_to_inexact() {
         let col_stats = ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(10),
             max_value: Precision::Absent,
             min_value: Precision::Absent,
@@ -2612,6 +2634,7 @@ mod tests {
             total_byte_size: Precision::Exact(8000),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(10),
                     max_value: Precision::Absent,
                     min_value: Precision::Absent,
@@ -2620,6 +2643,7 @@ mod tests {
                     byte_size: Precision::Exact(4000),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(20),
                     max_value: Precision::Absent,
                     min_value: Precision::Absent,
@@ -2655,6 +2679,7 @@ mod tests {
             total_byte_size: Precision::Exact(8000),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(10),
                     max_value: Precision::Absent,
                     min_value: Precision::Absent,
@@ -2663,6 +2688,7 @@ mod tests {
                     byte_size: Precision::Exact(4000),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(20),
                     max_value: Precision::Absent,
                     min_value: Precision::Absent,
@@ -2776,6 +2802,7 @@ mod tests {
             total_byte_size: Precision::Exact(100),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(1),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -2784,6 +2811,7 @@ mod tests {
                     byte_size: Precision::Exact(40),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(2),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(200))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(10))),
@@ -2799,6 +2827,7 @@ mod tests {
             total_byte_size: Precision::Exact(150),
             column_statistics: vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(2),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(120))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(-10))),
@@ -2807,6 +2836,7 @@ mod tests {
                     byte_size: Precision::Exact(60),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(3),
                     max_value: Precision::Exact(ScalarValue::Int32(Some(180))),
                     min_value: Precision::Exact(ScalarValue::Int32(Some(5))),
@@ -2866,6 +2896,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Inexact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(1),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
@@ -2879,6 +2910,7 @@ mod tests {
             num_rows: Precision::Inexact(15),
             total_byte_size: Precision::Exact(150),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Inexact(2),
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(120))),
                 min_value: Precision::Exact(ScalarValue::Int32(Some(-10))),
@@ -2940,6 +2972,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Exact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(1),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                 min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
@@ -2988,6 +3021,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Exact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(1),
                 max_value: Precision::Exact(ScalarValue::Int64(Some(100))),
                 min_value: Precision::Exact(ScalarValue::Int64(Some(10))),
@@ -3001,6 +3035,7 @@ mod tests {
             num_rows: Precision::Exact(20),
             total_byte_size: Precision::Exact(200),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(2),
                 max_value: Precision::Exact(ScalarValue::Int64(Some(200))),
                 min_value: Precision::Exact(ScalarValue::Int64(Some(5))),
@@ -3014,6 +3049,7 @@ mod tests {
             num_rows: Precision::Exact(30),
             total_byte_size: Precision::Exact(300),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(3),
                 max_value: Precision::Exact(ScalarValue::Int64(Some(150))),
                 min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
@@ -3061,6 +3097,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Exact(80),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Float64(Some(99.9))),
                 min_value: Precision::Exact(ScalarValue::Float64(Some(1.1))),
@@ -3074,6 +3111,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Exact(80),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Float64(Some(200.0))),
                 min_value: Precision::Exact(ScalarValue::Float64(Some(0.5))),
@@ -3110,6 +3148,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Exact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Utf8(Some("dog".to_string()))),
                 min_value: Precision::Exact(ScalarValue::Utf8(Some("ant".to_string()))),
@@ -3123,6 +3162,7 @@ mod tests {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Exact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Utf8(Some("zebra".to_string()))),
                 min_value: Precision::Exact(ScalarValue::Utf8(Some("bat".to_string()))),
@@ -3159,6 +3199,7 @@ mod tests {
             num_rows: Precision::Inexact(10),
             total_byte_size: Precision::Inexact(100),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Inexact(1),
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
@@ -3172,6 +3213,7 @@ mod tests {
             num_rows: Precision::Inexact(20),
             total_byte_size: Precision::Inexact(200),
             column_statistics: vec![ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Inexact(2),
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(200))),
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(-5))),

@@ -799,6 +799,9 @@ impl TryFrom<protobuf::Constraint> for Constraint {
 impl From<&protobuf::ColumnStats> for ColumnStatistics {
     fn from(cs: &protobuf::ColumnStats) -> ColumnStatistics {
         ColumnStatistics {
+            distinct_count_upper_bound: cs
+                .distinct_count_upper_bound
+                .and_then(|bound| usize::try_from(bound).ok()),
             null_count: if let Some(nc) = &cs.null_count {
                 nc.clone().into()
             } else {

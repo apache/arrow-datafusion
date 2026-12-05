@@ -688,6 +688,7 @@ message ColumnStats {
   Precision null_count = 3;
   Precision distinct_count = 4;
   Precision byte_size = 6;
+  optional uint64 distinct_count_upper_bound = 7;
 }
 
 enum ExplainFormat {

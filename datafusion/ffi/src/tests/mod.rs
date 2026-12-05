@@ -200,6 +200,7 @@ pub fn make_test_statistics() -> Statistics {
         total_byte_size: Precision::Exact(672),
         column_statistics: vec![
             ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 max_value: Precision::Exact(ScalarValue::Int32(Some(100))),
                 min_value: Precision::Exact(ScalarValue::Int32(Some(-10))),
@@ -208,6 +209,7 @@ pub fn make_test_statistics() -> Statistics {
                 byte_size: Precision::Exact(168),
             },
             ColumnStatistics {
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(1),
                 max_value: Precision::Exact(ScalarValue::Float64(Some(99.5))),
                 min_value: Precision::Exact(ScalarValue::Float64(Some(-1.5))),

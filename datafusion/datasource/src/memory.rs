@@ -1190,6 +1190,7 @@ mod tests {
                 num_rows: Precision::Exact(rows),
                 total_byte_size: Precision::Exact(8), // not important
                 column_statistics: vec![ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     null_count: Precision::Exact(rows), // there are only nulls
                     distinct_count: Precision::Absent,
                     max_value: Precision::Absent,

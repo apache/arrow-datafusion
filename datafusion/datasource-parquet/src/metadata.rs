@@ -668,8 +668,8 @@ impl<'a> DFParquetMetadata<'a> {
                 vec![Some(true); logical_file_schema.fields().len()];
             let mut is_min_value_exact =
                 vec![Some(true); logical_file_schema.fields().len()];
-            let mut distinct_counts_array =
-                vec![Precision::Absent; logical_file_schema.fields().len()];
+            let mut distinct_counts =
+                vec![(Precision::Absent, None); logical_file_schema.fields().len()];
             logical_file_schema
                 .fields()
                 .iter()
@@ -708,7 +708,7 @@ impl<'a> DFParquetMetadata<'a> {
                                 is_min_value_exact: &mut is_min_value_exact,
                                 is_max_value_exact: &mut is_max_value_exact,
                                 column_byte_sizes: &mut column_byte_sizes,
-                                distinct_counts_array: &mut distinct_counts_array,
+                                distinct_counts: &mut distinct_counts,
                             };
                             summarize_column_statistics(
                                 logical_file_schema,
@@ -734,7 +734,7 @@ impl<'a> DFParquetMetadata<'a> {
                 is_min_value_exact: &mut is_min_value_exact,
                 is_max_value_exact: &mut is_max_value_exact,
                 column_byte_sizes: &mut column_byte_sizes,
-                distinct_counts_array: &mut distinct_counts_array,
+                distinct_counts: &mut distinct_counts,
             };
             accumulators.build_column_statistics(logical_file_schema)
         } else {
@@ -812,7 +812,7 @@ struct StatisticsAccumulators<'a> {
     is_min_value_exact: &'a mut [Option<bool>],
     is_max_value_exact: &'a mut [Option<bool>],
     column_byte_sizes: &'a mut [Precision<usize>],
-    distinct_counts_array: &'a mut [Precision<usize>],
+    distinct_counts: &'a mut [(Precision<usize>, Option<usize>)],
 }
 
 impl StatisticsAccumulators<'_> {
@@ -844,12 +844,15 @@ impl StatisticsAccumulators<'_> {
                     }
                     (None, _) => None,
                 };
+                let (distinct_count, distinct_count_upper_bound) =
+                    self.distinct_counts[i];
                 ColumnStatistics {
                     null_count: self.null_counts_array[i],
                     max_value: max_value.unwrap_or(Precision::Absent),
                     min_value: min_value.unwrap_or(Precision::Absent),
                     sum_value: Precision::Absent,
-                    distinct_count: self.distinct_counts_array[i],
+                    distinct_count,
+                    distinct_count_upper_bound,
                     byte_size: self.column_byte_sizes[i],
                 }
             })
@@ -892,10 +895,23 @@ fn summarize_column_statistics(
     accumulators.null_counts_array[logical_schema_index] =
         summarize_null_counts(stats_converter, row_groups_metadata)?;
 
-    accumulators.distinct_counts_array[logical_schema_index] =
-        summarize_distinct_counts(stats_converter, row_groups_metadata)?;
-
+    let distinct_count = summarize_distinct_counts(stats_converter, row_groups_metadata)?;
     let arrow_field = logical_file_schema.field(logical_schema_index);
+    let distinct_count_upper_bound = if accumulators.min_accs[logical_schema_index]
+        .is_some()
+        && accumulators.max_accs[logical_schema_index].is_some()
+        && matches!(
+            min_max_aggregate_data_type(arrow_field.data_type()),
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+        )
+        && let Some(parquet_index) = parquet_index
+    {
+        one_byte_string_domain_size(row_groups_metadata, parquet_index)
+    } else {
+        None
+    };
+    accumulators.distinct_counts[logical_schema_index] =
+        (distinct_count, distinct_count_upper_bound);
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
         row_groups_metadata,
@@ -904,6 +920,49 @@ fn summarize_column_statistics(
     );
 
     Ok(())
+}
+
+fn one_byte_string_domain_size(
+    row_groups: &[RowGroupMetaData],
+    column_index: usize,
+) -> Option<usize> {
+    let (mut min, mut max) = (u8::MAX, u8::MIN);
+    for group in row_groups {
+        if group.num_rows() == 0 {
+            continue;
+        }
+        let column = group.column(column_index);
+        if column.num_values() != group.num_rows() {
+            return None;
+        }
+        let ParquetStatistics::ByteArray(stats) = column.statistics()? else {
+            return None;
+        };
+        let non_nulls = u64::try_from(group.num_rows())
+            .ok()?
+            .checked_sub(stats.null_count_opt()?)?;
+        if non_nulls == 0 {
+            continue;
+        }
+        let (&[lo], &[hi]) = (stats.min_opt()?.data(), stats.max_opt()?.data()) else {
+            return None;
+        };
+        // A nonempty lower bound rules out empty strings. One byte per
+        // non-null value in total then means every value occupies one byte.
+        if !lo.is_ascii()
+            || !hi.is_ascii()
+            || lo > hi
+            || u64::try_from(column.unencoded_byte_array_data_bytes()?).ok()? != non_nulls
+        {
+            return None;
+        }
+        min = min.min(lo);
+        max = max.max(hi);
+    }
+    Some(
+        max.checked_sub(min)
+            .map_or(0, |width| usize::from(width) + 1),
+    )
 }
 
 /// Feed a column's per-row-group min or max `values` into `acc` and decide

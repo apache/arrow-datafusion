@@ -493,6 +493,73 @@ SET datafusion.explain.show_statistics = false;
 statement ok
 DROP TABLE nullable_key;
 
+# The two string columns have the same bounds. Only k uses one byte per
+# non-null value, so only its final group estimate can use the string domain.
+statement ok
+COPY (
+  SELECT CASE value % 3 WHEN 0 THEN 'A' WHEN 1 THEN 'C' ELSE NULL END AS k,
+         CASE value % 3 WHEN 0 THEN 'A' WHEN 1 THEN 'C' ELSE 'A' || CAST(value AS VARCHAR) END AS long_k,
+         value AS n
+  FROM range(0, 10000)
+  ORDER BY n
+) TO 'test_files/scratch/parquet_statistics/string_keys.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE string_keys STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/string_keys.parquet';
+
+statement ok
+SET datafusion.explain.show_statistics = true;
+
+query TT
+EXPLAIN SELECT k, COUNT(*) FROM string_keys WHERE n >= 1000 GROUP BY k;
+----
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C"))),(Col[1]:)]]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C"))),(Col[1]:)]]
+03)----RepartitionExec: partitioning=Hash([k@0], 2), input_partitions=2, statistics=[Rows=Inexact(9000), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C"))),(Col[1]:)]]
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(9000), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C"))),(Col[1]:)]]
+05)--------FilterExec: n@1 >= 1000, projection=[k@0], statistics=[Rows=Inexact(9000), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C")) Null=Inexact(3333) ScanBytes=Inexact(1951))]]
+06)----------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, maintains_sort_order=true, statistics=[Rows=Inexact(10000), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C")) Null=Inexact(3333) ScanBytes=Inexact(2167)),(Col[1]: Min=Inexact(Int64(0)) Max=Inexact(Int64(9999)) Null=Inexact(0) ScanBytes=Inexact(80000))]]
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/string_keys.parquet]]}, projection=[k, n], output_ordering=[n@1 ASC NULLS LAST], file_type=parquet, predicate=n@2 >= 1000, pruning_predicate=n_null_count@1 != row_count@2 AND n_max@0 >= 1000, required_guarantees=[], statistics=[Rows=Inexact(10000), Bytes=Absent, [(Col[0]: Min=Inexact(Utf8View("A")) Max=Inexact(Utf8View("C")) Null=Inexact(3333) ScanBytes=Inexact(2167)),(Col[1]: Min=Inexact(Int64(0)) Max=Inexact(Int64(9999)) Null=Inexact(0) ScanBytes=Inexact(80000))]]
+
+query TT
+EXPLAIN SELECT long_k, COUNT(*) FROM string_keys GROUP BY long_k;
+----
+physical_plan
+01)ProjectionExec: expr=[long_k@0 as long_k, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(10000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(0)),(Col[1]:)]]
+02)--AggregateExec: mode=FinalPartitioned, gby=[long_k@0 as long_k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(10000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(0)),(Col[1]:)]]
+03)----RepartitionExec: partitioning=Hash([long_k@0], 2), input_partitions=2, statistics=[Rows=Inexact(10000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(0)),(Col[1]:)]]
+04)------AggregateExec: mode=Partial, gby=[long_k@0 as long_k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(10000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(0)),(Col[1]:)]]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, statistics=[Rows=Exact(10000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(0) ScanBytes=Inexact(44699))]]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/string_keys.parquet]]}, projection=[long_k], file_type=parquet, statistics=[Rows=Exact(10000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(0) ScanBytes=Inexact(44699))]]
+
+statement ok
+COPY (SELECT k FROM string_keys ORDER BY n)
+TO 'test_files/scratch/parquet_statistics/string_keys_ndv.parquet'
+STORED AS PARQUET OPTIONS ('format.write_row_group_number_distinct_values' true);
+
+statement ok
+CREATE EXTERNAL TABLE mixed_string_keys (k VARCHAR) STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/string_keys*.parquet';
+
+# One footer supplies an NDV and both supply a bound of 3 non-null values.
+query TT
+EXPLAIN SELECT k, COUNT(*) FROM mixed_string_keys GROUP BY k;
+----
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(7), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C"))),(Col[1]:)]]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(7), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C"))),(Col[1]:)]]
+03)----RepartitionExec: partitioning=Hash([k@0], 2), input_partitions=2, statistics=[Rows=Inexact(20000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C"))),(Col[1]:)]]
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(20000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C"))),(Col[1]:)]]
+05)--------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/string_keys.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/string_keys_ndv.parquet]]}, projection=[k], file_type=parquet, statistics=[Rows=Exact(20000), Bytes=Absent, [(Col[0]: Min=Exact(Utf8View("A")) Max=Exact(Utf8View("C")) Null=Exact(6666) ScanBytes=Inexact(4334))]]
+
+statement ok
+DROP TABLE mixed_string_keys;
+
+statement ok
+DROP TABLE string_keys;
+
 # Parquet has bounds for size but no distinct count. The LIKE conjunct
 # uses the default selectivity without discarding the size estimate.
 statement ok

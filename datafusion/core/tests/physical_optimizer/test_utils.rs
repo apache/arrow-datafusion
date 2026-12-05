@@ -92,6 +92,7 @@ pub(crate) fn parquet_exec_with_sort(
 
 fn int64_stats() -> ColumnStatistics {
     ColumnStatistics {
+        distinct_count_upper_bound: None,
         null_count: Precision::Absent,
         sum_value: Precision::Absent,
         max_value: Precision::Exact(1_000_000.into()),

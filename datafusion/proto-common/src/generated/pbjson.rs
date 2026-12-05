@@ -1153,6 +1153,9 @@ impl serde::Serialize for ColumnStats {
         if self.byte_size.is_some() {
             len += 1;
         }
+        if self.distinct_count_upper_bound.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion_common.ColumnStats", len)?;
         if let Some(v) = self.min_value.as_ref() {
             struct_ser.serialize_field("minValue", v)?;
@@ -1171,6 +1174,11 @@ impl serde::Serialize for ColumnStats {
         }
         if let Some(v) = self.byte_size.as_ref() {
             struct_ser.serialize_field("byteSize", v)?;
+        }
+        if let Some(v) = self.distinct_count_upper_bound.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("distinctCountUpperBound", ToString::to_string(&v).as_str())?;
         }
         struct_ser.end()
     }
@@ -1194,6 +1202,8 @@ impl<'de> serde::Deserialize<'de> for ColumnStats {
             "distinctCount",
             "byte_size",
             "byteSize",
+            "distinct_count_upper_bound",
+            "distinctCountUpperBound",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -1204,6 +1214,7 @@ impl<'de> serde::Deserialize<'de> for ColumnStats {
             NullCount,
             DistinctCount,
             ByteSize,
+            DistinctCountUpperBound,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -1231,6 +1242,7 @@ impl<'de> serde::Deserialize<'de> for ColumnStats {
                             "nullCount" | "null_count" => Ok(GeneratedField::NullCount),
                             "distinctCount" | "distinct_count" => Ok(GeneratedField::DistinctCount),
                             "byteSize" | "byte_size" => Ok(GeneratedField::ByteSize),
+                            "distinctCountUpperBound" | "distinct_count_upper_bound" => Ok(GeneratedField::DistinctCountUpperBound),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -1256,6 +1268,7 @@ impl<'de> serde::Deserialize<'de> for ColumnStats {
                 let mut null_count__ = None;
                 let mut distinct_count__ = None;
                 let mut byte_size__ = None;
+                let mut distinct_count_upper_bound__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::MinValue => {
@@ -1294,6 +1307,14 @@ impl<'de> serde::Deserialize<'de> for ColumnStats {
                             }
                             byte_size__ = map_.next_value()?;
                         }
+                        GeneratedField::DistinctCountUpperBound => {
+                            if distinct_count_upper_bound__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("distinctCountUpperBound"));
+                            }
+                            distinct_count_upper_bound__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(ColumnStats {
@@ -1303,6 +1324,7 @@ impl<'de> serde::Deserialize<'de> for ColumnStats {
                     null_count: null_count__,
                     distinct_count: distinct_count__,
                     byte_size: byte_size__,
+                    distinct_count_upper_bound: distinct_count_upper_bound__,
                 })
             }
         }

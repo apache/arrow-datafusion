@@ -1056,6 +1056,8 @@ pub struct ColumnStats {
     pub distinct_count: ::core::option::Option<Precision>,
     #[prost(message, optional, tag = "6")]
     pub byte_size: ::core::option::Option<Precision>,
+    #[prost(uint64, optional, tag = "7")]
+    pub distinct_count_upper_bound: ::core::option::Option<u64>,
 }
 /// Wire encoding for `datafusion_common::format::ExplainAnalyzeCategories`.
 ///
