@@ -648,8 +648,9 @@ let mut config = SessionConfig::new();
 config.update_extension(MySink::register_proto)?;
 ```
 
-[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
-decoder work.
+See the [`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.
 
 ### Missing Parquet null counts from older parquet-rs writers mean zero again
 

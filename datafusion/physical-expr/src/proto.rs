@@ -70,6 +70,11 @@ use datafusion_proto_models::protobuf::physical_expr_node::ExprType;
 /// let mut config = SessionConfig::new();
 /// config.update_extension(MyExpr::register_proto)?;
 /// ```
+///
+/// See the [`extension_crate` example] for a complete crate that registers
+/// its expressions, plans and file sources with one function.
+///
+/// [`extension_crate` example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs
 pub trait ExtensionExprFromProto: PhysicalExpr + Sized {
     /// The name this expression type is written and registered under.
     ///

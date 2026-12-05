@@ -141,6 +141,11 @@ pub trait ExtensionDataSourceFromProto: DataSource + Sized {
 /// let mut config = SessionConfig::new();
 /// config.update_extension(MyFormatSource::register_proto)?;
 /// ```
+///
+/// See the [`extension_crate` example] for a complete crate that registers
+/// its expressions, plans and file sources with one function.
+///
+/// [`extension_crate` example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs
 pub trait ExtensionFileSourceFromProto: FileSource + Sized {
     /// The name this file source type is written and registered under.
     ///
