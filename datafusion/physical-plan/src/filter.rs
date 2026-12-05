@@ -456,17 +456,12 @@ impl FilterExec {
                 );
                 (selectivity, filtered_num_rows, cs)
             } else {
-                // Read the null counts before `to_inexact` demotes them, so an
-                // exact zero null count stays exact.
-                let input_null_counts: Vec<Precision<usize>> = input_stats
-                    .column_statistics
-                    .iter()
-                    .map(|col_stat| col_stat.null_count)
-                    .collect();
-                let mut cs = input_stats.to_inexact().column_statistics;
-                for (idx, (col_stat, input_null_count)) in
-                    cs.iter_mut().zip(input_null_counts).enumerate()
-                {
+                let mut cs = input_stats.column_statistics;
+                for (idx, col_stat) in cs.iter_mut().enumerate() {
+                    // Read the null count before `to_inexact` demotes it, so an
+                    // exact zero null count stays exact.
+                    let input_null_count = col_stat.null_count;
+                    *col_stat = std::mem::take(col_stat).to_inexact();
                     col_stat.byte_size = scale_byte_size_at_rows(
                         col_stat.byte_size,
                         selectivity,
@@ -1729,20 +1724,12 @@ fn null_check_num_rows(
 /// Builds the statistics of a bare null check on `column` that keeps
 /// `num_rows` of the input rows.
 fn null_check_statistics(
-    input_stats: Statistics,
+    mut stats: Statistics,
     column: usize,
     is_null: bool,
     num_rows: Precision<usize>,
 ) -> Statistics {
-    let input_rows = input_stats.num_rows;
-    // Read the null counts before `to_inexact` demotes them, so an exact zero
-    // null count stays exact.
-    let input_null_counts: Vec<Precision<usize>> = input_stats
-        .column_statistics
-        .iter()
-        .map(|column_stats| column_stats.null_count)
-        .collect();
-    let mut stats = input_stats.to_inexact();
+    let input_rows = stats.num_rows;
     stats.num_rows = num_rows;
     if num_rows == Precision::Exact(0) {
         stats.total_byte_size = Precision::Exact(0);
@@ -1765,10 +1752,12 @@ fn null_check_statistics(
             bytes.with_estimated_selectivity(selectivity)
         })
     };
-    stats.total_byte_size = scale_bytes(stats.total_byte_size);
-    for (column_stats, input_null_count) in
-        stats.column_statistics.iter_mut().zip(input_null_counts)
-    {
+    stats.total_byte_size = scale_bytes(stats.total_byte_size.to_inexact());
+    for column_stats in &mut stats.column_statistics {
+        // Read the null count before `to_inexact` demotes it, so an exact zero
+        // null count stays exact.
+        let input_null_count = column_stats.null_count;
+        *column_stats = std::mem::take(column_stats).to_inexact();
         column_stats.null_count = match selectivity {
             Some(selectivity) => {
                 scale_null_count_at_rows(input_null_count, selectivity, num_rows)
