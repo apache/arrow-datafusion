@@ -853,6 +853,15 @@ DataFusion error: This feature is not implemented: WITH [NO] DATA not supported
 statement error DataFusion error: Error during planning: Exclude constraints are not currently supported
 CREATE TABLE foo (x int, EXCLUDE USING gist (x WITH =));
 
+statement error DataFusion error: This feature is not implemented: Typed tables not supported
+CREATE TABLE foo OF public.row_type;
+
+statement error DataFusion error: Error during planning: ON CONFLICT on constraints is not supported
+CREATE TABLE foo (x int, UNIQUE (x) ON CONFLICT IGNORE);
+
+statement error DataFusion error: Error during planning: ON CONFLICT on constraints is not supported
+CREATE TABLE foo (x int, PRIMARY KEY (x) ON CONFLICT REPLACE);
+
 query error
 EXPLAIN CREATE TABLE t(a int) AS VALUES (a + a);
 ----
