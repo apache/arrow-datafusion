@@ -40,8 +40,8 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
-    ParquetPushDecoder, ParquetPushDecoderBuilder, PlannedRange, RowGroupSelection,
-    ScanPlan,
+    PageKind, ParquetPushDecoder, ParquetPushDecoderBuilder, PlannedRange,
+    RowGroupSelection, ScanPlan,
 };
 use parquet::file::metadata::ParquetMetaData;
 
@@ -893,6 +893,8 @@ struct Unit {
     range: Range<u64>,
     row_group: usize,
     column: usize,
+    /// A dictionary page, which is fetched as its own run. See [`merge_runs`].
+    dictionary: bool,
 }
 
 impl Unit {
@@ -911,7 +913,8 @@ struct PlannedRowGroup {
 
 /// The units of one row group's planned ranges, in plan order. The ranges of
 /// a column in `whole_chunks` merge into units of byte-contiguous ranges, at
-/// the place of the first of them.
+/// the place of the first of them. The dictionary page of such a column is
+/// inside its unit, as it is inside the decoder's request.
 fn units_of(ranges: Vec<PlannedRange>, whole_chunks: &[bool]) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::with_capacity(ranges.len());
     // The index in `units` of the last unit of each whole-chunk column.
@@ -923,6 +926,7 @@ fn units_of(ranges: Vec<PlannedRange>, whole_chunks: &[bool]) -> Vec<Unit> {
                 && units[idx].range.end == planned.range.start
             {
                 units[idx].range.end = planned.range.end;
+                units[idx].dictionary = false;
                 continue;
             }
             last.insert(column, units.len());
@@ -931,6 +935,7 @@ fn units_of(ranges: Vec<PlannedRange>, whole_chunks: &[bool]) -> Vec<Unit> {
             range: planned.range,
             row_group: planned.row_group,
             column,
+            dictionary: planned.kind == PageKind::Dictionary,
         });
     }
     units
@@ -939,14 +944,24 @@ fn units_of(ranges: Vec<PlannedRange>, whole_chunks: &[bool]) -> Vec<Unit> {
 /// Merges ranges, sorted by start, into runs. A run takes the next range if
 /// both are in the same row group, the gap between them is at most
 /// `gap_limit`, and the run stays within `max_len` bytes.
+///
+/// A dictionary page (the `bool`) is always a run of its own. The decoder
+/// holds a column chunk's dictionary page until the row group ends, and any
+/// slice it holds keeps the whole run's allocation, and its charge, alive.
+/// Merged with data pages, the dictionary page would keep the window full
+/// for the rest of a large row group.
 fn merge_runs(
-    ranges: impl IntoIterator<Item = (Range<u64>, usize)>,
+    ranges: impl IntoIterator<Item = (Range<u64>, usize, bool)>,
     gap_limit: u64,
     max_len: u64,
 ) -> Vec<(Range<u64>, usize)> {
     let mut runs: Vec<(Range<u64>, usize)> = vec![];
-    for (range, row_group) in ranges {
-        if let Some((run, run_row_group)) = runs.last_mut()
+    // Whether the last run is a dictionary page.
+    let mut last_alone = false;
+    for (range, row_group, alone) in ranges {
+        if !alone
+            && !last_alone
+            && let Some((run, run_row_group)) = runs.last_mut()
             && *run_row_group == row_group
             && range.start <= run.end.saturating_add(gap_limit)
             && range.end.max(run.end) - run.start <= max_len
@@ -955,6 +970,7 @@ fn merge_runs(
             continue;
         }
         runs.push((range, row_group));
+        last_alone = alone;
     }
     runs
 }
@@ -1115,6 +1131,11 @@ pub(crate) struct ReadAhead {
     new_reader: ReaderFactory,
     /// The first byte of each row group, sorted by it.
     row_group_starts: Vec<(u64, usize)>,
+    /// The `(start, end)` of the dictionary-page units of the row groups in
+    /// `pulled`, so that a requested dictionary page is a run of its own too.
+    dictionaries: HashSet<(u64, u64)>,
+    /// The row groups pulled from a plan so far.
+    pulled: HashSet<usize>,
     /// No fetch has been made yet.
     first_fetch: bool,
     memory: ReadAheadMemory,
@@ -1160,6 +1181,8 @@ impl ReadAhead {
             readers: vec![reader],
             new_reader,
             row_group_starts,
+            dictionaries: HashSet::new(),
+            pulled: HashSet::new(),
             first_fetch: true,
             memory,
             metrics,
@@ -1217,7 +1240,15 @@ impl ReadAhead {
             }
             ranges.push(next);
         }
-        let units: VecDeque<Unit> = units_of(ranges, &self.whole_chunks)
+        self.pulled.insert(row_group);
+        let units = units_of(ranges, &self.whole_chunks);
+        self.dictionaries.extend(
+            units
+                .iter()
+                .filter(|unit| unit.dictionary)
+                .map(|unit| (unit.range.start, unit.range.end)),
+        );
+        let units: VecDeque<Unit> = units
             .into_iter()
             .filter(|unit| !self.covered.contains(&unit.range))
             .collect();
@@ -1300,11 +1331,11 @@ impl ReadAhead {
 
     /// The runs that fetch `units`.
     fn runs_of(&self, units: &[Unit]) -> Vec<(Range<u64>, usize)> {
-        let mut ranges: Vec<(Range<u64>, usize)> = units
+        let mut ranges: Vec<(Range<u64>, usize, bool)> = units
             .iter()
-            .map(|unit| (unit.range.clone(), unit.row_group))
+            .map(|unit| (unit.range.clone(), unit.row_group, unit.dictionary))
             .collect();
-        ranges.sort_by_key(|(range, _)| range.start);
+        ranges.sort_by_key(|(range, _, _)| range.start);
         merge_runs(ranges, gap_limit(self.window), u64::MAX)
     }
 
@@ -1392,6 +1423,18 @@ impl ReadAhead {
             .map(|range| {
                 let row_group = self.row_group_of(range.start);
                 (range, row_group)
+            })
+            .collect();
+        // Pull the plan through the requested row groups to learn their
+        // dictionary pages.
+        for (_, row_group) in &missing {
+            while !self.pulled.contains(row_group) && self.pull_row_group() {}
+        }
+        let missing: Vec<(Range<u64>, usize, bool)> = missing
+            .into_iter()
+            .map(|(range, row_group)| {
+                let dictionary = self.dictionaries.contains(&(range.start, range.end));
+                (range, row_group, dictionary)
             })
             .collect();
         let runs = merge_runs(missing, gap_limit(self.window), target_part(self.window));
@@ -2098,6 +2141,111 @@ mod tests {
                 .column(column)
                 .byte_range();
             start..start + len
+        }
+
+        /// One row group of 400,000 rows of a dictionary-encoded column with
+        /// 1,000 distinct values, in pages of 1024 rows.
+        fn dictionary_file() -> (Bytes, ArrowReaderMetadata) {
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+            let a = Int64Array::from_iter_values((0..400_000).map(|v| v % 1000));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(a)]).unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(400_000))
+                .set_data_page_row_count_limit(1024)
+                .set_write_batch_size(1024)
+                .build();
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let file = Bytes::from(buf);
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(PageIndexPolicy::Required);
+            let metadata = ArrowReaderMetadata::load(&file, options).unwrap();
+            (file, metadata)
+        }
+
+        /// The dictionary page and the data pages of column 0 of row group 0.
+        fn dictionary_and_pages(
+            metadata: &ArrowReaderMetadata,
+        ) -> (Range<u64>, Vec<Range<u64>>) {
+            let pages: Vec<Range<u64>> = metadata
+                .metadata()
+                .page_index_for_row_group(0)
+                .page_locations(0)
+                .unwrap()
+                .iter()
+                .map(|page| {
+                    page.offset as u64
+                        ..page.offset as u64 + page.compressed_page_size as u64
+                })
+                .collect();
+            let dictionary = chunk(metadata, 0, 0).start..pages[0].start;
+            assert!(!dictionary.is_empty());
+            (dictionary, pages)
+        }
+
+        /// A dictionary page is fetched as a run of its own. The decoder holds
+        /// it until the row group ends, but releases the data runs before
+        /// that, and their charge with them.
+        #[tokio::test]
+        async fn dictionary_page_is_its_own_run() {
+            let (file, metadata) = dictionary_file();
+            let (dictionary, pages) = dictionary_and_pages(&metadata);
+            let whole = chunk(&metadata, 0, 0);
+            // Two parts fit in the window, and the row group does not.
+            let window = (whole.end - whole.start) / 2;
+            let target = target_part(window);
+            assert_eq!(target, window / 2);
+            let mut setup = setup(&file, &metadata, &[0], window, true);
+            setup.read_ahead.start_fetches(|_| true).unwrap();
+            let runs = setup.in_flight();
+            assert_eq!(runs.len(), 3, "{runs:?}");
+            assert_eq!(runs[0], dictionary);
+            // The data runs are whole pages, in order, from the first page.
+            assert_eq!(runs[1].start, pages[0].start);
+            assert_eq!(runs[2].start, runs[1].end);
+            assert!(pages.iter().any(|page| page.end == runs[1].end));
+            assert!(pages.iter().any(|page| page.end == runs[2].end));
+            setup.land_all().await;
+
+            // Decode up to the first page that was not fetched.
+            loop {
+                match setup.decoder.try_decode().unwrap() {
+                    DecodeResult::Data(_) => {}
+                    DecodeResult::NeedsData(ranges) => {
+                        assert_eq!(ranges[0].start, runs[2].end);
+                        break;
+                    }
+                    DecodeResult::Finished => panic!("the row group was not fetched"),
+                }
+            }
+            setup.read_ahead.sync(|_| true);
+            let landed: Vec<u64> = setup
+                .read_ahead
+                .landed
+                .iter()
+                .map(|landed| landed.data.len() as u64)
+                .collect();
+            let len = |range: &Range<u64>| range.end - range.start;
+            assert_eq!(landed[0], len(&dictionary));
+            assert!(!landed.contains(&len(&runs[1])), "{landed:?}");
+            assert_eq!(setup.pool.reserved() as u64, landed.iter().sum::<u64>());
+
+            // A requested dictionary page is a run of its own too.
+            let mut setup = setup_for(&file, &metadata, window);
+            let needed = vec![dictionary.clone(), pages[0].clone()];
+            setup.read_ahead.fetch_required(needed).unwrap();
+            assert_eq!(setup.in_flight(), vec![dictionary, pages[0].clone()]);
+        }
+
+        /// [`setup`] of column 0, before its first fetch.
+        fn setup_for(file: &Bytes, metadata: &ArrowReaderMetadata, window: u64) -> Setup {
+            let mut setup = setup(file, metadata, &[0], window, true);
+            setup.read_ahead.first_fetch = true;
+            setup
         }
 
         /// Row groups that fit in a part are fetched whole, one fetch each,
