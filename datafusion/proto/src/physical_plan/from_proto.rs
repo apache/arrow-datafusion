@@ -14,7 +14,9 @@ use datafusion_common::{DataFusionError, Result, not_impl_err};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_execution::proto::{decode_scalar_udf, scalar_udf_names};
 use datafusion_execution::{FunctionRegistry, TaskContext};
+use datafusion_expr::ScalarUDF;
 use datafusion_physical_expr::expressions::{LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::{
@@ -239,15 +241,21 @@ pub fn parse_physical_expr_with_converter(
                 name,
                 args,
                 fun_definition,
-                fun_type_name: _,
+                fun_type_name,
                 return_type,
                 nullable,
                 return_field_name,
                 return_field_metadata,
             } = e;
-            let udf = match fun_definition {
-                Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
-                None => ctx
+            let udf = match (fun_type_name, fun_definition) {
+                (Some(type_name), payload) => decode_self_encoded_udf(
+                    ctx.task_ctx(),
+                    name,
+                    type_name,
+                    payload.as_deref().unwrap_or_default(),
+                )?,
+                (None, Some(buf)) => ctx.codec().try_decode_udf(name, buf)?,
+                (None, None) => ctx
                     .task_ctx()
                     .udf(name.as_str())
                     .or_else(|_| ctx.codec().try_decode_udf(name, &[]))?,
@@ -510,4 +518,89 @@ impl datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprD
     fn session(&self) -> Option<&dyn std::any::Any> {
         Some(self.ctx.task_ctx())
     }
+}
+
+/// Decode a scalar UDF that wrote its own state, with the registry decoder for
+/// `type_name`. There is no codec fallback: `fun_type_name` says the codec did
+/// not write the payload.
+fn decode_self_encoded_udf(
+    task_ctx: &TaskContext,
+    name: &str,
+    type_name: &str,
+    payload: &[u8],
+) -> Result<Arc<ScalarUDF>> {
+    decode_self_encoded(
+        task_ctx,
+        SelfEncoded {
+            kind: "scalar",
+            trait_name: "ScalarUdfFromProto",
+            name,
+            type_name,
+            payload,
+        },
+        decode_scalar_udf,
+        |r| scalar_udf_names(r).collect(),
+        |f| f.name(),
+    )
+}
+
+/// What the wire says about one self-encoded function.
+#[derive(Clone, Copy)]
+struct SelfEncoded<'a> {
+    /// The function kind, for error messages.
+    kind: &'static str,
+    /// The decoder trait to register, for error messages.
+    trait_name: &'static str,
+    name: &'a str,
+    type_name: &'a str,
+    payload: &'a [u8],
+}
+
+type RegistryDecodeFn<F> =
+    fn(&ProtoDecoderRegistry, &str, &[u8], &str, &TaskContext) -> Option<Result<Arc<F>>>;
+
+fn decode_self_encoded<F: ?Sized>(
+    task_ctx: &TaskContext,
+    wire: SelfEncoded<'_>,
+    decode: RegistryDecodeFn<F>,
+    names: impl for<'r> Fn(&'r ProtoDecoderRegistry) -> Vec<&'r str>,
+    fun_name: impl Fn(&F) -> &str,
+) -> Result<Arc<F>> {
+    let SelfEncoded {
+        kind,
+        trait_name,
+        name,
+        type_name,
+        payload,
+    } = wire;
+    let registry = task_ctx
+        .session_config()
+        .get_extension::<ProtoDecoderRegistry>();
+    if let Some(decoded) = registry
+        .as_deref()
+        .and_then(|r| decode(r, type_name, payload, name, task_ctx))
+    {
+        let fun = decoded?;
+        if fun_name(&fun) != name {
+            return Err(proto_error(format!(
+                "Decoder for {kind} function type '{type_name}' returned a function \
+                 named '{}', expected '{name}'",
+                fun_name(&fun)
+            )));
+        }
+        return Ok(fun);
+    }
+    let mut registered: Vec<&str> = registry.as_deref().map(names).unwrap_or_default();
+    registered.sort_unstable();
+    let registered = if registered.is_empty() {
+        "none".to_string()
+    } else {
+        registered.join(", ")
+    };
+    Err(proto_error(format!(
+        "No decoder is registered for the {kind} function type '{type_name}' \
+         (function '{name}'). Register it with `{trait_name}::register_proto` in the \
+         ProtoDecoderRegistry attached to the decoding session's SessionConfig. \
+         Registered {kind} function types: {registered}"
+    )))
 }

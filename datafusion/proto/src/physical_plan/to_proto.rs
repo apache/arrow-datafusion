@@ -312,11 +312,19 @@ pub fn serialize_record_batches(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 
 /// Encode a scalar UDF's definition as `(fun_definition, fun_type_name)`.
 ///
-/// Codec bytes keep the old wire semantics: empty means "by name".
+/// The function's own [`ScalarUDFImpl::try_encode_state`] wins over the
+/// codec, as the extension expression and plan registries do. Its payload is
+/// kept even when empty, because `fun_type_name` says who wrote it. Codec
+/// bytes keep the old wire semantics: empty means "by name".
+///
+/// [`ScalarUDFImpl::try_encode_state`]: datafusion_expr::ScalarUDFImpl::try_encode_state
 pub(crate) fn encode_scalar_udf(
     fun: &datafusion_expr::ScalarUDF,
     codec: &dyn PhysicalExtensionCodec,
 ) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    if let Some(state) = fun.try_encode_state()? {
+        return Ok((Some(state.payload), Some(state.type_name.to_string())));
+    }
     let mut buf = Vec::new();
     codec.try_encode_udf(fun, &mut buf)?;
     Ok(((!buf.is_empty()).then_some(buf), None))

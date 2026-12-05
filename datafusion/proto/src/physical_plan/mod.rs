@@ -2017,7 +2017,17 @@ impl ExecutionPlanEncode for ConverterPlanEncoder<'_> {
     // Bytes-only function serde. `(!buf.is_empty()).then_some(buf)` preserves the
     // existing `fun_definition` wire semantics (empty payload == encode-by-name).
     fn encode_udf(&self, udf: &ScalarUDF) -> Result<Option<Vec<u8>>> {
-        Ok(to_proto::encode_scalar_udf(udf, self.codec)?.0)
+        // This bytes-only channel has no slot for `fun_type_name`, so a
+        // self-encoding UDF cannot travel through it. Fail rather than let
+        // the decoder fall back to a by-name lookup.
+        match to_proto::encode_scalar_udf(udf, self.codec)? {
+            (_, Some(type_name)) => not_impl_err!(
+                "Scalar function '{}' (type '{type_name}') encodes its own state, \
+                 which this plan node cannot carry",
+                udf.name()
+            ),
+            (buf, None) => Ok(buf),
+        }
     }
 
     fn encode_udaf(&self, udaf: &AggregateUDF) -> Result<Option<Vec<u8>>> {
