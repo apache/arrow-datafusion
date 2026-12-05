@@ -878,8 +878,9 @@ fn gap_limit(window: u64) -> u64 {
     (window / 16).clamp(64 * KIB, MIB)
 }
 
-/// The size of a read-ahead fetch: large enough to be worth a round trip,
-/// small enough that several fit in the window.
+/// The size of a read-ahead fetch of a row group that does not fit in the
+/// free window: large enough to be worth a round trip, small enough that
+/// several fit in the window.
 fn target_part(window: u64) -> u64 {
     (window / 2).clamp(64 * KIB, 8 * MIB)
 }
@@ -1109,8 +1110,8 @@ fn to_usize(bytes: u64) -> usize {
 /// The window bounds the bytes of runs in flight plus the bytes of landed
 /// runs that the decoder still holds. A read-ahead fetch starts when the
 /// window has room for `min(target_part, rest of the next row group)`
-/// bytes, so a small row group is fetched whole, and a large one in parts of
-/// about [`target_part`] bytes.
+/// bytes. It takes the rest of the row group if that fits in the free
+/// window, and a part of about [`target_part`] bytes if not.
 pub(crate) struct ReadAhead {
     window: u64,
     /// The rest of the decoder's plan, after `lookahead`.
@@ -1364,10 +1365,19 @@ impl ReadAhead {
             let Some(row_group_bytes) = self.next_row_group(&mut keep) else {
                 break;
             };
+            // The rest of the plan is at least the rest of this row group,
+            // so it does not lower this bound.
             if free < target.min(row_group_bytes) {
                 break;
             }
-            let mut units = self.take(free, free.min(target));
+            // Split a row group into parts only if it does not fit: each
+            // part costs a GET per column chunk it reads.
+            let limit = if row_group_bytes <= free {
+                free
+            } else {
+                free.min(target)
+            };
+            let mut units = self.take(free, limit);
             if units.is_empty() {
                 if self.planned.front().is_some_and(|front| front.bytes == 0) {
                     continue;
@@ -2246,6 +2256,33 @@ mod tests {
             let mut setup = setup(file, metadata, &[0], window, true);
             setup.read_ahead.first_fetch = true;
             setup
+        }
+
+        /// A row group larger than a part but within the free window is
+        /// fetched whole, one GET per column chunk, not in parts.
+        #[tokio::test]
+        async fn row_group_that_fits_the_window_is_fetched_whole() {
+            let (file, metadata) = file(&["a", "b", "c", "d", "e"], &[], 10_000, 10_000);
+            let window = 384 * KIB;
+            let target = target_part(window);
+            let (a, c, e) = (
+                chunk(&metadata, 0, 0),
+                chunk(&metadata, 0, 2),
+                chunk(&metadata, 0, 4),
+            );
+            let len = |range: &Range<u64>| range.end - range.start;
+            let projected = len(&a) + len(&c) + len(&e);
+            assert!(target < projected && projected <= window, "{projected}");
+            // `b` and `d` are gaps too large to read through.
+            assert!(len(&chunk(&metadata, 0, 1)) > gap_limit(window));
+            assert!(len(&chunk(&metadata, 0, 3)) > gap_limit(window));
+            let mut setup = setup(&file, &metadata, &[0, 2, 4], window, true);
+            setup.read_ahead.start_fetches(|_| true).unwrap();
+            let expected = vec![a, c, e];
+            assert_eq!(setup.in_flight(), expected);
+            setup.land_all().await;
+            assert_eq!(setup.gets(), expected);
+            assert_eq!(setup.pool.reserved() as u64, projected);
         }
 
         /// Row groups that fit in a part are fetched whole, one fetch each,
