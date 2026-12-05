@@ -14,9 +14,11 @@ use datafusion_common::{DataFusionError, Result, not_impl_err};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
-use datafusion_execution::proto::{decode_scalar_udf, scalar_udf_names};
+use datafusion_execution::proto::{
+    aggregate_udf_names, decode_aggregate_udf, decode_scalar_udf, scalar_udf_names,
+};
 use datafusion_execution::{FunctionRegistry, TaskContext};
-use datafusion_expr::ScalarUDF;
+use datafusion_expr::{AggregateUDF, ScalarUDF};
 use datafusion_physical_expr::expressions::{LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::{
@@ -540,6 +542,29 @@ fn decode_self_encoded_udf(
         },
         decode_scalar_udf,
         |r| scalar_udf_names(r).collect(),
+        |f| f.name(),
+    )
+}
+
+/// Decode an aggregate UDF that wrote its own state. See
+/// [`decode_self_encoded_udf`].
+pub(crate) fn decode_self_encoded_udaf(
+    task_ctx: &TaskContext,
+    name: &str,
+    type_name: &str,
+    payload: &[u8],
+) -> Result<Arc<AggregateUDF>> {
+    decode_self_encoded(
+        task_ctx,
+        SelfEncoded {
+            kind: "aggregate",
+            trait_name: "AggregateUdfFromProto",
+            name,
+            type_name,
+            payload,
+        },
+        decode_aggregate_udf,
+        |r| aggregate_udf_names(r).collect(),
         |f| f.name(),
     )
 }

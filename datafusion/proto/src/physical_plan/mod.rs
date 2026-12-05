@@ -2031,7 +2031,14 @@ impl ExecutionPlanEncode for ConverterPlanEncoder<'_> {
     }
 
     fn encode_udaf(&self, udaf: &AggregateUDF) -> Result<Option<Vec<u8>>> {
-        Ok(to_proto::encode_aggregate_udf(udaf, self.codec)?.0)
+        match to_proto::encode_aggregate_udf(udaf, self.codec)? {
+            (_, Some(type_name)) => not_impl_err!(
+                "Aggregate function '{}' (type '{type_name}') encodes its own state, \
+                 which this plan node cannot carry. Use `encode_udaf_definition`",
+                udaf.name()
+            ),
+            (buf, None) => Ok(buf),
+        }
     }
 
     fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>> {
@@ -2105,6 +2112,23 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
                 .task_ctx()
                 .udaf(name)
                 .or_else(|_| self.ctx.codec().try_decode_udaf(name, &[])),
+        }
+    }
+
+    fn decode_udaf_definition(
+        &self,
+        name: &str,
+        payload: Option<&[u8]>,
+        type_name: Option<&str>,
+    ) -> Result<Arc<AggregateUDF>> {
+        match type_name {
+            Some(type_name) => from_proto::decode_self_encoded_udaf(
+                self.ctx.task_ctx(),
+                name,
+                type_name,
+                payload.unwrap_or_default(),
+            ),
+            None => self.decode_udaf(name, payload),
         }
     }
 

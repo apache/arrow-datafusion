@@ -40,6 +40,7 @@ mod sinks;
 mod sorts;
 mod sources;
 mod tpch;
+mod udaf_registry;
 mod udf_registry;
 mod udfs;
 mod windows;

@@ -330,12 +330,15 @@ pub(crate) fn encode_scalar_udf(
     Ok(((!buf.is_empty()).then_some(buf), None))
 }
 
-/// Encode an aggregate UDF's definition as `(fun_definition, fun_type_name)`.
-/// See [`encode_scalar_udf`].
+/// Encode an aggregate UDF's definition as `(fun_definition, fun_type_name)`,
+/// with the precedence of [`encode_scalar_udf`].
 pub(crate) fn encode_aggregate_udf(
     fun: &datafusion_expr::AggregateUDF,
     codec: &dyn PhysicalExtensionCodec,
 ) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    if let Some(state) = fun.try_encode_state()? {
+        return Ok((Some(state.payload), Some(state.type_name.to_string())));
+    }
     let mut buf = Vec::new();
     codec.try_encode_udaf(fun, &mut buf)?;
     Ok(((!buf.is_empty()).then_some(buf), None))
