@@ -15,11 +15,12 @@ use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_execution::proto::{
-    aggregate_udf_names, decode_aggregate_udf, decode_scalar_udf, decode_window_udf,
-    scalar_udf_names, window_udf_names,
+    aggregate_udf_names, decode_aggregate_udf, decode_higher_order_udf,
+    decode_scalar_udf, decode_window_udf, higher_order_udf_names, scalar_udf_names,
+    window_udf_names,
 };
 use datafusion_execution::{FunctionRegistry, TaskContext};
-use datafusion_expr::{AggregateUDF, ScalarUDF, WindowUDF};
+use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
 use datafusion_physical_expr::expressions::{LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::{
@@ -285,11 +286,17 @@ pub fn parse_physical_expr_with_converter(
             ))
         }
         ExprType::HigherOrderUdf(e) => {
-            let func = match &e.fun_definition {
-                Some(buf) => {
+            let func = match (&e.fun_type_name, &e.fun_definition) {
+                (Some(type_name), payload) => decode_self_encoded_higher_order_udf(
+                    ctx.task_ctx(),
+                    &e.name,
+                    type_name,
+                    payload.as_deref().unwrap_or_default(),
+                )?,
+                (None, Some(buf)) => {
                     ctx.codec().try_decode_higher_order_function(&e.name, buf)?
                 }
-                None => ctx
+                (None, None) => ctx
                     .task_ctx()
                     .higher_order_function(e.name.as_str())
                     .or_else(|_| {
@@ -589,6 +596,29 @@ pub(crate) fn decode_self_encoded_udwf(
         },
         decode_window_udf,
         |r| window_udf_names(r).collect(),
+        |f| f.name(),
+    )
+}
+
+/// Decode a higher-order function that wrote its own state. See
+/// [`decode_self_encoded_udf`].
+fn decode_self_encoded_higher_order_udf(
+    task_ctx: &TaskContext,
+    name: &str,
+    type_name: &str,
+    payload: &[u8],
+) -> Result<Arc<HigherOrderUDF>> {
+    decode_self_encoded(
+        task_ctx,
+        SelfEncoded {
+            kind: "higher-order",
+            trait_name: "HigherOrderUdfFromProto",
+            name,
+            type_name,
+            payload,
+        },
+        decode_higher_order_udf,
+        |r| higher_order_udf_names(r).collect(),
         |f| f.name(),
     )
 }

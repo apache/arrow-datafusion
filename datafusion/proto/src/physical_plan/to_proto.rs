@@ -359,11 +359,15 @@ pub(crate) fn encode_window_udf(
 }
 
 /// Encode a higher-order function's definition as
-/// `(fun_definition, fun_type_name)`. See [`encode_scalar_udf`].
+/// `(fun_definition, fun_type_name)`, with the precedence of
+/// [`encode_scalar_udf`].
 pub(crate) fn encode_higher_order_udf(
     fun: &datafusion_expr::HigherOrderUDF,
     codec: &dyn PhysicalExtensionCodec,
 ) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    if let Some(state) = fun.try_encode_state()? {
+        return Ok((Some(state.payload), Some(state.type_name.to_string())));
+    }
     let mut buf = Vec::new();
     codec.try_encode_higher_order_function(fun, &mut buf)?;
     Ok(((!buf.is_empty()).then_some(buf), None))
