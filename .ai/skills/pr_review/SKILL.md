@@ -33,5 +33,3 @@ git diff $(git merge-base HEAD $UPSTREAM/main)
 
 Work through each area from the
 [PR review guide](../../../docs/source/contributor-guide/pr_review.md).
-If the PR changes the upgrade guide, verify that each added or revised entry
-follows the [guidance on writing upgrade entries](../../../docs/source/contributor-guide/api-health.md#upgrade-guides).

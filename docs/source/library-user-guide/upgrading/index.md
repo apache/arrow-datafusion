@@ -172,23 +172,19 @@ returns the trait object to downcast.
 
 ### `COPY TO` ordering
 
-`COPY TO` no longer guarantees preservation of its input's ordering. Add an
-explicit `ORDER BY` when output order matters.
-
-Previously, if `t` had an existing output ordering of `ORDER BY c1`, the `COPY TO`
-statement could infer and maintain that order in the written file.
+`COPY TO` no longer guarantees preservation of its input's ordering, which
+aligns with the SQL specification ([#27393]). Add an explicit `ORDER BY` when
+output order matters. No extra sort runs if the input is already ordered that
+way.
 
 ```txt
+-- Before
 COPY (SELECT * FROM t) TO 'ordered.parquet';
-```
-
-Now, an explicit `ORDER BY c1` clause is required to preserve this behavior. In
-this case, no extra sorting is needed during execution; this is a syntax change
-that aligns with the SQL specification.
-
-```txt
+-- After
 COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ```
+
+[#27393]: https://github.com/apache/datafusion/pull/27393
 
 ### `PARTITIONED BY` column names are normalized like other identifiers
 

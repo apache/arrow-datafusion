@@ -123,10 +123,10 @@ upgrade, please consider documenting it in the version-specific [Upgrade Guide].
 If an API's deprecation message already tells users which API to use, there is
 no need for a separate upgrade guide entry.
 
-Each upgrade guide entry should explain what users need to change and give a
-simple example. Link to existing documentation for details it already covers.
-Keep any background to at most one sentence and link to the relevant PR or issue
-for more detail.
+Each upgrade guide entry should explain what users need to change, give a
+simple example, and link to the PR or issue that made the change. Link to
+existing documentation for details it already covers. Keep any background to
+at most one sentence.
 
 For an example, see the DataFusion 57 entry on [`COPY TO` ordering].
 
