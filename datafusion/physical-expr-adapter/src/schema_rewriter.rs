@@ -221,10 +221,10 @@ impl PhysicalExprAdapterFactory for DefaultPhysicalExprAdapterFactory {
         logical_file_schema: SchemaRef,
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        Ok(Arc::new(DefaultPhysicalExprAdapter {
+        Ok(Arc::new(DefaultPhysicalExprAdapter::new(
             logical_file_schema,
             physical_file_schema,
-        }))
+        )))
     }
 
     fn is_equivalent_to_default(&self) -> bool {
@@ -277,6 +277,9 @@ impl PhysicalExprAdapterFactory for DefaultPhysicalExprAdapterFactory {
 pub struct DefaultPhysicalExprAdapter {
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
+    /// When the schemas match, no column needs a cast or a null fill, so the
+    /// rewrite only remaps column indices.
+    schemas_match: bool,
 }
 
 impl DefaultPhysicalExprAdapter {
@@ -285,15 +288,38 @@ impl DefaultPhysicalExprAdapter {
     /// This adapter rewrites expressions to match the physical schema of the file being scanned,
     /// handling type mismatches and missing columns by filling them with default values.
     pub fn new(logical_file_schema: SchemaRef, physical_file_schema: SchemaRef) -> Self {
+        let schemas_match = Arc::ptr_eq(&logical_file_schema, &physical_file_schema)
+            || logical_file_schema == physical_file_schema;
         Self {
             logical_file_schema,
             physical_file_schema,
+            schemas_match,
         }
     }
 }
 
 impl PhysicalExprAdapter for DefaultPhysicalExprAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+        if self.schemas_match {
+            // No casts or missing columns, but a `Column` may still carry its
+            // index in the table schema (for example after partition columns),
+            // so remap it by name. An unchanged tree keeps its `Arc`.
+            return expr
+                .transform(|e| {
+                    if let Some(column) = e.downcast_ref::<Column>()
+                        && let Ok(index) =
+                            self.physical_file_schema.index_of(column.name())
+                        && index != column.index()
+                    {
+                        return Ok(Transformed::yes(Arc::new(Column::new(
+                            column.name(),
+                            index,
+                        )) as _));
+                    }
+                    Ok(Transformed::no(e))
+                })
+                .data();
+        }
         let mut rewriter = DefaultPhysicalExprAdapterRewriter {
             logical_file_schema: Arc::clone(&self.logical_file_schema),
             physical_file_schema: Arc::clone(&self.physical_file_schema),
