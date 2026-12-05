@@ -8222,6 +8222,17 @@ SELECT count(DISTINCT b) FROM (
 ----
 7
 
+# With `target_partitions = 1`, a `WindowAggExec` whose children are replaced
+# keeps requiring a single partition, so the plan passes the sanity check.
+# https://github.com/apache/datafusion/issues/26626
+query II rowsort
+SELECT count(*) OVER (PARTITION BY a + NULL) AS x,
+       count(*) OVER (PARTITION BY a) AS y
+FROM (SELECT 1 AS a UNION ALL SELECT 2);
+----
+2 1
+2 1
+
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
 # restore that value rather than resetting.
 statement ok
