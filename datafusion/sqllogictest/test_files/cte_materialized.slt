@@ -1103,6 +1103,42 @@ SELECT n FROM r
 3
 4
 
+# A recursive query nested inside the recursive term of another recursive
+# query. Each level declares a MATERIALIZED CTE whose body reads the work table
+# of its own level. Each CTE must be evaluated again in each iteration of its
+# own recursive query, or that level does not terminate.
+query II rowsort
+WITH RECURSIVE o AS (
+  SELECT 1 AS n, 0 AS s
+  UNION ALL
+  SELECT mo.n + 1, t.s
+  FROM (WITH mo AS MATERIALIZED (SELECT n FROM o) SELECT n FROM mo) mo,
+    (WITH RECURSIVE i AS (
+      SELECT 1 AS k
+      UNION ALL
+      SELECT k + 1 FROM (WITH mi AS MATERIALIZED (SELECT k FROM i) SELECT k FROM mi) WHERE k < 3)
+    SELECT sum(k) AS s FROM i) t
+  WHERE mo.n < 3)
+SELECT n, s FROM o
+----
+1 0
+2 6
+3 6
+
+# UNION (DISTINCT) recursion with a MATERIALIZED CTE in the recursive term.
+# The CTE reads the work table, so each iteration sees only the new rows.
+# The query stops when an iteration produces no new distinct rows.
+query I rowsort
+WITH RECURSIVE r AS (
+  SELECT 1 AS n
+  UNION
+  SELECT n % 3 + 1 FROM (WITH m AS MATERIALIZED (SELECT n FROM r) SELECT n FROM m))
+SELECT n FROM r
+----
+1
+2
+3
+
 # A recursive CTE referenced two times, with a volatile static term.
 # MATERIALIZED
 # PostgreSQL: 1. DuckDB: 1.
