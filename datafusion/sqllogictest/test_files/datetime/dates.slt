@@ -148,8 +148,17 @@ SELECT to_date('21311111');
 2131-11-11
 
 # Parse sequence of digits which do not make up a valid date
-statement error DataFusion error: Arrow error:
+statement error DataFusion error: Arrow error: Parser error: Error parsing '213111111' as Date32
 SELECT to_date('213111111');
+
+statement error DataFusion error: Arrow error: Parser error: Error parsing '1995-02-30' as Date32
+SELECT to_date('1995-02-30');
+
+statement error DataFusion error: Arrow error: Parser error: Error parsing 'not-a-date' as Date32
+SELECT to_date('not-a-date');
+
+statement error DataFusion error: Arrow error: Parser error: Error parsing '' as Date32
+SELECT to_date('');
 
 # verify date cast with tinyint input
 query DDDDDD
