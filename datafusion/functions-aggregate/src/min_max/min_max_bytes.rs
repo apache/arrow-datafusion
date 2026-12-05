@@ -7,8 +7,7 @@ use arrow::array::{
     LargeBinaryBuilder, LargeStringBuilder, StringBuilder, StringViewBuilder,
 };
 use arrow::datatypes::DataType;
-use datafusion_common::hash_map::Entry;
-use datafusion_common::{HashMap, Result, internal_err};
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
 use std::mem::size_of;
@@ -407,7 +406,15 @@ struct MinMaxBytesState {
     total_data_bytes: usize,
     /// The retained inner vector capacities, cached to keep `size()` O(1).
     total_data_capacity: usize,
+    /// Scratch for `update_batch`, reused across batches: for each group, the row of the
+    /// current batch holding its best new value, or [`NO_ROW`].
+    batch_best_row: Vec<u32>,
+    /// Scratch for `update_batch`: the groups whose entry in `batch_best_row` is set.
+    batch_groups: Vec<usize>,
 }
+
+/// An entry of `MinMaxBytesState::batch_best_row` for a group with no new value in the batch.
+const NO_ROW: u32 = u32::MAX;
 
 /// Implement the MinMaxBytesAccumulator with a comparison function
 /// for comparing strings
@@ -422,6 +429,8 @@ impl MinMaxBytesState {
             data_type,
             total_data_bytes: 0,
             total_data_capacity: 0,
+            batch_best_row: vec![],
+            batch_groups: vec![],
         }
     }
 
@@ -462,40 +471,55 @@ impl MinMaxBytesState {
         I: IntoIterator<Item = Option<&'a [u8]>>,
     {
         self.min_max.resize(total_num_groups, None);
-        // Minimize value copies by calculating the new min/maxes for each group
-        // in this batch (either the existing min/max or the new input value)
-        // and updating the owned values in `self.min_maxes` at most once
-        let mut locations = HashMap::<usize, &[u8]>::with_capacity(group_indices.len());
+        if self.batch_best_row.len() < total_num_groups {
+            self.batch_best_row.resize(total_num_groups, NO_ROW);
+        }
+        let values: Vec<Option<&[u8]>> = iter.into_iter().collect();
+        if values.len() >= NO_ROW as usize {
+            return internal_err!(
+                "MinMaxBytesAccumulator batch of {} rows",
+                values.len()
+            );
+        }
 
-        // Figure out the new min value for each group
-        for (new_val, group_index) in iter.into_iter().zip(group_indices.iter()) {
-            let group_index = *group_index;
+        // Find the new min/max of each group in this batch, the existing value or a row of the
+        // batch, so that each group's owned value is replaced at most once. Unlike a hash map
+        // keyed by group, the scratch is indexed directly and only the entries this batch set
+        // are reset, so each batch costs time in its own rows, not in the number of groups.
+        for (row, (new_val, &group_index)) in values.iter().zip(group_indices).enumerate()
+        {
             let Some(new_val) = new_val else {
                 continue; // skip nulls
             };
-
-            match locations.entry(group_index) {
-                Entry::Occupied(mut occupied_entry) => {
-                    if cmp(new_val, occupied_entry.get()) {
-                        occupied_entry.insert(new_val);
-                    }
+            let best_row = self.batch_best_row[group_index];
+            let replaces = if best_row != NO_ROW {
+                // A row earlier in the batch already beat the existing value.
+                values[best_row as usize].is_some_and(|best| cmp(new_val, best))
+            } else {
+                match self.min_max[group_index].as_ref() {
+                    Some(old_val) => cmp(new_val, old_val),
+                    None => true,
                 }
-                Entry::Vacant(vacant_entry) => {
-                    if let Some(old_val) = self.min_max[group_index].as_ref() {
-                        if cmp(new_val, old_val) {
-                            vacant_entry.insert(new_val);
-                        }
-                    } else {
-                        vacant_entry.insert(new_val);
-                    }
+            };
+            if replaces {
+                if best_row == NO_ROW {
+                    self.batch_groups.push(group_index);
                 }
+                self.batch_best_row[group_index] = row as u32;
             }
         }
 
         // Update self.min_max with any new min/max values we found in the input
-        for (group_index, location) in locations.iter() {
-            self.set_value(*group_index, location);
+        let mut batch_groups = std::mem::take(&mut self.batch_groups);
+        for &group_index in &batch_groups {
+            let best_row =
+                std::mem::replace(&mut self.batch_best_row[group_index], NO_ROW);
+            if let Some(best) = values[best_row as usize] {
+                self.set_value(group_index, best);
+            }
         }
+        batch_groups.clear();
+        self.batch_groups = batch_groups;
 
         Ok(())
     }
@@ -510,6 +534,8 @@ impl MinMaxBytesState {
         match emit_to {
             EmitTo::All => {
                 self.total_data_capacity = 0;
+                self.batch_best_row = vec![];
+                self.batch_groups = vec![];
                 (
                     std::mem::take(&mut self.total_data_bytes), // reset total bytes and min_max
                     std::mem::take(&mut self.min_max),
@@ -517,6 +543,9 @@ impl MinMaxBytesState {
             }
             EmitTo::First(n) => {
                 let first_min_maxes = split_vec_min_alloc(&mut self.min_max, n);
+                // Every entry is `NO_ROW` between batches, so drop the emitted groups' entries.
+                self.batch_best_row
+                    .truncate(self.batch_best_row.len().saturating_sub(n));
                 let (first_data_bytes, first_data_capacity) = first_min_maxes
                     .iter()
                     .flatten()
@@ -533,7 +562,10 @@ impl MinMaxBytesState {
     fn size(&self) -> usize {
         // Only retained heap allocations: the outer slots already include the
         // inline Option<Vec<u8>> descriptors.
-        self.total_data_capacity + self.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+        self.total_data_capacity
+            + self.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+            + self.batch_best_row.capacity() * size_of::<u32>()
+            + self.batch_groups.capacity() * size_of::<usize>()
     }
 }
 
@@ -550,6 +582,8 @@ mod tests {
                 .flatten()
                 .map(Vec::capacity)
                 .sum::<usize>()
+            + state.batch_best_row.capacity() * size_of::<u32>()
+            + state.batch_groups.capacity() * size_of::<usize>()
     }
 
     #[test]
@@ -599,6 +633,135 @@ mod tests {
         assert_eq!(state.min_max[0].as_deref(), Some(b"x".as_slice()));
         assert_eq!(state.total_data_bytes, 1);
         assert_eq!(state.size(), expected_size(&state));
+        Ok(())
+    }
+
+    /// Drives `MinMaxBytesState` with random batches, in which a group can appear several times
+    /// or only as nulls, and random `EmitTo::First` calls between them, and checks every emitted
+    /// value against a plain per-group min/max.
+    #[test]
+    fn update_batch_matches_reference() -> Result<()> {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(7);
+        for is_min in [true, false] {
+            let cmp = move |a: &[u8], b: &[u8]| if is_min { a < b } else { a > b };
+            let mut state = MinMaxBytesState::new(DataType::Binary);
+            let mut reference: Vec<Option<Vec<u8>>> = vec![];
+            for _ in 0..200 {
+                let num_groups = reference.len() + rng.random_range(0..4);
+                reference.resize(num_groups, None);
+                if num_groups == 0 {
+                    continue;
+                }
+                let len = rng.random_range(0..40);
+                let values: Vec<Option<Vec<u8>>> = (0..len)
+                    .map(|_| {
+                        rng.random_bool(0.8).then(|| {
+                            let n = rng.random_range(0..4);
+                            (0..n).map(|_| rng.random_range(b'a'..=b'd')).collect()
+                        })
+                    })
+                    .collect();
+                let groups: Vec<usize> =
+                    (0..len).map(|_| rng.random_range(0..num_groups)).collect();
+                state.update_batch(
+                    values.iter().map(|v| v.as_deref()),
+                    &groups,
+                    num_groups,
+                    cmp,
+                )?;
+                for (value, &group) in values.iter().zip(&groups) {
+                    if let Some(value) = value {
+                        let current = &mut reference[group];
+                        if current.as_ref().is_none_or(|c| cmp(value, c)) {
+                            *current = Some(value.clone());
+                        }
+                    }
+                }
+                if rng.random_bool(0.3) {
+                    let n = rng.random_range(0..=num_groups);
+                    let (_, emitted) = state.emit_to(EmitTo::First(n));
+                    let expected: Vec<_> = reference.drain(..n).collect();
+                    assert_eq!(emitted, expected);
+                }
+                assert_eq!(state.size(), expected_size(&state));
+            }
+            let (_, emitted) = state.emit_to(EmitTo::All);
+            assert_eq!(emitted, reference);
+        }
+        Ok(())
+    }
+
+    /// Every string and binary type, through the `GroupsAccumulator` entry point: two batches in
+    /// which groups repeat, values are null, and a filter excludes rows.
+    #[test]
+    fn update_batch_for_each_bytes_type() -> Result<()> {
+        use arrow::array::{BooleanArray, StringArray};
+        use arrow::compute::cast;
+
+        // (values, group of each value, filter)
+        type Batch = (Vec<Option<&'static str>>, Vec<usize>, Vec<Option<bool>>);
+        let batches: [Batch; 2] = [
+            (
+                vec![Some("m"), Some("c"), None, Some("x"), Some("a"), Some("q")],
+                vec![0, 0, 1, 2, 2, 0],
+                vec![
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    None,
+                ],
+            ),
+            (
+                vec![Some("b"), Some("zz"), Some("k"), None],
+                vec![1, 0, 3, 3],
+                vec![Some(true); 4],
+            ),
+        ];
+        let expected_min = [Some("c"), Some("b"), Some("x"), Some("k")];
+        let expected_max = [Some("zz"), Some("b"), Some("x"), Some("k")];
+
+        for data_type in [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+        ] {
+            for (is_min, expected) in [(true, expected_min), (false, expected_max)] {
+                let mut accumulator = if is_min {
+                    MinMaxBytesAccumulator::new_min(data_type.clone())
+                } else {
+                    MinMaxBytesAccumulator::new_max(data_type.clone())
+                };
+                let mut num_groups = 0;
+                for (values, groups, filter) in &batches {
+                    num_groups = num_groups.max(groups.iter().max().unwrap() + 1);
+                    let values: ArrayRef =
+                        cast(&StringArray::from(values.clone()), &data_type)?;
+                    let filter = BooleanArray::from(filter.clone());
+                    accumulator.update_batch(
+                        &[values],
+                        groups,
+                        Some(&filter),
+                        num_groups,
+                    )?;
+                }
+                let result = accumulator.evaluate(EmitTo::All)?;
+                let result = cast(&result, &DataType::Utf8)?;
+                let expected = StringArray::from(expected.to_vec());
+                assert_eq!(
+                    result.as_string::<i32>(),
+                    &expected,
+                    "{data_type} is_min={is_min}"
+                );
+            }
+        }
         Ok(())
     }
 

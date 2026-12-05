@@ -12,26 +12,43 @@
 
 use std::sync::Arc;
 
+use arrow::compute::cast;
 use arrow::{
     array::{ArrayRef, StringArray},
     datatypes::{DataType, Field, Schema},
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use datafusion_expr::{GroupsAccumulator, function::AccumulatorArgs};
+use datafusion_expr::{EmitTo, GroupsAccumulator, function::AccumulatorArgs};
 use datafusion_functions_aggregate::min_max;
 use datafusion_physical_expr::expressions::col;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 const BATCH_SIZE: usize = 8192;
 
 fn create_max_bytes_accumulator() -> Box<dyn GroupsAccumulator> {
-    let input_schema =
-        Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+    create_bytes_accumulator(DataType::Utf8, false)
+}
 
-    let max = min_max::max_udaf();
-    max.create_groups_accumulator(AccumulatorArgs {
-        return_field: Arc::new(Field::new("value", DataType::Utf8, true)),
+fn create_bytes_accumulator(
+    data_type: DataType,
+    is_min: bool,
+) -> Box<dyn GroupsAccumulator> {
+    let input_schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        data_type.clone(),
+        true,
+    )]));
+
+    let udaf = if is_min {
+        min_max::min_udaf()
+    } else {
+        min_max::max_udaf()
+    };
+    udaf.create_groups_accumulator(AccumulatorArgs {
+        return_field: Arc::new(Field::new("value", data_type.clone(), true)),
         schema: &input_schema,
-        expr_fields: &[Field::new("value", DataType::Utf8, true).into()],
+        expr_fields: &[Field::new("value", data_type, true).into()],
         ignore_nulls: true,
         order_bys: &[],
         is_reversed: false,
@@ -76,5 +93,94 @@ fn bench_min_max_bytes(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_min_max_bytes);
+/// Inputs that a hash aggregate feeds the accumulator: each row's key is random, and groups
+/// are numbered in the order their keys first appear, so every batch mixes new groups with
+/// earlier ones in no particular order.
+struct HashAggregateInput {
+    strings: Vec<ArrayRef>,
+    group_indices: Vec<Vec<usize>>,
+    total_num_groups: Vec<usize>,
+}
+
+fn hash_aggregate_input(num_rows: usize, num_keys: usize) -> HashAggregateInput {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut group_of_key = vec![usize::MAX; num_keys];
+    let mut num_groups = 0;
+    let mut input = HashAggregateInput {
+        strings: vec![],
+        group_indices: vec![],
+        total_num_groups: vec![],
+    };
+    for start in (0..num_rows).step_by(BATCH_SIZE) {
+        let len = BATCH_SIZE.min(num_rows - start);
+        let mut indices = Vec::with_capacity(len);
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            let key = rng.random_range(0..num_keys);
+            if group_of_key[key] == usize::MAX {
+                group_of_key[key] = num_groups;
+                num_groups += 1;
+            }
+            indices.push(group_of_key[key]);
+            values.push(format!(
+                "payload-{}-xxxxxxxxxxxxxxxx",
+                rng.random_range(0..100_000)
+            ));
+        }
+        input.strings.push(Arc::new(StringArray::from(values)));
+        input.group_indices.push(indices);
+        input.total_num_groups.push(num_groups);
+    }
+    input
+}
+
+fn bench_min_max_bytes_hash_aggregate(c: &mut Criterion) {
+    let mut group = c.benchmark_group("min_max_bytes_hash_aggregate");
+    group.sample_size(10);
+    let num_rows = 4 * 1024 * 1024;
+    for num_keys in [100, 10_000, 100_000, 1_000_000, 4_000_000] {
+        let input = hash_aggregate_input(num_rows, num_keys);
+        for data_type in [DataType::Utf8, DataType::Utf8View] {
+            let strings: Vec<ArrayRef> = input
+                .strings
+                .iter()
+                .map(|s| cast(s, &data_type).unwrap())
+                .collect();
+            for (name, is_min) in [("min", true), ("max", false)] {
+                group.throughput(Throughput::Elements(num_rows as u64));
+                group.bench_with_input(
+                    BenchmarkId::new(format!("{name}_{data_type}"), num_keys),
+                    &strings,
+                    |bencher, strings| {
+                        bencher.iter_with_large_drop(|| {
+                            let mut accumulator =
+                                create_bytes_accumulator(data_type.clone(), is_min);
+                            for ((strings, indices), total) in strings
+                                .iter()
+                                .zip(&input.group_indices)
+                                .zip(&input.total_num_groups)
+                            {
+                                accumulator
+                                    .update_batch(
+                                        &[Arc::clone(strings)],
+                                        indices,
+                                        None,
+                                        *total,
+                                    )
+                                    .unwrap();
+                            }
+                            accumulator.evaluate(EmitTo::All).unwrap()
+                        });
+                    },
+                );
+            }
+        }
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_min_max_bytes,
+    bench_min_max_bytes_hash_aggregate
+);
 criterion_main!(benches);
