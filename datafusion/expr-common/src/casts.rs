@@ -72,8 +72,9 @@ impl CastPredicatePreimage {
 ///   `Timestamps`, rejecting literal conversions outside the target's range or
 ///   that would lose decimal digits
 /// * string → string between `Utf8`, `LargeUtf8` and `Utf8View`
-/// * wrapping a value into, or unwrapping it out of, a `Dictionary` whose value
-///   type matches the literal's type
+/// * unwrapping a value out of a `Dictionary` whose value type matches the
+///   target type, and wrapping a literal into a `Dictionary`, converting it to
+///   the value type first when both are numeric
 /// * `Binary` → `FixedSizeBinary` of the matching length
 /// * `Timestamp` → `Timestamp` cast between different time units is allowed even
 ///   though it can truncate (for example nanoseconds → seconds), and a unit
@@ -1053,6 +1054,13 @@ fn try_cast_dictionary(
         {
             ScalarValue::Dictionary(index_type.clone(), Box::new(lit_value.clone()))
         }
+        // Convert the literal to the value type before wrapping it. Only a
+        // numeric conversion is attempted, so a `Dictionary` whose value type
+        // is a different string type still returns `None`.
+        (_, DataType::Dictionary(index_type, inner_type)) => ScalarValue::Dictionary(
+            index_type.clone(),
+            Box::new(try_cast_numeric_literal(lit_value, inner_type)?),
+        ),
         _ => {
             return None;
         }
