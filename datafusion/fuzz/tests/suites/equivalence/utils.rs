@@ -11,13 +11,12 @@ use arrow::array::{
 };
 use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType, Field, FieldRef, Int32Type, Schema, SchemaRef};
-use datafusion_common::tree_node::TreeNode;
 use datafusion_common::utils::{compare_rows, get_row_at_idx};
 use datafusion_common::{Result, exec_err, internal_datafusion_err, plan_err};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use datafusion_physical_expr::equivalence::{
     EquivalenceClass, ProjectionMapping, convert_to_orderings,
@@ -25,7 +24,7 @@ use datafusion_physical_expr::equivalence::{
 use datafusion_physical_expr::{ConstExpr, EquivalenceProperties};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::expressions::{BinaryExpr, CastExpr, Column, col};
+use datafusion_physical_plan::expressions::{CastExpr, Column, col};
 
 use itertools::izip;
 use rand::prelude::*;
@@ -215,34 +214,6 @@ fn add_equal_conditions_test() -> Result<()> {
     assert!(eq_groups.contains(&col_y));
 
     Ok(())
-}
-
-/// Returns `true` if `expr` contains, anywhere in its tree, an operator whose
-/// ordering rule is deliberately conservative.
-///
-/// The equivalence framework discards orderings in cases where a finite batch
-/// can still happen to be sorted, so a rejection is not conclusive:
-/// - `+`/`-`: wrapping overflow can break the ordering over the type's full
-///   domain.
-/// - comparisons, `AND`, `OR`: the rules keep an ordering only for specific
-///   NULL placements, without checking whether the operands can be NULL.
-pub fn contains_conservative_ordering_op(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    expr.exists(|e| {
-        Ok(e.downcast_ref::<BinaryExpr>().is_some_and(|binary| {
-            matches!(
-                binary.op(),
-                Operator::Plus
-                    | Operator::Minus
-                    | Operator::Gt
-                    | Operator::GtEq
-                    | Operator::Lt
-                    | Operator::LtEq
-                    | Operator::And
-                    | Operator::Or
-            )
-        }))
-    })
-    .unwrap()
 }
 
 /// Checks if the table (RecordBatch) remains unchanged when sorted according to the provided `required_ordering`.

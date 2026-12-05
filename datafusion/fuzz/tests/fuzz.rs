@@ -141,6 +141,64 @@ async fn merge() -> Result<()> {
     .await
 }
 
+#[tokio::test]
+async fn equivalence_ordering_satisfy() -> Result<()> {
+    run_suite(
+        &suites::equivalence::OrderingSatisfyFuzzer,
+        RunConfig {
+            run_seed: None,
+            max_cases: None,
+            time_limit: Some(Duration::from_secs(2)),
+            cases_per_dataset: 64,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn equivalence_projection() -> Result<()> {
+    run_suite(
+        &suites::equivalence::ProjectionEquivalenceFuzzer,
+        RunConfig {
+            run_seed: None,
+            max_cases: None,
+            time_limit: Some(Duration::from_secs(2)),
+            cases_per_dataset: 64,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn equivalence_find_longest_permutation() -> Result<()> {
+    run_suite(
+        &suites::equivalence::FindLongestPermutationFuzzer,
+        RunConfig {
+            run_seed: None,
+            max_cases: None,
+            time_limit: Some(Duration::from_secs(2)),
+            cases_per_dataset: 64,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn equivalence_casts_and_windows() -> Result<()> {
+    run_suite(
+        &suites::equivalence::CastsAndWindowsEquivalenceFuzzer,
+        RunConfig {
+            run_seed: None,
+            max_cases: None,
+            time_limit: Some(Duration::from_secs(2)),
+            // Multiple of 11 so consecutive case seeds cover all 11 provable
+            // orderings on each dataset.
+            cases_per_dataset: 33,
+        },
+    )
+    .await
+}
+
 async fn run_suite<T: FuzzTest>(test: &T, config: RunConfig) -> Result<()> {
     let stats = run(test, config).await?;
     eprintln!(
