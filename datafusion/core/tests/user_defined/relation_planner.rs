@@ -262,6 +262,30 @@ impl RelationPlanner for PassThroughPlanner {
     }
 }
 
+/// Test planner for `TABLESAMPLE (1 ROWS)`.
+#[derive(Debug)]
+struct SampleOneRowPlanner;
+
+impl RelationPlanner for SampleOneRowPlanner {
+    fn plan_relation(
+        &self,
+        mut relation: TableFactor,
+        context: &mut dyn RelationPlannerContext,
+    ) -> Result<RelationPlanning> {
+        if let TableFactor::Table { sample, .. } = &mut relation
+            && sample.take().is_some()
+        {
+            let plan = LogicalPlanBuilder::from(context.plan(relation)?)
+                .limit(0, Some(1))?
+                .build()?;
+            return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
+                plan, None,
+            ))));
+        }
+        Ok(RelationPlanning::Original(Box::new(relation)))
+    }
+}
+
 /// Example planner that shows how planners can block specific constructs and
 /// surface custom error messages by rejecting `UNNEST` relations (here framed
 /// as a mock premium feature check).
@@ -656,6 +680,30 @@ mod tests {
         +-------+
         | 42    |
         +-------+
+        ");
+    }
+
+    #[tokio::test]
+    async fn table_sample_requires_relation_planner() {
+        let ctx = create_context_with_simple_table("real_table", vec![42, 43])
+            .with_planner(PassThroughPlanner);
+        let sql = "SELECT count(*) AS rows FROM real_table TABLESAMPLE (1 ROWS)";
+
+        let err = ctx.sql(sql).await.unwrap_err();
+        assert!(
+            matches!(err.find_root(), datafusion_common::DataFusionError::NotImplemented(message)
+                if message.contains("TABLESAMPLE")),
+            "unexpected error: {err}"
+        );
+
+        let ctx = ctx.with_planner(SampleOneRowPlanner);
+        let result = execute_sql_to_string(&ctx, sql).await;
+        assert_snapshot!(result, @r"
+        +------+
+        | rows |
+        +------+
+        | 1    |
+        +------+
         ");
     }
 

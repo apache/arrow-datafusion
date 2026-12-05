@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+CREATE TABLE sample_input AS SELECT 42 AS value;
+
+query I
+SELECT t.value FROM sample_input AS t;
+----
+42
+
+statement error This feature is not implemented: TABLESAMPLE on tables is not supported
+SELECT * FROM sample_input TABLESAMPLE SYSTEM (10 PERCENT);
+
+statement error This feature is not implemented: TABLESAMPLE on tables is not supported
+WITH sample_input AS (SELECT 7 AS value)
+SELECT * FROM sample_input TABLESAMPLE SYSTEM (10 PERCENT);
+
+statement error This feature is not implemented: TABLESAMPLE on derived tables is not supported
+SELECT * FROM (SELECT * FROM sample_input) AS t TABLESAMPLE SYSTEM (10 PERCENT);
+
+statement error This feature is not implemented: Table hints are not supported
+SELECT * FROM sample_input WITH (NOLOCK);
+
+statement error This feature is not implemented: Table partition selection is not supported
+SELECT * FROM sample_input PARTITION (p0);
+
+statement error This feature is not implemented: WITH ORDINALITY on tables is not supported
+SELECT * FROM generate_series(1, 2) WITH ORDINALITY;
+
+statement error This feature is not implemented: WITH ORDINALITY on lateral table functions is not supported
+SELECT * FROM sample_input, LATERAL generate_series(1, 2) WITH ORDINALITY;
+
+statement ok
+SET datafusion.sql_parser.dialect = 'Databricks';
+
+statement error This feature is not implemented: Table version qualifiers are not supported
+SELECT * FROM sample_input VERSION AS OF 1;
+
+statement ok
+SET datafusion.sql_parser.dialect = 'MySQL';
+
+statement error This feature is not implemented: Table index hints are not supported
+SELECT * FROM sample_input USE INDEX (idx);
+
+statement ok
+SET datafusion.sql_parser.dialect = 'Snowflake';
+
+statement error This feature is not implemented: Table JSON paths are not supported
+SELECT * FROM sample_input[0];
+
+statement ok
+SET datafusion.sql_parser.dialect = 'ClickHouse';
+
+statement error This feature is not implemented: Table function SETTINGS are not supported
+SELECT * FROM generate_series(1, 2, SETTINGS max_threads = 1);
+
+statement ok
+RESET datafusion.sql_parser.dialect;

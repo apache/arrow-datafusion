@@ -16,7 +16,9 @@ use datafusion_expr::planner::{
 };
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, expr::Unnest};
 use datafusion_expr::{Subquery, SubqueryAlias};
-use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
+use sqlparser::ast::{
+    FunctionArg, FunctionArgExpr, Spanned, TableFactor, TableFunctionArgs,
+};
 
 mod join;
 
@@ -148,13 +150,47 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let relation_span = relation.span();
         let (plan, alias) = match relation {
             TableFactor::Table {
-                name, alias, args, ..
+                name,
+                alias,
+                args,
+                with_hints,
+                version,
+                with_ordinality,
+                partitions,
+                json_path,
+                sample,
+                index_hints,
             } => {
-                if let Some(func_args) = args {
+                if !with_hints.is_empty() {
+                    return not_impl_err!("Table hints are not supported");
+                }
+                if version.is_some() {
+                    return not_impl_err!("Table version qualifiers are not supported");
+                }
+                if with_ordinality {
+                    return not_impl_err!("WITH ORDINALITY on tables is not supported");
+                }
+                if !partitions.is_empty() {
+                    return not_impl_err!("Table partition selection is not supported");
+                }
+                if json_path.is_some() {
+                    return not_impl_err!("Table JSON paths are not supported");
+                }
+                if sample.is_some() {
+                    return not_impl_err!("TABLESAMPLE on tables is not supported");
+                }
+                if !index_hints.is_empty() {
+                    return not_impl_err!("Table index hints are not supported");
+                }
+                if let Some(TableFunctionArgs { args, settings }) = args {
+                    if settings.is_some() {
+                        return not_impl_err!(
+                            "Table function SETTINGS are not supported"
+                        );
+                    }
                     let tbl_func_name =
                         name.0.first().unwrap().as_ident().unwrap().to_string();
-                    let args = func_args
-                        .args
+                    let args = args
                         .into_iter()
                         .map(|arg| {
                             if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg
@@ -210,8 +246,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
             }
             TableFactor::Derived {
-                subquery, alias, ..
+                lateral: _, // Lateral scope is handled by create_relation_subquery.
+                subquery,
+                alias,
+                sample,
             } => {
+                if sample.is_some() {
+                    return not_impl_err!(
+                        "TABLESAMPLE on derived tables is not supported"
+                    );
+                }
                 let logical_plan = self.query_to_plan(*subquery, planner_context)?;
                 (logical_plan, alias)
             }
@@ -262,8 +306,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 );
             }
             TableFactor::Function {
-                name, args, alias, ..
+                lateral: _, // Lateral scope is handled by create_relation_subquery.
+                name,
+                args,
+                with_ordinality,
+                alias,
             } => {
+                if with_ordinality {
+                    return not_impl_err!(
+                        "WITH ORDINALITY on lateral table functions is not supported"
+                    );
+                }
                 let tbl_func_ref = self.object_name_to_table_reference(name)?;
                 let schema = planner_context
                     .outer_queries_schemas()
