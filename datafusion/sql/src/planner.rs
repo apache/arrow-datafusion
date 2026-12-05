@@ -10,7 +10,7 @@ use std::vec;
 
 use crate::utils::make_decimal_type;
 use arrow::datatypes::*;
-use arrow_schema::extension::{Json, Uuid};
+use arrow_schema::extension::{Json, Uuid, VariantType};
 use datafusion_common::TableReference;
 use datafusion_common::config::SqlParserOptions;
 use datafusion_common::datatype::{DataTypeExt, FieldExt};
@@ -673,6 +673,21 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             SQLDataType::JSON => Ok(Arc::new(
                 Field::new("", DataType::Utf8, true).with_extension_type(Json::default()),
             )),
+            // sqlparser has no VARIANT keyword, so it parses as a custom type
+            SQLDataType::Custom(name, modifiers)
+                if name.to_string().eq_ignore_ascii_case("variant") =>
+            {
+                if !modifiers.is_empty() {
+                    return plan_err!("VARIANT does not accept type parameters");
+                }
+                let storage = DataType::Struct(Fields::from(vec![
+                    Field::new("metadata", DataType::BinaryView, false),
+                    Field::new("value", DataType::BinaryView, false),
+                ]));
+                Ok(Arc::new(
+                    Field::new("", storage, true).with_extension_type(VariantType),
+                ))
+            }
             SQLDataType::Array(ArrayElemTypeDef::AngleBracket(inner_sql_type)) => {
                 // Arrays may be multi-dimensional.
                 Ok(self.convert_data_type_to_field(inner_sql_type)?.into_list())
