@@ -405,8 +405,11 @@ impl ScalarUDFImpl for ToTimestampFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Nanosecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(Timestamp(
+            Nanosecond,
+            result_timezone(self.timezone.as_ref(), arg_types.first()),
+        ))
     }
 
     impl_with_updated_config!();
@@ -426,7 +429,7 @@ impl ScalarUDFImpl for ToTimestampFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
-        let tz = self.timezone.clone();
+        let tz = result_timezone(self.timezone.as_ref(), Some(&args[0].data_type()));
 
         match args[0].data_type() {
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => args[0]
@@ -514,8 +517,11 @@ impl ScalarUDFImpl for ToTimestampSecondsFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Second, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(Timestamp(
+            Second,
+            result_timezone(self.timezone.as_ref(), arg_types.first()),
+        ))
     }
 
     impl_with_updated_config!();
@@ -535,7 +541,7 @@ impl ScalarUDFImpl for ToTimestampSecondsFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
-        let tz = self.timezone.clone();
+        let tz = result_timezone(self.timezone.as_ref(), Some(&args[0].data_type()));
 
         match args[0].data_type() {
             Null
@@ -600,8 +606,11 @@ impl ScalarUDFImpl for ToTimestampMillisFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Millisecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(Timestamp(
+            Millisecond,
+            result_timezone(self.timezone.as_ref(), arg_types.first()),
+        ))
     }
 
     impl_with_updated_config!();
@@ -621,6 +630,8 @@ impl ScalarUDFImpl for ToTimestampMillisFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
+        let tz = result_timezone(self.timezone.as_ref(), Some(&args[0].data_type()));
+
         match args[0].data_type() {
             Null
             | Int8
@@ -635,12 +646,10 @@ impl ScalarUDFImpl for ToTimestampMillisFunc {
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => {
-                args[0].cast_to(&Timestamp(Millisecond, self.timezone.clone()), None)
-            }
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Millisecond, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Millisecond, self.timezone.clone()), None),
+                .cast_to(&Timestamp(Millisecond, tz), None),
             Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampMillisecondType>(
                 &args,
                 "to_timestamp_millis",
@@ -686,8 +695,11 @@ impl ScalarUDFImpl for ToTimestampMicrosFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Microsecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(Timestamp(
+            Microsecond,
+            result_timezone(self.timezone.as_ref(), arg_types.first()),
+        ))
     }
 
     impl_with_updated_config!();
@@ -707,6 +719,8 @@ impl ScalarUDFImpl for ToTimestampMicrosFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
+        let tz = result_timezone(self.timezone.as_ref(), Some(&args[0].data_type()));
+
         match args[0].data_type() {
             Null
             | Int8
@@ -721,12 +735,10 @@ impl ScalarUDFImpl for ToTimestampMicrosFunc {
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => {
-                args[0].cast_to(&Timestamp(Microsecond, self.timezone.clone()), None)
-            }
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Microsecond, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Microsecond, self.timezone.clone()), None),
+                .cast_to(&Timestamp(Microsecond, tz), None),
             Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampMicrosecondType>(
                 &args,
                 "to_timestamp_micros",
@@ -772,8 +784,11 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Nanosecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(Timestamp(
+            Nanosecond,
+            result_timezone(self.timezone.as_ref(), arg_types.first()),
+        ))
     }
 
     impl_with_updated_config!();
@@ -793,6 +808,8 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
+        let tz = result_timezone(self.timezone.as_ref(), Some(&args[0].data_type()));
+
         match args[0].data_type() {
             Null
             | Int8
@@ -807,12 +824,10 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => {
-                args[0].cast_to(&Timestamp(Nanosecond, self.timezone.clone()), None)
-            }
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Nanosecond, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Nanosecond, self.timezone.clone()), None),
+                .cast_to(&Timestamp(Nanosecond, tz), None),
             Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampNanosecondType>(
                 &args,
                 "to_timestamp_nanos",
@@ -846,6 +861,18 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+}
+
+/// The time zone of the result: the execution time zone if one is set,
+/// otherwise the time zone of a timezone-aware timestamp input.
+fn result_timezone(
+    execution_timezone: Option<&Arc<str>>,
+    input_type: Option<&DataType>,
+) -> Option<Arc<str>> {
+    match (execution_timezone, input_type) {
+        (None, Some(Timestamp(_, Some(tz)))) => Some(Arc::clone(tz)),
+        _ => execution_timezone.cloned(),
     }
 }
 
@@ -1698,7 +1725,7 @@ mod tests {
             for array in arrays {
                 let rt = udf.return_type(&[array.data_type()]).unwrap();
                 let arg_field = Field::new("arg", array.data_type().clone(), true).into();
-                assert!(matches!(rt, Timestamp(_, None)));
+                assert!(matches!(rt, Timestamp(_, Some(_))));
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
@@ -1713,7 +1740,7 @@ mod tests {
                     panic!("Expected a columnar array")
                 };
                 let ty = array.data_type();
-                assert!(matches!(ty, Timestamp(_, None)));
+                assert!(matches!(ty, Timestamp(_, Some(_))));
             }
         }
 
