@@ -429,6 +429,15 @@ SHOW datafusion.format.datetime_format
 ----
 datafusion.format.datetime_format %Y-%m-%dT%H:%M:%S%.f
 
+
+statement error
+SET datafusion.format.datetime_format = "%"
+----
+DataFusion error: Error setting config datafusion.format.datetime_format
+caused by
+Invalid or Unsupported Configuration: Invalid datafusion.format.datetime_format: bad or unsupported format string
+
+
 # timestamp_format
 statement ok
 SET datafusion.format.timestamp_format = '%FT%H:%M:%S'
