@@ -55,8 +55,10 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_physical_plan::SortOrderPushdownResult;
+use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::buffer::BufferExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::replace_children_if_necessary;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::statistics::StatisticsContext;
@@ -95,9 +97,8 @@ impl PhysicalOptimizerRule for PushdownSort {
             return Ok(plan);
         }
 
-        let buffer_capacity = config.execution.sort_pushdown_buffer_capacity;
         with_statistics_context(context, |stats_ctx| {
-            pushdown_sorts(plan, buffer_capacity, stats_ctx)
+            pushdown_sorts(plan, config, stats_ctx)
         })
     }
 
@@ -112,9 +113,10 @@ impl PhysicalOptimizerRule for PushdownSort {
 
 fn pushdown_sorts(
     plan: Arc<dyn ExecutionPlan>,
-    buffer_capacity: usize,
+    config: &ConfigOptions,
     stats_ctx: &StatisticsContext,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let buffer_capacity = config.execution.sort_pushdown_buffer_capacity;
     // Use transform_down to find and optimize all SortExec nodes (including nested ones)
     // Also handles SPM → SortExec pattern to insert BufferExec when sort is eliminated
     plan.transform_down(|plan: Arc<dyn ExecutionPlan>| {
@@ -177,7 +179,28 @@ fn pushdown_sorts(
             }
         }
 
-        // Pattern 2: Standalone SortExec (no SPM parent)
+        // Pattern 2: Ungrouped single-column MIN/MAX AggregateExec.
+        // Push down an inexact sort hint so the scan visits files and row groups
+        // with the largest (or smallest) values first for early dynamic filter
+        // pruning, without buffering row groups to reverse individual rows.
+        if config.optimizer.enable_dynamic_filter_pushdown
+            && config.optimizer.enable_aggregate_dynamic_filter_pushdown
+            && let Some(agg) = plan.downcast_ref::<AggregateExec>()
+            && let Some(sort_expr) = agg.dynamic_filter_sort_order()
+            && !input_has_fetch(agg.input())?
+        {
+            match agg.input().try_pushdown_sort_inexact(&[sort_expr])? {
+                SortOrderPushdownResult::Exact { inner }
+                | SortOrderPushdownResult::Inexact { inner } => {
+                    let new_agg =
+                        replace_children_if_necessary(Arc::clone(&plan), vec![inner])?;
+                    return Ok(Transformed::yes(new_agg));
+                }
+                SortOrderPushdownResult::Unsupported => {}
+            }
+        }
+
+        // Pattern 3: Standalone SortExec (no SPM parent)
         let Some(sort_exec) = plan.downcast_ref::<SortExec>() else {
             return Ok(Transformed::no(plan));
         };

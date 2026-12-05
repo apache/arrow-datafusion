@@ -327,6 +327,18 @@ impl ExecutionPlan for BufferExec {
         })
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.input
+            .try_pushdown_sort_inexact(order)?
+            .try_map(|new_input| {
+                Ok(Arc::new(Self::new(new_input, self.capacity))
+                    as Arc<dyn ExecutionPlan>)
+            })
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,

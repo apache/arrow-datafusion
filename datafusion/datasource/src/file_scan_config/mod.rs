@@ -1198,6 +1198,26 @@ impl DataSource for FileScanConfig {
         }
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
+        let pushdown_result = self
+            .file_source
+            .try_pushdown_sort_inexact(order, &self.eq_properties())?;
+
+        let result = match pushdown_result {
+            SortOrderPushdownResult::Exact { inner }
+            | SortOrderPushdownResult::Inexact { inner } => {
+                self.inexact_pushdown(inner, order)?
+            }
+            SortOrderPushdownResult::Unsupported => {
+                self.try_sort_file_groups_by_statistics(order)?
+            }
+        };
+        Ok(result.into_inexact())
+    }
+
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,

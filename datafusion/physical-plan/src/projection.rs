@@ -293,6 +293,43 @@ impl ProjectionExec {
     fn overrides_metadata(&self) -> bool {
         self.overrides_metadata
     }
+
+    fn remap_sort_order(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<Option<Vec<PhysicalSortExpr>>> {
+        let mut child_order = Vec::with_capacity(order.len());
+        for sort_expr in order {
+            let mut can_pushdown = true;
+            let transformed = Arc::clone(&sort_expr.expr).transform(|expr| {
+                if let Some(col) = expr.downcast_ref::<Column>() {
+                    if col.index() >= self.expr().len() {
+                        can_pushdown = false;
+                        return Ok(Transformed::no(expr));
+                    }
+                    let proj_expr = &self.expr()[col.index()];
+                    if let Some(child_col) = proj_expr.expr.downcast_ref::<Column>() {
+                        Ok(Transformed::yes(Arc::new(child_col.clone()) as _))
+                    } else {
+                        can_pushdown = false;
+                        Ok(Transformed::no(expr))
+                    }
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })?;
+
+            if !can_pushdown {
+                return Ok(None);
+            }
+
+            child_order.push(PhysicalSortExpr {
+                expr: transformed.data,
+                options: sort_expr.options,
+            });
+        }
+        Ok(Some(child_order))
+    }
 }
 
 impl DisplayAs for ProjectionExec {
@@ -561,66 +598,28 @@ impl ExecutionPlan for ProjectionExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        let child = self.input();
-        let mut child_order = Vec::with_capacity(order.len());
+        let Some(child_order) = self.remap_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        self.input()
+            .try_pushdown_sort(&child_order)?
+            .try_map(|inner| {
+                replace_children_if_necessary(Arc::new(self.clone()), vec![inner])
+            })
+    }
 
-        // Check and transform sort expressions
-        for sort_expr in order {
-            // Recursively transform the expression
-            let mut can_pushdown = true;
-            let transformed = Arc::clone(&sort_expr.expr).transform(|expr| {
-                if let Some(col) = expr.downcast_ref::<Column>() {
-                    // Check if column index is valid.
-                    // This should always be true but fail gracefully if it's not.
-                    if col.index() >= self.expr().len() {
-                        can_pushdown = false;
-                        return Ok(Transformed::no(expr));
-                    }
-
-                    let proj_expr = &self.expr()[col.index()];
-
-                    // Check if projection expression is a simple column
-                    // We cannot push down order by clauses that depend on
-                    // projected computations as they would have nothing to reference.
-                    if let Some(child_col) = proj_expr.expr.downcast_ref::<Column>() {
-                        // Replace with the child column
-                        Ok(Transformed::yes(Arc::new(child_col.clone()) as _))
-                    } else {
-                        // Projection involves computation, cannot push down
-                        can_pushdown = false;
-                        Ok(Transformed::no(expr))
-                    }
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            })?;
-
-            if !can_pushdown {
-                return Ok(SortOrderPushdownResult::Unsupported);
-            }
-
-            child_order.push(PhysicalSortExpr {
-                expr: transformed.data,
-                options: sort_expr.options,
-            });
-        }
-
-        // Recursively push down to child node
-        match child.try_pushdown_sort(&child_order)? {
-            SortOrderPushdownResult::Exact { inner } => {
-                let new_exec =
-                    replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
-                Ok(SortOrderPushdownResult::Exact { inner: new_exec })
-            }
-            SortOrderPushdownResult::Inexact { inner } => {
-                let new_exec =
-                    replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
-                Ok(SortOrderPushdownResult::Inexact { inner: new_exec })
-            }
-            SortOrderPushdownResult::Unsupported => {
-                Ok(SortOrderPushdownResult::Unsupported)
-            }
-        }
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let Some(child_order) = self.remap_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        self.input()
+            .try_pushdown_sort_inexact(&child_order)?
+            .try_map(|inner| {
+                replace_children_if_necessary(Arc::new(self.clone()), vec![inner])
+            })
     }
 
     #[cfg(feature = "proto")]

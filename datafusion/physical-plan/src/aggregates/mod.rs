@@ -184,7 +184,8 @@ use datafusion_physical_expr::{
 };
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, fmt_sql};
 use datafusion_physical_expr_common::sort_expr::{
-    LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortRequirement,
+    LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
+    PhysicalSortRequirement,
 };
 
 use datafusion_expr::utils::AggregateOrderSensitivity;
@@ -1997,6 +1998,38 @@ impl AggregateExec {
                 accumulator_dyn_filter_info: aggr_dyn_filters,
             }))
         }
+    }
+
+    /// Preferred input sort order for tightening this aggregate's dynamic
+    /// filter early, when it has a single `MIN` or `MAX` column accumulator.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn dynamic_filter_sort_order(&self) -> Option<PhysicalSortExpr> {
+        let dyn_filter = self.dynamic_filter.as_ref()?;
+        let [info] = dyn_filter.accumulator_dyn_filter_info.as_slice() else {
+            return None;
+        };
+        let exprs = self.aggr_expr()[info.aggr_index].expressions();
+        let [arg] = exprs.as_slice() else {
+            return None;
+        };
+        let descending = match info.aggr_type {
+            DynamicFilterAggregateType::Max => true,
+            DynamicFilterAggregateType::Min => false,
+        };
+        Some(PhysicalSortExpr::new(
+            Arc::clone(arg),
+            SortOptions {
+                descending,
+                // MIN/MAX ignore NULLs, so always push NULLs last
+                nulls_first: false,
+            },
+        ))
     }
 
     // Collect column references for the dynamic filter expression from the accumulators.

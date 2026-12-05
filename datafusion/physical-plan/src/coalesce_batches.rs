@@ -307,6 +307,20 @@ impl ExecutionPlan for CoalesceBatchesExec {
         })
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.input
+            .try_pushdown_sort_inexact(order)?
+            .try_map(|new_input| {
+                Ok(Arc::new(
+                    CoalesceBatchesExec::new(new_input, self.target_batch_size)
+                        .with_fetch(self.fetch),
+                ) as Arc<dyn ExecutionPlan>)
+            })
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
