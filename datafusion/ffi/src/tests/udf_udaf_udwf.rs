@@ -8,6 +8,7 @@ use arrow_schema::DataType;
 use datafusion_catalog::TableFunctionImpl;
 use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
+use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     AggregateUDF, ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF,
@@ -175,6 +176,28 @@ impl ScalarUDFImpl for PlacementUDF {
                 "output_ordering requires exactly one input"
             ),
         }
+    }
+
+    fn propagate_constraints(
+        &self,
+        interval: &Interval,
+        inputs: &[&Interval],
+    ) -> datafusion_common::Result<Option<Vec<Interval>>> {
+        if inputs.is_empty() {
+            return datafusion_common::internal_err!(
+                "propagate_constraints requires at least one input"
+            );
+        }
+
+        let mut propagated = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input.intersect(interval)? {
+                Some(narrowed) => propagated.push(narrowed),
+                None => return Ok(None),
+            }
+        }
+
+        Ok(Some(propagated))
     }
 }
 
