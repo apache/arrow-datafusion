@@ -29,12 +29,14 @@ use super::simulated_object_store::{
 // shows up in help files)
 #[derive(Debug, Args, Clone)]
 pub struct CommonOpt {
-    /// Number of iterations of each test run. With --max-time, the minimum number of iterations
+    /// Number of recorded iterations of each test run, after one discarded warm-up iteration.
+    /// With --max-time, the minimum number of iterations
     #[arg(short = 'i', long = "iterations", default_value = "3", env)]
     pub iterations: usize,
 
     /// Run each query adaptively for up to this many seconds: keep iterating after --iterations
-    /// until the median converges to --target-precision or --max-iterations is reached
+    /// until the median converges to --target-precision or --max-iterations is reached. The budget
+    /// does not include the warm-up iteration
     #[arg(long = "max-time", env)]
     pub max_time: Option<f64>,
 

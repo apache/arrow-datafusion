@@ -23,8 +23,9 @@ workspace = true
 [features]
 ci = []
 default = ["mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys", "libmimalloc-sys/extended"]
 snmalloc = ["snmalloc-rs"]
-mimalloc_extended = ["libmimalloc-sys/extended"]
+mimalloc_extended = ["mimalloc"]
 
 [dependencies]
 arrow = { workspace = true }

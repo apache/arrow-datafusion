@@ -16,8 +16,9 @@
 //! baseline and a branch process side by side and alternates their
 //! iterations. See [`Lockstep`].
 //!
-//! There is no warmup. A warmup run of a slow query costs as much as a
-//! measured run, and the convergence check already absorbs a slow first run.
+//! Each query runs one warm-up iteration first, which no statistic or results
+//! file includes. The first iteration of a query allocates memory that later
+//! iterations reuse, so it measures a state that the others do not.
 
 use datafusion_common::instant::Instant;
 use std::fs::{File, OpenOptions};
@@ -39,7 +40,10 @@ const MIN_SAMPLES_FOR_CI: usize = 6;
 /// while let Some(i) = sampler.next_iteration() {
 ///     let start = Instant::now();
 ///     run_query().await?;
-///     sampler.record(start.elapsed());
+///     if !sampler.record(start.elapsed()) {
+///         continue; // the warm-up iteration
+///     }
+///     report(i);
 /// }
 /// ```
 #[derive(Debug)]
@@ -50,6 +54,8 @@ pub struct Sampler {
     lockstep: Option<&'static Mutex<Lockstep>>,
     started: Instant,
     samples: Vec<f64>,
+    /// Whether the warm-up iteration ran.
+    warmed_up: bool,
     /// In lockstep mode, whether the orchestrator ended this query with
     /// `stop`. A sampler dropped before that belongs to a failed query.
     stopped: bool,
@@ -62,7 +68,7 @@ struct Adaptive {
 }
 
 impl Sampler {
-    /// A sampler that runs exactly `iterations` times.
+    /// A sampler that runs exactly `iterations` measured times.
     pub fn fixed(iterations: usize) -> Self {
         Self {
             min_iterations: iterations,
@@ -71,6 +77,7 @@ impl Sampler {
             lockstep: None,
             started: Instant::now(),
             samples: Vec::with_capacity(iterations),
+            warmed_up: false,
             stopped: false,
         }
     }
@@ -95,6 +102,7 @@ impl Sampler {
             lockstep: None,
             started: Instant::now(),
             samples: vec![],
+            warmed_up: false,
             stopped: false,
         }
     }
@@ -109,17 +117,22 @@ impl Sampler {
             lockstep: Some(lockstep),
             started: Instant::now(),
             samples: vec![],
+            warmed_up: false,
             stopped: false,
         }
     }
 
-    /// Returns the index of the next iteration to run, or `None` to stop.
+    /// Returns the index of the next measured iteration to run, or `None` to
+    /// stop. The warm-up iteration gets the same index as the first measured one.
     pub fn next_iteration(&mut self) -> Option<usize> {
         let n = self.samples.len();
         if let Some(lockstep) = self.lockstep {
             let run = lockstep.lock().expect("lockstep poisoned").ask();
             self.stopped = !run;
             return run.then_some(n);
+        }
+        if !self.warmed_up {
+            return (self.max_iterations > 0).then_some(0);
         }
         if n == 0 {
             self.started = Instant::now();
@@ -141,12 +154,19 @@ impl Sampler {
     }
 
     /// Records the duration of the iteration that [`Self::next_iteration`]
-    /// last returned.
-    pub fn record(&mut self, elapsed: Duration) {
-        self.samples.push(elapsed.as_secs_f64());
+    /// last returned. Returns `false` for the warm-up iteration, which the
+    /// caller must not report.
+    #[must_use = "the caller must skip the warm-up iteration"]
+    pub fn record(&mut self, elapsed: Duration) -> bool {
         if let Some(lockstep) = self.lockstep {
             lockstep.lock().expect("lockstep poisoned").report(elapsed);
         }
+        if !self.warmed_up {
+            self.warmed_up = true;
+            return false;
+        }
+        self.samples.push(elapsed.as_secs_f64());
+        true
     }
 }
 
@@ -173,6 +193,9 @@ impl Drop for Sampler {
 /// | orchestrator → process | `run` / `stop` | Run it, or end the current query.      |
 /// | process → orchestrator | `elapsed <s>`  | The iteration took `<s>` seconds.      |
 /// | process → orchestrator | `failed`       | The query failed. The process moved on. |
+///
+/// The first iteration of each query is a warm-up. The process runs and reports
+/// it like any other, and neither side uses its time.
 ///
 /// A process sends `failed` in place of `elapsed` or `ready` when the query
 /// returns an error. A query can fail before its first `ready`. After `stop` or
@@ -268,7 +291,7 @@ mod tests {
 
     fn run(sampler: &mut Sampler, mut duration: impl FnMut(usize) -> f64) -> usize {
         while let Some(i) = sampler.next_iteration() {
-            sampler.record(Duration::from_secs_f64(duration(i)));
+            let _ = sampler.record(Duration::from_secs_f64(duration(i)));
         }
         sampler.samples.len()
     }
@@ -277,6 +300,19 @@ mod tests {
     fn fixed_runs_exact_count() {
         assert_eq!(run(&mut Sampler::fixed(5), |_| 1.0), 5);
         assert_eq!(run(&mut Sampler::fixed(0), |_| 1.0), 0);
+    }
+
+    #[test]
+    fn warm_up_is_not_recorded() {
+        let mut sampler = Sampler::fixed(2);
+        let mut kept = vec![];
+        while let Some(i) = sampler.next_iteration() {
+            if sampler.record(Duration::from_secs(10 - kept.len() as u64)) {
+                kept.push(i);
+            }
+        }
+        assert_eq!(kept, [0, 1]);
+        assert_eq!(sampler.samples, [10.0, 9.0]);
     }
 
     #[test]

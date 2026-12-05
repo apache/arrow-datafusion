@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# https://github.com/apache/datafusion/issues/27323
+#
+# A streaming window over a file sorted by k reads an order-preserving hash
+# repartition, which merges what each input sends to its output partition.
+# Each output partition must hold only its own rows. Otherwise every merge is
+# charged for the rows and strings of all output partitions, and runs out of
+# memory under the limit below.
+
+statement ok
+SET datafusion.execution.target_partitions = 8
+
+# Split the row groups of the small file into 8 scan partitions, so that the
+# merge has several inputs
+statement ok
+SET datafusion.optimizer.repartition_file_min_size = 1024
+
+# Merge the sorted inputs instead of sorting again
+statement ok
+SET datafusion.optimizer.prefer_existing_sort = true
+
+query I
+COPY (
+  SELECT value % 100 AS k, repeat('x', 100) || value::varchar AS s
+  FROM generate_series(1, 50000)
+  ORDER BY k
+)
+TO 'test_files/scratch/repartition_preserve_order_memory/data.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '8192');
+----
+50000
+
+statement ok
+CREATE EXTERNAL TABLE t
+STORED AS PARQUET
+LOCATION 'test_files/scratch/repartition_preserve_order_memory/data.parquet'
+WITH ORDER (k ASC);
+
+query TT
+EXPLAIN SELECT max(rn), max(length(s)) FROM (
+  SELECT s, row_number() OVER (PARTITION BY k ORDER BY k) AS rn FROM t
+)
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(rn), max(character_length(t.s) AS length(t.s))]]
+02)--Projection: t.s, row_number() PARTITION BY [t.k] ORDER BY [t.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [t.k] ORDER BY [t.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------TableScan: t projection=[k, s]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[max(rn), max(length(t.s))]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[max(rn), max(length(t.s))]
+04)------ProjectionExec: expr=[s@1 as s, row_number() PARTITION BY [t.k] ORDER BY [t.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn]
+05)--------BoundedWindowAggExec: wdw=[row_number() PARTITION BY [t.k] ORDER BY [t.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [t.k] ORDER BY [t.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+06)----------RepartitionExec: partitioning=Hash([k@0], 8), input_partitions=8, preserve_order=true, sort_exprs=k@0 ASC NULLS LAST
+07)------------DataSourceExec: file_groups={8 groups: <slt:ignore>
+
+statement ok
+SET datafusion.runtime.memory_limit = '20M'
+
+query II
+SELECT max(rn), max(length(s)) FROM (
+  SELECT s, row_number() OVER (PARTITION BY k ORDER BY k) AS rn FROM t
+)
+----
+500 105
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+DROP TABLE t
+
+statement ok
+SET datafusion.execution.target_partitions = 4
+
+statement ok
+RESET datafusion.optimizer.repartition_file_min_size
+
+statement ok
+RESET datafusion.optimizer.prefer_existing_sort
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema

@@ -221,6 +221,7 @@ pub fn name_to_op(name: &str) -> Option<Operator> {
         "str_concat" => Some(Operator::StringConcat),
         "at_arrow" => Some(Operator::AtArrow),
         "arrow_at" => Some(Operator::ArrowAt),
+        "overlap" => Some(Operator::Overlap),
         "bitwise_xor" => Some(Operator::BitwiseXor),
         // `shift_left` / `shift_right` are the names used by Substrait's
         // functions_arithmetic.yaml. The `bitwise_*` names are what DataFusion's

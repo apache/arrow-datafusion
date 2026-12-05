@@ -92,7 +92,9 @@ impl RunOpt {
         let mut sampler = self.common.sampler();
         while let Some(i) = sampler.next_iteration() {
             let elapsed = run_test(self.wait_time, Arc::clone(&store))?;
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             let ms = elapsed.as_secs_f64() * 1000.0;
             println!("Iteration {i} cancelled in {ms} ms");
             rundata.write_iter(elapsed, 0);
