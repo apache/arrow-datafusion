@@ -10,6 +10,8 @@ cd "${SCRIPT_DIR}"
 
 rm -rf build 2> /dev/null
 
+python3 -m unittest test_rustdoc_trim.py
+
 # Keep the workspace dependency graph in sync with the codebase.
 scripts/generate_dependency_graph.sh
 

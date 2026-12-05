@@ -2,46 +2,55 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-import re
-from sphinx.application import Sphinx
+from __future__ import annotations
 
-# Regex pattern to match Rust code blocks in Markdown
-RUST_CODE_BLOCK_PATTERN = re.compile(r"```rust(?:,ignore)?\s*(.*?)```", re.DOTALL)
+from typing import TYPE_CHECKING
 
+from docutils import nodes
 
-def remove_hashtag_lines_in_rust_blocks(markdown_content):
-    """
-    Removes lines starting with '# ' in Rust code blocks within a Markdown string.
-    """
-
-    def _process_code_block(match):
-        # Extract the code block content
-        code_block_content = match.group(1).strip()
-
-        # Remove lines starting with '#'
-        modified_code_block = "\n".join(
-            line
-            for line in code_block_content.splitlines()
-            if (not line.lstrip().startswith("# ")) and line.strip() != "#"
-        )
-
-        # Return the modified code block wrapped in triple backticks
-        return f"```rust\n{modified_code_block}\n```"
-
-    # Replace all Rust code blocks using the _process_code_block function
-    return RUST_CODE_BLOCK_PATTERN.sub(_process_code_block, markdown_content)
+if TYPE_CHECKING:
+    from sphinx.application import Sphinx
 
 
-def process_source_file(app: Sphinx, docname: str, source: list[str]):
-    original_content = source[0]
-    # Remove lines starting with '#' in Rust code blocks
-    modified_content = remove_hashtag_lines_in_rust_blocks(original_content)
-    source[0] = modified_content
+def _is_rust_language(language: str) -> bool:
+    return language == "rust" or language.startswith("rust,")
 
 
-def setup(app: Sphinx):
-    app.connect("source-read", process_source_file)
-    return dict(
-        parallel_read_safe=True,
-        parallel_write_safe=True,
-    )
+def trim_rustdoc_code(code: str) -> str:
+    """Strip hidden `#` lines and unescape `##` lines following rustdoc rules."""
+    kept: list[str] = []
+    for line in code.split("\n"):
+        stripped = line.lstrip(" \t")
+        if stripped == "#" or stripped.startswith("# "):
+            continue
+        if stripped.startswith("##"):
+            indent_len = len(line) - len(stripped)
+            kept.append(f"{line[:indent_len]}{stripped[1:]}")
+        else:
+            kept.append(line)
+
+    start = 0
+    while start < len(kept) and not kept[start].strip():
+        start += 1
+    end = len(kept)
+    while end > start and not kept[end - 1].strip():
+        end -= 1
+    return "\n".join(kept[start:end])
+
+
+def process_doctree(app: Sphinx, doctree: nodes.document) -> None:
+    for node in doctree.findall(nodes.literal_block):
+        if _is_rust_language(node.get("language", "")):
+            trimmed = trim_rustdoc_code(node.astext())
+            node["language"] = "rust"
+            # Sphinx skips Pygments highlighting when rawsource != astext().
+            node.rawsource = trimmed
+            node[:] = [nodes.Text(trimmed)]
+
+
+def setup(app: Sphinx) -> dict[str, bool]:
+    app.connect("doctree-read", process_doctree)
+    return {
+        "parallel_read_safe": True,
+        "parallel_write_safe": True,
+    }
