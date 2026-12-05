@@ -1163,48 +1163,47 @@ impl MetadataLoadedParquetOpen {
         // Additionally, if any casts were inserted we can move casts from the column to the literal side:
         // `CAST(col AS INT) = 5` can become `col = CAST(5 AS <col type>)`, which can be evaluated statically.
         //
-        // When the schemas are identical and there is no predicate, the
-        // rewriter is a no-op: column indices already match (partition
-        // columns are appended after file columns in the table schema),
-        // types are the same, and there are no missing columns. Skip the
-        // tree walk entirely in that case.
-        let needs_rewrite = prepared.predicate.is_some()
-            || prepared.logical_file_schema != physical_file_schema;
-        if needs_rewrite {
-            // When virtual columns are requested, augment the logical and
-            // physical schemas passed to the rewriter/simplifier with those
-            // fields. The rewriter identity-rewrites references found in both
-            // schemas, keeping virtual-column references as `Column` rather
-            // than replacing them with null literals; the simplifier needs
-            // them present so it can resolve their data types while walking
-            // expression trees. We keep `physical_file_schema` itself as the
-            // pure file schema so downstream predicate pushdown, pruning, and
-            // row filter construction stay unaffected.
-            let (logical_for_rewrite, physical_for_rewrite) =
-                if let Some(state) = prepared.virtual_state.as_ref() {
-                    (
-                        Arc::clone(&state.logical_schema_with_virtual),
-                        append_fields(&physical_file_schema, &state.virtual_columns),
-                    )
-                } else {
-                    (
-                        Arc::clone(&prepared.logical_file_schema),
-                        Arc::clone(&physical_file_schema),
-                    )
-                };
-            let rewriter = prepared.expr_adapter_factory.create(
-                Arc::clone(&logical_for_rewrite),
-                Arc::clone(&physical_for_rewrite),
-            )?;
-            let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
-            prepared.predicate = prepared
-                .predicate
-                .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
-                .transpose()?;
-            prepared.projection = prepared
-                .projection
-                .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
-        }
+        // When virtual columns are requested, augment the logical and
+        // physical schemas passed to the rewriter/simplifier with those
+        // fields. The rewriter identity-rewrites references found in both
+        // schemas, keeping virtual-column references as `Column` rather
+        // than replacing them with null literals; the simplifier needs
+        // them present so it can resolve their data types while walking
+        // expression trees. We keep `physical_file_schema` itself as the
+        // pure file schema so downstream predicate pushdown, pruning, and
+        // row filter construction stay unaffected.
+        let (logical_for_rewrite, physical_for_rewrite) =
+            if let Some(state) = prepared.virtual_state.as_ref() {
+                (
+                    Arc::clone(&state.logical_schema_with_virtual),
+                    append_fields(&physical_file_schema, &state.virtual_columns),
+                )
+            } else {
+                (
+                    Arc::clone(&prepared.logical_file_schema),
+                    Arc::clone(&physical_file_schema),
+                )
+            };
+        // The adapter always runs: a custom adapter may rewrite expressions
+        // even when the schemas match. The default adapter returns its input
+        // unchanged in that case, so the projection skips the simplifier.
+        let rewriter = prepared.expr_adapter_factory.create(
+            Arc::clone(&logical_for_rewrite),
+            Arc::clone(&physical_for_rewrite),
+        )?;
+        let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
+        prepared.predicate = prepared
+            .predicate
+            .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
+            .transpose()?;
+        prepared.projection = prepared.projection.try_map_exprs(|p| {
+            let rewritten = rewriter.rewrite(Arc::clone(&p))?;
+            if Arc::ptr_eq(&rewritten, &p) {
+                Ok(rewritten)
+            } else {
+                simplifier.simplify(rewritten)
+            }
+        })?;
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
         // The physical schema is only known here, so this is the first point
@@ -2192,6 +2191,7 @@ mod test {
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use bytes::{BufMut, BytesMut};
     use datafusion_common::DataFusionError;
+    use datafusion_common::tree_node::{Transformed, TransformedResult};
     use datafusion_common::{
         ColumnStatistics, ScalarValue, Statistics, assert_contains, internal_err,
         stats::Precision,
@@ -2206,16 +2206,18 @@ mod test {
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_execution::memory_pool::GreedyMemoryPool;
     use datafusion_execution::object_store::ObjectStoreUrl;
+    use datafusion_expr::Operator;
     use datafusion_expr::{Expr, col, lit};
     use datafusion_functions::core::expr_fn::get_field;
     use datafusion_physical_expr::{
         PhysicalExpr,
-        expressions::{Column, DynamicFilterPhysicalExpr, Literal},
+        expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal},
         planner::logical2physical,
         projection::ProjectionExprs,
     };
     use datafusion_physical_expr_adapter::{
-        DefaultPhysicalExprAdapterFactory, replace_columns_with_literals,
+        DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        replace_columns_with_literals,
     };
     use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
     use datafusion_pruning::MAX_IN_LIST_SIZE;
@@ -2268,6 +2270,7 @@ mod test {
         reverse_rows: bool,
         memory_pool: Option<Arc<dyn MemoryPool>>,
         preserve_order: bool,
+        expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
     }
 
     #[test]
@@ -2490,6 +2493,7 @@ mod test {
                 reverse_rows: false,
                 memory_pool: None,
                 preserve_order: false,
+                expr_adapter_factory: None,
             }
         }
 
@@ -2530,6 +2534,16 @@ mod test {
         /// schema only.
         fn with_projection(mut self, projection: ProjectionExprs) -> Self {
             self.projection = Some(projection);
+            self
+        }
+
+        /// Set the expression adapter factory. Defaults to
+        /// [`DefaultPhysicalExprAdapterFactory`].
+        fn with_expr_adapter_factory(
+            mut self,
+            factory: Arc<dyn PhysicalExprAdapterFactory>,
+        ) -> Self {
+            self.expr_adapter_factory = Some(factory);
             self
         }
 
@@ -2705,7 +2719,9 @@ mod test {
                 coerce_int96_tz: None,
                 #[cfg(feature = "parquet_encryption")]
                 file_decryption_properties: None,
-                expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
+                expr_adapter_factory: self
+                    .expr_adapter_factory
+                    .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
                 #[cfg(feature = "parquet_encryption")]
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
@@ -3263,6 +3279,68 @@ mod test {
             assert_eq!(rows, 2);
             assert_eq!(bytes_processed(&metrics), data_len);
         }
+    }
+
+    /// Adds one to every `Int32` column reference.
+    #[derive(Debug)]
+    struct AddOneAdapterFactory;
+
+    #[derive(Debug)]
+    struct AddOneAdapter;
+
+    impl PhysicalExprAdapterFactory for AddOneAdapterFactory {
+        fn create(
+            &self,
+            _logical_file_schema: SchemaRef,
+            _physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            Ok(Arc::new(AddOneAdapter))
+        }
+
+        fn is_equivalent_to_default(&self) -> bool {
+            false
+        }
+    }
+
+    impl PhysicalExprAdapter for AddOneAdapter {
+        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+            expr.transform(|e| {
+                if e.downcast_ref::<Column>().is_some() {
+                    let one = Arc::new(Literal::new(ScalarValue::Int32(Some(1))));
+                    return Ok(Transformed::yes(Arc::new(BinaryExpr::new(
+                        e,
+                        Operator::Plus,
+                        one,
+                    ))
+                        as Arc<dyn PhysicalExpr>));
+                }
+                Ok(Transformed::no(e))
+            })
+            .data()
+        }
+    }
+
+    /// A custom adapter rewrites the projection even when the file schema
+    /// matches the table schema and the scan has no predicate.
+    #[tokio::test]
+    async fn test_custom_adapter_rewrites_projection_without_predicate() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(batch.schema())
+            .with_projection_indices(&[0])
+            .with_expr_adapter_factory(Arc::new(AddOneAdapterFactory))
+            .build();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let stream = open_file(&opener, file).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 4]);
     }
 
     #[tokio::test]
