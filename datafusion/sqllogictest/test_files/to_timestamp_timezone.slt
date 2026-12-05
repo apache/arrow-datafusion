@@ -238,3 +238,33 @@ Date32 2020-09-08
 ## Reset timezone for other tests
 statement ok
 RESET datafusion.execution.time_zone
+
+## GH-28016: without an execution timezone, timezone-aware inputs keep their timezone
+query TTTTT
+SELECT
+  arrow_typeof(to_timestamp(t)),
+  arrow_typeof(to_timestamp_seconds(t)),
+  arrow_typeof(to_timestamp_millis(t)),
+  arrow_typeof(to_timestamp_micros(t)),
+  arrow_typeof(to_timestamp_nanos(t))
+FROM (SELECT arrow_cast(0, 'Timestamp(Nanosecond, Some("UTC"))') AS t);
+----
+Timestamp(ns, "UTC") Timestamp(s, "UTC") Timestamp(ms, "UTC") Timestamp(µs, "UTC") Timestamp(ns, "UTC")
+
+query T
+SELECT CAST(to_timestamp(arrow_cast(0, 'Timestamp(Nanosecond, Some("UTC"))')) AS VARCHAR);
+----
+1970-01-01T00:00:00Z
+
+## An execution timezone converts timezone-aware inputs to it
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+query TP
+SELECT arrow_typeof(to_timestamp_millis(t)), to_timestamp_millis(t)
+FROM (SELECT arrow_cast(0, 'Timestamp(Nanosecond, Some("UTC"))') AS t);
+----
+Timestamp(ms, "America/New_York") 1969-12-31T19:00:00-05:00
+
+statement ok
+RESET datafusion.execution.time_zone
