@@ -1773,6 +1773,7 @@ mod tests {
         ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, TableScan,
         TableSource, TableType, UserDefinedLogicalNodeCore, Volatility,
         WindowFunctionDefinition, col, exists, in_list, in_subquery, lit, out_ref_col,
+        scalar_subquery,
     };
 
     use crate::OptimizerContext;
@@ -5047,6 +5048,202 @@ mod tests {
         Filter: test.a > Int64(10)
           Sort: test.a ASC NULLS FIRST, fetch=5
             TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn push_down_inner_join_on_correlated_exists_right() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+            .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t2.a")))?
+            .project(vec![col("t3.a")])?
+            .build()?;
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(
+                t2,
+                JoinType::Inner,
+                (vec!["t1.a"], vec!["t2.a"]),
+                Some(exists(Arc::new(subquery))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: t1.a = t2.a
+          TableScan: t1
+          TableScan: t2, full_filters=[EXISTS (<subquery>)]
+            Subquery:
+              Projection: t3.a
+                TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
+        "
+        )
+    }
+
+    #[test]
+    fn push_down_outer_join_on_correlated_exists_preserved_side() -> Result<()> {
+        let build_plan = |join_type: JoinType, outer_col: &str| -> Result<LogicalPlan> {
+            let t1 = test_table_scan_with_name("t1")?;
+            let t2 = test_table_scan_with_name("t2")?;
+            let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+                .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, outer_col)))?
+                .project(vec![col("t3.a")])?
+                .build()?;
+
+            LogicalPlanBuilder::from(t1)
+                .join(
+                    t2,
+                    join_type,
+                    (vec!["t1.a"], vec!["t2.a"]),
+                    Some(exists(Arc::new(subquery))),
+                )?
+                .build()
+        };
+
+        assert_optimized_plan_equal!(
+            build_plan(JoinType::Left, "t1.a")?,
+            @r"
+        Left Join: t1.a = t2.a Filter: EXISTS (<subquery>)
+          Subquery:
+            Projection: t3.a
+              TableScan: t3, full_filters=[t3.a = outer_ref(t1.a)]
+          TableScan: t1
+          TableScan: t2
+        "
+        )?;
+
+        assert_optimized_plan_equal!(
+            build_plan(JoinType::Right, "t2.a")?,
+            @r"
+        Right Join: t1.a = t2.a Filter: EXISTS (<subquery>)
+          Subquery:
+            Projection: t3.a
+              TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
+          TableScan: t1
+          TableScan: t2
+        "
+        )
+    }
+
+    #[test]
+    fn push_down_inner_join_on_or_with_correlated_exists_right() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+            .filter(col("t3.a").eq(out_ref_col(DataType::UInt32, "t2.a")))?
+            .project(vec![col("t3.a")])?
+            .build()?;
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(
+                t2,
+                JoinType::Inner,
+                (vec!["t1.a"], vec!["t2.a"]),
+                Some(col("t1.b").eq(lit(1u32)).or(exists(Arc::new(subquery)))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: t1.a = t2.a Filter: t1.b = UInt32(1) OR EXISTS (<subquery>)
+          Subquery:
+            Projection: t3.a
+              TableScan: t3, full_filters=[t3.a = outer_ref(t2.a)]
+          TableScan: t1
+          TableScan: t2
+        "
+        )
+    }
+
+    #[test]
+    fn push_down_inner_join_on_top_level_outer_ref() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(
+                t2,
+                JoinType::Inner,
+                (vec!["t1.a"], vec!["t2.a"]),
+                Some(col("t1.b").eq(out_ref_col(DataType::UInt32, "t0.b"))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: t1.a = t2.a
+          TableScan: t1, full_filters=[t1.b = outer_ref(t0.b)]
+          TableScan: t2
+        "
+        )
+    }
+
+    #[test]
+    fn push_down_inner_join_on_correlated_exists_both_sides() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+            .filter(
+                col("t3.a")
+                    .eq(out_ref_col(DataType::UInt32, "t1.a"))
+                    .and(col("t3.b").eq(out_ref_col(DataType::UInt32, "t2.b"))),
+            )?
+            .project(vec![col("t3.a")])?
+            .build()?;
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(
+                t2,
+                JoinType::Inner,
+                (vec!["t1.a"], vec!["t2.a"]),
+                Some(exists(Arc::new(subquery))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: t1.a = t2.a Filter: EXISTS (<subquery>)
+          Subquery:
+            Projection: t3.a
+              TableScan: t3, full_filters=[t3.a = outer_ref(t1.a), t3.b = outer_ref(t2.b)]
+          TableScan: t1
+          TableScan: t2
+        "
+        )
+    }
+
+    #[test]
+    fn infer_join_predicates_does_not_push_correlated_subquery_to_other_side()
+    -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+            .filter(col("t3.b").eq(out_ref_col(DataType::UInt32, "t1.b")))?
+            .aggregate(Vec::<Expr>::new(), vec![count(col("t3.a"))])?
+            .build()?;
+        let scalar_sq = scalar_subquery(Arc::new(subquery));
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(t2, JoinType::Inner, (vec!["t1.a"], vec!["t2.a"]), None)?
+            .filter(col("t1.a").eq(scalar_sq))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: t1.a = t2.a
+          Filter: t1.a = (<subquery>)
+            Subquery:
+              Aggregate: groupBy=[[]], aggr=[[count(t3.a)]]
+                TableScan: t3, full_filters=[t3.b = outer_ref(t1.b)]
+            TableScan: t1
+          TableScan: t2
         "
         )
     }
