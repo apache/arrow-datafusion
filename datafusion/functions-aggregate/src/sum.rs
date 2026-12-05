@@ -21,7 +21,9 @@ use datafusion_common::types::{
     NativeType, logical_float64, logical_int8, logical_int16, logical_int32,
     logical_int64, logical_uint8, logical_uint16, logical_uint32, logical_uint64,
 };
-use datafusion_common::{HashMap, Result, ScalarValue, exec_err, not_impl_err};
+use datafusion_common::{
+    ColumnStatistics, HashMap, Result, ScalarValue, exec_err, not_impl_err,
+};
 use datafusion_expr::expr::AggregateFunction;
 use datafusion_expr::expr_fn::cast;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -454,6 +456,75 @@ impl AggregateUDFImpl for Sum {
             val.cast_to(statistics_args.return_type).ok()
         }
     }
+
+    fn grouped_statistics(
+        &self,
+        input: &ColumnStatistics,
+        input_rows: Precision<usize>,
+        return_type: &DataType,
+        merging: bool,
+    ) -> Option<ColumnStatistics> {
+        let scale = match return_type {
+            DataType::Int64 | DataType::UInt64 => 0,
+            DataType::Decimal32(_, scale)
+            | DataType::Decimal64(_, scale)
+            | DataType::Decimal128(_, scale)
+            | DataType::Decimal256(_, scale) => *scale,
+            _ => return None,
+        };
+        let min = match &input.min_value {
+            Precision::Exact(value) => value,
+            Precision::Inexact(value) if merging => value,
+            _ => return None,
+        }
+        .cast_to(return_type)
+        .ok()?;
+        let zero = ScalarValue::new_zero(return_type).ok()?;
+        if min.is_null() || min < zero {
+            return None;
+        }
+        let total = if merging || matches!(input.sum_value, Precision::Exact(_)) {
+            input.sum_value.get_value()?.cast_to(return_type).ok()?
+        } else {
+            let (Precision::Exact(rows), Precision::Exact(max)) =
+                (input_rows, &input.max_value)
+            else {
+                return None;
+            };
+            let max = max.cast_to(return_type).ok()?;
+            let rows = match input.null_count {
+                Precision::Exact(nulls) => rows.checked_sub(nulls)?,
+                _ => rows,
+            };
+            if rows == 0 {
+                return None;
+            }
+            scale_sum_bound(&max, rows, scale)?
+        };
+        if total.is_null() || total < min || total > ScalarValue::max(return_type)? {
+            return None;
+        }
+
+        // A bound on the total survives merging. Using it as the column maximum
+        // would make interval analysis spread the groups over too wide a range.
+        Some(
+            ColumnStatistics::new_unknown()
+                .with_min_value(Precision::Inexact(min))
+                .with_sum_value(Precision::Inexact(total)),
+        )
+    }
+}
+
+fn scale_sum_bound(value: &ScalarValue, rows: usize, scale: i8) -> Option<ScalarValue> {
+    let wide_type = DataType::Decimal256(DECIMAL256_MAX_PRECISION, scale);
+    let ScalarValue::Decimal256(Some(wide), _, _) = value.cast_to(&wide_type).ok()?
+    else {
+        return None;
+    };
+    let wide = wide.checked_mul(arrow::datatypes::i256::from_i128(rows as i128))?;
+    ScalarValue::Decimal256(Some(wide), DECIMAL256_MAX_PRECISION, scale)
+        .cast_to(&value.data_type())
+        .ok()
 }
 
 /// This accumulator computes SUM incrementally
@@ -814,7 +885,7 @@ mod tests {
         let statistics = datafusion_common::Statistics {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Absent,
-            column_statistics: vec![datafusion_common::ColumnStatistics {
+            column_statistics: vec![ColumnStatistics {
                 sum_value: Precision::Exact(ScalarValue::Int32(Some(10))),
                 ..Default::default()
             }],
@@ -841,7 +912,7 @@ mod tests {
         let statistics = datafusion_common::Statistics {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Absent,
-            column_statistics: vec![datafusion_common::ColumnStatistics {
+            column_statistics: vec![ColumnStatistics {
                 sum_value: Precision::Exact(ScalarValue::Decimal128(Some(12345), 5, 2)),
                 ..Default::default()
             }],
@@ -861,5 +932,46 @@ mod tests {
             Sum::new().value_from_stats(&statistics_args),
             Some(ScalarValue::Decimal128(Some(12345), 15, 2))
         );
+    }
+
+    #[test]
+    fn grouped_sum_statistics_require_nonnegative_values_and_no_overflow() {
+        for (min, max) in [(-1, 10), (1, i64::MAX)] {
+            let input = ColumnStatistics::new_unknown()
+                .with_min_value(Precision::Exact(ScalarValue::from(min)))
+                .with_max_value(Precision::Exact(ScalarValue::from(max)));
+            assert_eq!(
+                Sum::new().grouped_statistics(
+                    &input,
+                    Precision::Exact(2),
+                    &DataType::Int64,
+                    false
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_sum_statistics_prefer_the_exact_total() {
+        let total = ScalarValue::Int64(Some(i64::MAX));
+        let input = ColumnStatistics::new_unknown()
+            .with_min_value(Precision::Exact(ScalarValue::Int64(Some(0))))
+            .with_max_value(Precision::Exact(total.clone()))
+            .with_sum_value(Precision::Exact(total.clone()));
+        let expected = Some(
+            ColumnStatistics::new_unknown()
+                .with_min_value(Precision::Inexact(ScalarValue::Int64(Some(0))))
+                .with_sum_value(Precision::Inexact(total)),
+        );
+        for (input, rows) in [
+            (input.clone(), Precision::Exact(2)),
+            (input.with_max_value(Precision::Absent), Precision::Absent),
+        ] {
+            assert_eq!(
+                Sum::new().grouped_statistics(&input, rows, &DataType::Int64, false),
+                expected,
+            );
+        }
     }
 }

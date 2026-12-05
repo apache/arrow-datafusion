@@ -37,7 +37,7 @@ use crate::{
 };
 
 use arrow::compute::filter_record_batch;
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef, i256};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
@@ -378,10 +378,7 @@ impl FilterExec {
         let input_num_rows = input_stats.num_rows;
         let input_total_byte_size = input_stats.total_byte_size;
 
-        // A column holding each of its values once, as a primary key or unique
-        // constraint says, matches one row per value asked for. No selectivity
-        // expresses that.
-        let match_limit = unique_match_limit(predicate, &input_stats);
+        let (match_limit, tail_limit) = filter_row_limits(predicate, &input_stats);
 
         let (selectivity, num_rows, mut column_statistics) = if is_infeasible {
             // Contradictory predicate: no rows survive.
@@ -420,11 +417,8 @@ impl FilterExec {
                 None
             };
 
-            // Interval analysis gives no selectivity when it cannot tell how
-            // many values of a column in the predicate pass, e.g. for an
-            // aggregate output without min/max, as in `HAVING sum(l_quantity)
-            // > 300` in TPC-H Q18. The heuristic estimate below is used then,
-            // while the analyzed bounds still narrow the column statistics.
+            // Interval analysis can narrow bounds without estimating the
+            // fraction of rows that pass.
             let (interval_selectivity, unestimated_conjuncts) = match analysis_ctx
                 .as_ref()
                 .and_then(|analysis_ctx| analysis_ctx.selectivity)
@@ -434,15 +428,24 @@ impl FilterExec {
             };
             // Treat interval and residual estimates as independent even when
             // both constrain the same column.
-            let selectivity = interval_selectivity
+            let mut selectivity = interval_selectivity
                 * compute_fallback_selectivity(
                     &unestimated_conjuncts,
                     schema,
                     &input_stats,
                     default_selectivity,
                 );
-            let filtered_num_rows =
+            let mut filtered_num_rows =
                 input_num_rows.with_estimated_selectivity(selectivity);
+            if let (Some(limit), Some(&rows), Some(&filtered)) = (
+                tail_limit,
+                input_num_rows.get_value(),
+                filtered_num_rows.get_value(),
+            ) && limit < filtered
+            {
+                filtered_num_rows = Precision::Inexact(limit);
+                selectivity = limit as f64 / rows as f64;
+            }
 
             if let Some(analysis_ctx) = analysis_ctx {
                 let cs = collect_new_statistics(
@@ -1151,27 +1154,72 @@ impl EmbeddedProjection for FilterExec {
     }
 }
 
-/// The most rows a filter can match, when it restricts a column holding each value
-/// once to a fixed set of values: one row per value.
-fn unique_match_limit(
+fn filter_row_limits(
+    predicate: &Arc<dyn PhysicalExpr>,
+    statistics: &Statistics,
+) -> (Option<usize>, Option<usize>) {
+    let mut unique_limit: Option<usize> = None;
+    let mut tail_limit: Option<usize> = None;
+    for expr in split_conjunction(predicate) {
+        if let Some((index, values)) = restricted_column(expr) {
+            if statistics
+                .column_statistics
+                .get(index)
+                .is_some_and(|column| holds_each_value_once(column, &statistics.num_rows))
+            {
+                unique_limit =
+                    Some(unique_limit.map_or(values, |limit| limit.min(values)));
+            }
+        } else if let Some(rows) = positive_tail_row_limit(expr, statistics) {
+            tail_limit = Some(tail_limit.map_or(rows, |limit| limit.min(rows)));
+        }
+    }
+    (unique_limit, tail_limit)
+}
+
+/// Estimate a row cap from the total of a nonnegative column.
+fn positive_tail_row_limit(
     predicate: &Arc<dyn PhysicalExpr>,
     statistics: &Statistics,
 ) -> Option<usize> {
-    let mut limit: Option<usize> = None;
-    for expr in split_conjunction(predicate) {
-        let Some((index, values)) = restricted_column(expr) else {
-            continue;
-        };
-        let holds_once = statistics
-            .column_statistics
-            .get(index)
-            .is_some_and(|column| holds_each_value_once(column, &statistics.num_rows));
-        if !holds_once {
-            continue;
-        }
-        limit = Some(limit.map_or(values, |limit: usize| limit.min(values)));
+    let binary = predicate.downcast_ref::<BinaryExpr>()?;
+    let (column, literal) = match binary.op() {
+        Operator::Gt | Operator::GtEq => (binary.left(), binary.right()),
+        Operator::Lt | Operator::LtEq => (binary.right(), binary.left()),
+        _ => return None,
+    };
+    let column = column.downcast_ref::<Column>()?;
+    let (threshold, scale) =
+        nonnegative_fixed_point(literal.downcast_ref::<Literal>()?.value())?;
+    let stats = statistics.column_statistics.get(column.index())?;
+    nonnegative_fixed_point(stats.min_value.get_value()?)?;
+    let (total, total_scale) = nonnegative_fixed_point(stats.sum_value.get_value()?)?;
+    if total_scale != scale {
+        return None;
     }
-    limit
+    // A strict comparison requires one more unit at the column's scale.
+    let strict = matches!(binary.op(), Operator::Gt | Operator::Lt);
+    let minimum = threshold.checked_add(i256::from(i8::from(strict)))?;
+    usize::try_from(total.checked_div(minimum)?.to_i128()?).ok()
+}
+
+fn nonnegative_fixed_point(value: &ScalarValue) -> Option<(i256, i8)> {
+    let (units, scale) = match *value {
+        ScalarValue::Int8(Some(v)) => (i256::from(v), 0),
+        ScalarValue::Int16(Some(v)) => (i256::from(v), 0),
+        ScalarValue::Int32(Some(v)) => (i256::from(v), 0),
+        ScalarValue::Int64(Some(v)) => (i256::from(v), 0),
+        ScalarValue::UInt8(Some(v)) => (i256::from(i128::from(v)), 0),
+        ScalarValue::UInt16(Some(v)) => (i256::from(i128::from(v)), 0),
+        ScalarValue::UInt32(Some(v)) => (i256::from(i128::from(v)), 0),
+        ScalarValue::UInt64(Some(v)) => (i256::from(i128::from(v)), 0),
+        ScalarValue::Decimal32(Some(v), _, scale) => (i256::from(v), scale),
+        ScalarValue::Decimal64(Some(v), _, scale) => (i256::from(v), scale),
+        ScalarValue::Decimal128(Some(v), _, scale) => (i256::from(v), scale),
+        ScalarValue::Decimal256(Some(v), _, scale) => (v, scale),
+        _ => return None,
+    };
+    (units >= i256::ZERO).then_some((units, scale))
 }
 
 /// The column an expression restricts to a fixed set of values, and how many values
@@ -2155,6 +2203,20 @@ mod tests {
     use crate::test::exec::StatisticsExec;
     use arrow::array::Int32Array;
     use arrow::datatypes::{Field, UnionFields, UnionMode};
+
+    #[test]
+    fn test_filter_statistics_with_widened_integer_total() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let predicate = binary(col("i", &schema)?, Operator::Gt, lit(90i32), &schema)?;
+        let mut input =
+            Statistics::new_unknown(&schema).with_num_rows(Precision::Exact(40));
+        input.column_statistics[0] = ColumnStatistics::new_unknown()
+            .with_min_value(Precision::Exact(ScalarValue::Int32(Some(0))))
+            .with_sum_value(Precision::Exact(ScalarValue::Int64(Some(510))));
+        let output = FilterExec::statistics_helper(&schema, input, &predicate, 20)?;
+        assert_eq!(output.num_rows, Precision::Inexact(5));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_filter_exec_fetch_truncates_within_selected_rows() -> Result<()> {

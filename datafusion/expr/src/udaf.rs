@@ -13,9 +13,10 @@ use std::vec;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 
+use datafusion_common::stats::Precision;
 use datafusion_common::{
-    Result, ScalarValue, Statistics, exec_err, internal_err, metadata::FieldMetadata,
-    not_impl_err,
+    ColumnStatistics, Result, ScalarValue, Statistics, exec_err, internal_err,
+    metadata::FieldMetadata, not_impl_err,
 };
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::operator::Operator;
@@ -866,6 +867,21 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
+    /// Derive aggregate statistics from one column in a plain GROUP BY.
+    ///
+    /// This excludes DISTINCT and FILTER. In multi-stage plans the state must
+    /// have one column with the final value's type. The statistics must apply
+    /// to both outputs. `merging` indicates a state input.
+    fn grouped_statistics(
+        &self,
+        _input: &ColumnStatistics,
+        _input_rows: Precision<usize>,
+        _return_type: &DataType,
+        _merging: bool,
+    ) -> Option<ColumnStatistics> {
+        None
+    }
+
     /// Returns default value of the function given the input is all `null`.
     ///
     /// Most of the aggregate function return Null if input is Null,
@@ -1700,6 +1716,17 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
 
     fn value_from_stats(&self, statistics_args: &StatisticsArgs) -> Option<ScalarValue> {
         self.inner.value_from_stats(statistics_args)
+    }
+
+    fn grouped_statistics(
+        &self,
+        input: &ColumnStatistics,
+        input_rows: Precision<usize>,
+        return_type: &DataType,
+        merging: bool,
+    ) -> Option<ColumnStatistics> {
+        self.inner
+            .grouped_statistics(input, input_rows, return_type, merging)
     }
 
     fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
