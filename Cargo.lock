@@ -1926,6 +1926,7 @@ dependencies = [
  "arrow-select",
  "chrono",
  "criterion",
+ "datafusion-common",
  "foldhash 0.2.0",
  "half",
  "hashbrown 0.17.2",
