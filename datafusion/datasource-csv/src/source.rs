@@ -5,6 +5,7 @@
 //! Execution plan for reading CSV files
 
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
+use datafusion_datasource::pinned_store::pin_store;
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_physical_plan::projection::ProjectionExprs;
 use std::fmt;
@@ -16,7 +17,8 @@ use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::{
-    FileRange, ListingTableUrl, PartitionedFile, TableSchema, as_file_source,
+    FileRange, ListingTableUrl, ObjectVersionType, PartitionedFile, TableSchema,
+    as_file_source,
 };
 
 use arrow::array::RecordBatch;
@@ -557,6 +559,7 @@ pub struct CsvOpener {
     object_store: Arc<dyn ObjectStore>,
     partition_index: usize,
     expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
+    object_version_type: Option<ObjectVersionType>,
 }
 
 impl CsvOpener {
@@ -572,6 +575,7 @@ impl CsvOpener {
             object_store,
             partition_index: 0,
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
+            object_version_type: None,
         }
     }
 
@@ -614,6 +618,7 @@ impl FileSource for CsvSource {
             object_store,
             partition_index,
             expr_adapter_factory,
+            object_version_type: base_config.object_version_type,
         }) as Arc<dyn FileOpener>;
         opener = ProjectionOpener::try_new(
             self.projection.clone(),
@@ -779,7 +784,11 @@ impl FileOpener for CsvOpener {
             );
         }
 
-        let store = Arc::clone(&self.object_store);
+        let store = pin_store(
+            &self.object_store,
+            self.object_version_type,
+            &partitioned_file.object_meta,
+        )?;
         let line_end = self.config.terminator().unwrap_or(b'\n');
 
         let baseline_metrics =

@@ -573,7 +573,10 @@ impl FileSource for ParquetSource {
 
         let parquet_file_reader_factory =
             self.parquet_file_reader_factory.clone().unwrap_or_else(|| {
-                Arc::new(DefaultParquetFileReaderFactory::new(object_store)) as _
+                Arc::new(
+                    DefaultParquetFileReaderFactory::new(object_store)
+                        .with_object_version_type(base_config.object_version_type),
+                ) as _
             });
 
         #[cfg(feature = "parquet_encryption")]

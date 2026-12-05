@@ -1429,7 +1429,7 @@ impl Test {
 
 /// Details of individual requests made through the [`RequestCountingObjectStore`]
 #[derive(Clone, Debug)]
-enum RequestDetails {
+pub(crate) enum RequestDetails {
     GetOpts { path: Path, get_options: GetOptions },
     GetRanges { path: Path, ranges: Vec<Range<u64>> },
     List { prefix: Option<Path> },
@@ -1508,7 +1508,7 @@ impl Display for RequestDetails {
 }
 
 #[derive(Debug)]
-struct RequestCountingObjectStore {
+pub(crate) struct RequestCountingObjectStore {
     /// Inner (memory) store
     inner: Arc<dyn ObjectStore>,
     requests: Mutex<Vec<RequestDetails>>,
@@ -1550,11 +1550,11 @@ impl RequestCountingObjectStore {
 impl ObjectStore for RequestCountingObjectStore {
     async fn put_opts(
         &self,
-        _location: &Path,
-        _payload: PutPayload,
-        _opts: PutOptions,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        unimplemented!()
+        self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(

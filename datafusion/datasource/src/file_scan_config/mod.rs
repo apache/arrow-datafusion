@@ -14,6 +14,7 @@ pub(crate) mod sort_pushdown;
 #[cfg(feature = "proto")]
 mod proto;
 
+use crate::ObjectVersionType;
 use crate::file_groups::FileGroup;
 use crate::{
     PartitionedFile, display::FileGroupsDisplay, file::FileSource,
@@ -190,6 +191,10 @@ pub struct FileScanConfig {
     pub output_ordering: Vec<LexOrdering>,
     /// File compression type
     pub file_compression_type: FileCompressionType,
+    /// Pin parquet, CSV, and JSON reads to the etag or version in
+    /// [`PartitionedFile::object_meta`](crate::PartitionedFile).
+    /// A config with this set cannot be serialized to protobuf.
+    pub object_version_type: Option<ObjectVersionType>,
     /// File source such as `ParquetSource`, `CsvSource`, `JsonSource`, etc.
     pub file_source: Arc<dyn FileSource>,
     /// Batch size while creating new batches
@@ -285,6 +290,7 @@ pub struct FileScanConfigBuilder {
     output_ordering: Vec<LexOrdering>,
     output_partitioning: Option<Partitioning>,
     file_compression_type: Option<FileCompressionType>,
+    object_version_type: Option<ObjectVersionType>,
     batch_size: Option<usize>,
     expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
 }
@@ -308,6 +314,7 @@ impl FileScanConfigBuilder {
             output_ordering: vec![],
             output_partitioning: None,
             file_compression_type: None,
+            object_version_type: None,
             limit: None,
             preserve_order: false,
             constraints: None,
@@ -486,6 +493,15 @@ impl FileScanConfigBuilder {
         self
     }
 
+    /// Set the object_version_type property
+    pub fn with_object_version_type(
+        mut self,
+        object_version_type: Option<ObjectVersionType>,
+    ) -> Self {
+        self.object_version_type = object_version_type;
+        self
+    }
+
     /// Set the batch_size property
     pub fn with_batch_size(mut self, batch_size: Option<usize>) -> Self {
         self.batch_size = batch_size;
@@ -525,6 +541,7 @@ impl FileScanConfigBuilder {
             output_ordering,
             output_partitioning,
             file_compression_type,
+            object_version_type,
             batch_size,
             expr_adapter_factory: expr_adapter,
         } = self;
@@ -549,6 +566,7 @@ impl FileScanConfigBuilder {
             file_groups,
             output_ordering,
             file_compression_type,
+            object_version_type,
             batch_size,
             expr_adapter_factory: expr_adapter,
             statistics,
@@ -593,6 +611,7 @@ impl From<FileScanConfig> for FileScanConfigBuilder {
             output_ordering: config.output_ordering,
             output_partitioning: config.output_partitioning,
             file_compression_type: Some(config.file_compression_type),
+            object_version_type: config.object_version_type,
             limit: config.limit,
             preserve_order: config.preserve_order,
             constraints: Some(config.constraints),

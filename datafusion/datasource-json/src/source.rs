@@ -20,8 +20,11 @@ use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
+use datafusion_datasource::pinned_store::pin_store;
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
-use datafusion_datasource::{ListingTableUrl, PartitionedFile, as_file_source};
+use datafusion_datasource::{
+    ListingTableUrl, ObjectVersionType, PartitionedFile, as_file_source,
+};
 use datafusion_physical_plan::projection::ProjectionExprs;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
@@ -95,6 +98,7 @@ pub struct JsonOpener {
     /// When `true`, a JSON number or boolean read into a string column is kept as its text.
     /// When `false` (default), it is an error.
     coerce_primitive: bool,
+    object_version_type: Option<ObjectVersionType>,
 }
 
 impl JsonOpener {
@@ -113,6 +117,7 @@ impl JsonOpener {
             object_store,
             newline_delimited,
             coerce_primitive: false,
+            object_version_type: None,
         }
     }
 
@@ -211,6 +216,7 @@ impl FileSource for JsonSource {
             object_store,
             newline_delimited: self.newline_delimited,
             coerce_primitive: self.coerce_primitive,
+            object_version_type: base_config.object_version_type,
         }) as Arc<dyn FileOpener>;
 
         // Wrap with ProjectionOpener
@@ -345,7 +351,11 @@ impl FileOpener for JsonOpener {
     ///
     /// Note: JSON array format does not support range-based scanning.
     fn open(&self, partitioned_file: PartitionedFile) -> Result<FileOpenFuture> {
-        let store = Arc::clone(&self.object_store);
+        let store = pin_store(
+            &self.object_store,
+            self.object_version_type,
+            &partitioned_file.object_meta,
+        )?;
         let schema = Arc::clone(&self.projected_schema);
         let batch_size = self.batch_size;
         let file_compression_type = self.file_compression_type.to_owned();

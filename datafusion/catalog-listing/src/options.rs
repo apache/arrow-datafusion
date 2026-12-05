@@ -5,8 +5,8 @@
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_catalog::Session;
 use datafusion_common::plan_err;
-use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_format::FileFormat;
+use datafusion_datasource::{ListingTableUrl, ObjectVersionType};
 use datafusion_expr::{Partitioning, SortExpr};
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -81,6 +81,9 @@ pub struct ListingOptions {
     ///   partition 3: []
     /// ```
     pub output_partitioning: Option<Partitioning>,
+    /// Pin parquet, CSV, and JSON reads to the etag or version captured at planning
+    /// time. Other formats and custom `ParquetFileReaderFactory` implementations are unpinned.
+    pub object_version_type: Option<ObjectVersionType>,
 }
 
 impl ListingOptions {
@@ -95,7 +98,17 @@ impl ListingOptions {
             table_partition_cols: vec![],
             file_sort_order: vec![],
             output_partitioning: None,
+            object_version_type: None,
         }
+    }
+
+    /// Set object version pinning on [`ListingOptions`] and returns self.
+    pub fn with_object_version_type(
+        mut self,
+        object_version_type: Option<ObjectVersionType>,
+    ) -> Self {
+        self.object_version_type = object_version_type;
+        self
     }
 
     /// Set file extension on [`ListingOptions`] and returns self.

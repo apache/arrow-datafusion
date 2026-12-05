@@ -805,6 +805,7 @@ impl ListingTable {
             .with_output_ordering(output_ordering)
             .with_output_partitioning(output_partitioning)
             .with_expr_adapter(self.expr_adapter_factory.clone())
+            .with_object_version_type(self.options.object_version_type)
             .build();
 
         // create the execution plan

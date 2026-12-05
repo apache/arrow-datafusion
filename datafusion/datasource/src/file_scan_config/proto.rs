@@ -74,6 +74,7 @@ impl FileScanConfig {
             // Serialized through `statistics()` so its pushed-filter policy
             // remains centralized.
             statistics: _,
+            object_version_type,
             output_partitioning,
         } = self;
 
@@ -85,6 +86,13 @@ impl FileScanConfig {
         {
             return datafusion_common::not_impl_err!(
                 "FileScanConfig with a non-default expr_adapter_factory cannot be serialized"
+            );
+        }
+
+        // The `PartitionedFile` proto drops the etag/version a pin needs.
+        if object_version_type.is_some() {
+            return datafusion_common::not_impl_err!(
+                "FileScanConfig with object_version_type set cannot be serialized"
             );
         }
 
