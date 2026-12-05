@@ -158,6 +158,49 @@ pub const QUERIES: &[Query] = &[
     query("join_a16", "SELECT count(*) FROM {t} x JOIN {t} y ON x.a16 = y.a16"),
     query("join_k", "SELECT count(*) FROM {t} x JOIN {t} y ON x.k = y.k")
         .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "join_a_b",
+        "SELECT x.id, y.id FROM {t} x JOIN {t} y ON x.a = y.a AND x.b = y.b",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "join_a32_b",
+        "SELECT x.id, y.id FROM {t} x JOIN {t} y ON x.a32 = y.a32 AND x.b = y.b",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "join_a16_b",
+        "SELECT x.id, y.id FROM {t} x JOIN {t} y ON x.a16 = y.a16 AND x.b = y.b",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "join_struct",
+        "SELECT x.id, y.id FROM {t} x JOIN {t} y \
+         ON named_struct('f', x.a, 'i', x.b) = named_struct('f', y.a, 'i', y.b)",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "left_join_k",
+        "SELECT x.id, y.id FROM {t} x LEFT JOIN {t} y ON x.k = y.k",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "full_join_k",
+        "SELECT x.id, y.id FROM {t} x FULL JOIN {t} y ON x.k = y.k",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "semi_join_k",
+        "SELECT id FROM {t} x WHERE EXISTS \
+         (SELECT 1 FROM {t} y WHERE x.k = y.k AND x.id <> y.id)",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
+    query(
+        "anti_join_k",
+        "SELECT id FROM {t} x WHERE NOT EXISTS \
+         (SELECT 1 FROM {t} y WHERE x.k = y.k AND x.id <> y.id)",
+    )
+    .fails_when(sort_merge_join, SORT_MERGE_JOIN),
     // Expression
     query("in_list", "SELECT id, a IN ({z}, 1.0) FROM {t}"),
     query(
